@@ -2,6 +2,7 @@
 
 from srv import add_user, login, make_client, new_client, password_settings
 
+from loquent.prefs import RULES_VERSION
 from loquent.settings import Settings
 
 PREFS = {"theme": "midnight", "accent": "#e11d48", "text": "l", "density": "compact", "css": "a{}"}
@@ -130,8 +131,9 @@ async def test_get_drops_theme_no_longer_allowed():
         r = await c.get("/api/prefs")
         assert r.status_code == 200
         assert r.json() == {"accent": "#e11d48", "text": "l", "css": "a{}"}
-        # The stored row is untouched: allowing the theme again brings it back.
-        assert await c.store.get_user_prefs(local.id) == stored
+        # The theme stays stored: allowing it again brings it back. (The read only marked the
+        # row's CSS as checked under the current rules.)
+        assert await c.store.get_user_prefs(local.id) == {**stored, "rules_version": RULES_VERSION}
 
 
 async def test_get_filters_by_current_settings():
@@ -178,3 +180,102 @@ async def test_property_css_is_refused():
         css = "@property --lq-accent { syntax: 'red'; inherits: true; initial-value: red }"
         r = await c.put("/api/prefs", json={"css": css})
         assert r.json() == {"error": "invalid_prefs", "reason": "css_forbidden"}
+
+
+async def test_responses_name_their_owner():
+    async with make_client(settings=password_settings()) as a:
+        alice = await add_user(a, "alice")
+        csrf = await login(a, "alice")
+        r = await a.get("/api/prefs")
+        assert r.headers["x-loquent-user"] == alice.id
+        r = await a.put("/api/prefs", json={"text": "l"}, headers={"X-Loquent-CSRF": csrf})
+        assert r.headers["x-loquent-user"] == alice.id
+        r = await a.put("/api/prefs", json={"text": "xl"}, headers={"X-Loquent-CSRF": csrf})
+        assert r.status_code == 400
+        assert r.headers["x-loquent-user"] == alice.id
+    async with make_client() as c:  # auth none: the local user
+        r = await c.get("/api/prefs")
+        local = await c.store.get_user_by_username("local")
+        assert r.headers["x-loquent-user"] == local.id
+
+
+async def test_cors_exposes_the_owner_header():
+    async with make_client(settings=Settings(cors_origins=["https://embed.example"])) as c:
+        r = await c.get("/api/prefs", headers={"Origin": "https://embed.example"})
+        assert "x-loquent-user" in r.headers["access-control-expose-headers"].lower()
+
+
+async def test_put_stores_the_rules_version_and_get_skips_the_scan(monkeypatch):
+    from loquent import prefs as prefs_mod
+
+    async with make_client() as c:
+        await c.put("/api/prefs", json={"css": "a{}", "text": "l"})
+        local = await c.store.get_user_by_username("local")
+        row = await c.store.get_user_prefs(local.id)
+        assert row == {"css": "a{}", "text": "l", "rules_version": RULES_VERSION}
+        # No CSS, no version.
+        await c.put("/api/prefs", json={"text": "s"})
+        assert await c.store.get_user_prefs(local.id) == {"text": "s"}
+        await c.put("/api/prefs", json={"css": "@media x { a{} }"})
+
+        calls = []
+        real = prefs_mod.forbidden_css
+        monkeypatch.setattr(prefs_mod, "forbidden_css", lambda css: calls.append(css) or real(css))
+        for _ in range(3):
+            assert (await c.get("/api/prefs")).json() == {"css": "@media x { a{} }"}
+        assert calls == []
+
+
+async def test_get_rescans_rows_from_older_rules_once():
+    from loquent import prefs as prefs_mod
+
+    async with make_client() as c:
+        await c.get("/api/prefs")
+        local = await c.store.get_user_by_username("local")
+        # A row from before rules_version: scanned, passes, and is marked.
+        await c.store.set_user_prefs(local.id, {"css": "@media x { a{} }", "text": "l"})
+        assert (await c.get("/api/prefs")).json() == {"css": "@media x { a{} }", "text": "l"}
+        assert (await c.store.get_user_prefs(local.id))["rules_version"] == RULES_VERSION
+        # A row whose CSS today's rules refuse (stored under older ones): the CSS is left out
+        # of every answer but kept, and the rest is served.
+        old = {"css": "@property --x { syntax: '*'; inherits: false }", "text": "l"}
+        await c.store.set_user_prefs(local.id, {**old, "rules_version": RULES_VERSION - 1})
+        assert (await c.get("/api/prefs")).json() == {"text": "l"}
+        assert (await c.store.get_user_prefs(local.id))["css"] == old["css"]
+        assert (await c.store.get_user_prefs(local.id))["rules_version"] == RULES_VERSION - 1
+        # A row that claims the current version but holds forbidden CSS (tampered, or a bug):
+        # the cheap checks still run on every GET.
+        await c.store.set_user_prefs(
+            local.id, {"css": "a{}</style>", "rules_version": RULES_VERSION}
+        )
+        assert (await c.get("/api/prefs")).json() == {}
+        assert prefs_mod.RULES_VERSION == RULES_VERSION
+
+
+async def test_large_css_put_and_get_are_fast_and_off_the_event_loop():
+    """Q28: 512 KB of plain CSS validates well within 2 s, and other requests keep flowing."""
+    import asyncio
+    import time
+
+    rule = '[data-lq-part~="message"] .x-1 > p { margin: 0 0 4px; color: #333; }\n'
+    css = (rule * (512 * 1024 // len(rule)))[: 512 * 1024]
+    async with make_client(settings=Settings(max_user_css_kb=512)) as c:
+        start = time.perf_counter()
+        r = await c.put("/api/prefs", json={"css": css})
+        assert r.status_code == 200, r.text[:200]
+        assert time.perf_counter() - start < 2.0
+        start = time.perf_counter()
+        assert (await c.get("/api/prefs")).json()["css"] == css
+        assert time.perf_counter() - start < 2.0
+
+        # Worst case for the scanner: an "@" (so it runs) in non-ASCII CSS with u+ (all four
+        # variants). The event loop still answers a health check meanwhile.
+        heavy = ("a{b:u+1}\u00e9 @media x{} " * 20000)[: 512 * 1024 // 2]
+        put = asyncio.create_task(c.put("/api/prefs", json={"css": heavy}))
+        await asyncio.sleep(0)
+        t = time.perf_counter()
+        assert (await c.get("/healthz")).status_code == 200
+        health = time.perf_counter() - t
+        r = await put
+        assert r.status_code == 200
+        assert health < 0.5

@@ -81,6 +81,28 @@ let csrf = "";
 /** The CSRF header value. The server only needs the header present in auth "none" (no token). */
 const csrfHeader = () => csrf || "1";
 
+/** The response header naming whose prefs a GET/PUT api/prefs answer holds. */
+export const USER_HEADER = "X-Loquent-User";
+
+/** Prefs, with the user the server says they belong to (null when it didn't say). */
+export interface OwnedPrefs {
+  prefs: Prefs;
+  user: string | null;
+}
+
+async function prefsRequest(method: "GET" | "PUT", body?: Prefs): Promise<OwnedPrefs> {
+  const headers: Record<string, string> = {};
+  const init: RequestInit = { method, headers };
+  if (method !== "GET") headers["X-Loquent-CSRF"] = csrfHeader();
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch("api/prefs", init);
+  if (!res.ok) throw await toError(res);
+  return { prefs: (await res.json()) as Prefs, user: res.headers.get(USER_HEADER) };
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (method !== "GET") headers["X-Loquent-CSRF"] = csrfHeader();
@@ -139,10 +161,10 @@ export const api = {
     return (await res.json()) as Attachment;
   },
   fileUrl: (id: string) => request<{ url: string }>("GET", `api/files/${enc(id)}/url`),
-  /** The signed-in user's prefs, filtered by the current settings. */
-  getPrefs: () => request<Prefs>("GET", "api/prefs"),
+  /** The signed-in user's prefs, filtered by the current settings, and whose they are. */
+  getPrefs: () => prefsRequest("GET"),
   /** Replace the prefs (`{}` clears them). A 400 has code `invalid_prefs` and a `reason`. */
-  putPrefs: (prefs: Prefs) => request<Prefs>("PUT", "api/prefs", prefs),
+  putPrefs: (prefs: Prefs) => prefsRequest("PUT", prefs),
 
   /** Start a run; yields live SSE events. Throws ApiError on non-2xx. */
   async *startRun(body: RunBody, signal?: AbortSignal): AsyncIterable<StreamedEvent> {

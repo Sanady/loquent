@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { defaultConfig, fakeApi } from "../test/helpers";
+import { defaultConfig, fakeApi, owned } from "../test/helpers";
 import { resolveTheme } from "../theme";
 import {
   applyPrefs,
@@ -13,13 +13,14 @@ import {
   reconcilePrefs,
   resetAppearance,
   savePrefs,
+  onPrefsUserMismatch,
   setPrefs,
   setPrefsUser,
   USER_CSS_ID,
   watchPrefs,
 } from "./appearance";
 import cases from "./user-css-cases.json";
-import { atKeywords, forbiddenCss } from "./userCss";
+import { atKeywords, forbiddenCss, scanVariants } from "./userCss";
 
 vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
 
@@ -136,6 +137,27 @@ describe("forbidden user css (Q22)", () => {
     applyPrefs({ css: "a{}" }, defaultConfig(), null);
     applyPrefs({ css: "@layer lq.lock { :root { --lq-accent: red !important } }" }, defaultConfig(), null);
     expect(userCss()).toBeNull();
+  });
+});
+
+describe("scan cost (Q28)", () => {
+  it.each(cases.variants)("runs only the distinct variants for $css", ({ css, variants }) => {
+    expect(scanVariants(css).map((v) => [!!v.unicodeRange, !!v.narrow])).toEqual(variants);
+  });
+
+  it("CSS without an @ is not scanned, and the cheap checks still run", () => {
+    expect(forbiddenCss("\\40 layer x; a\\40import{}")).toBe(false);
+    expect(forbiddenCss("a{}</style")).toBe(true);
+    expect(forbiddenCss("a{}\u0000")).toBe(true);
+  });
+
+  it("the same accepted css is scanned once across applies", async () => {
+    const mod = await import("./userCss");
+    const spy = vi.spyOn(mod, "forbiddenCss");
+    const css = "@media (min-width: 1px) { a { color: red } } /* once */";
+    for (let k = 0; k < 5; k++) applyPrefs({ css }, defaultConfig(), null);
+    expect(userCss()!.textContent).toBe(css);
+    expect(spy).toHaveBeenCalledTimes(1);
   });
 });
 
@@ -273,13 +295,13 @@ describe("cache and server", () => {
   it("server prefs win over the cache", async () => {
     cache({ theme: "editorial", css: "a{}" });
     setPrefs(loadCachedPrefs());
-    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => ({ text: "l" })) });
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => owned({ text: "l" })) });
     expect(await reconcilePrefs(api)).toEqual({ text: "l" });
     expect(getPrefs()).toEqual({ text: "l" });
     expect(cached()).toEqual({ text: "l" });
 
     // An empty server set clears the cache.
-    api.getPrefs.mockResolvedValueOnce({});
+    api.getPrefs.mockResolvedValueOnce(owned({}));
     await reconcilePrefs(api);
     expect(getPrefs()).toEqual({});
     expect(cached()).toBeNull();
@@ -314,7 +336,7 @@ describe("cache and server", () => {
     const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(() => new Promise((r) => (answer = r))) });
     const pending = reconcilePrefs(api);
     await resetAppearance(api);
-    answer({ css: "a{}" });
+    answer(owned({ css: "a{}" }));
     await pending;
     expect(getPrefs()).toEqual({});
     expect(cached()).toBeNull();
@@ -325,13 +347,13 @@ describe("cache and server", () => {
     const order: string[] = [];
     const api = fakeApi(defaultConfig(), {
       putPrefs: vi.fn(() => new Promise((r) => (done = r))),
-      getPrefs: vi.fn(async () => (order.push("get"), { text: "l" })),
+      getPrefs: vi.fn(async () => (order.push("get"), owned({ text: "l" }))),
     });
     const saving = savePrefs(api, { text: "l" });
     const fetching = reconcilePrefs(api);
     await Promise.resolve();
     order.push("put done");
-    done({ text: "l" });
+    done(owned({ text: "l" }));
     await saving;
     await fetching;
     expect(order).toEqual(["put done", "get"]);
@@ -381,7 +403,7 @@ describe("per-user cache (Q25)", () => {
   it("the cache records its user and the gates from the config", async () => {
     applyPrefs(null, defaultConfig({ allow_user_css: false, lock_tokens: ["danger"] }), null);
     setPrefsUser("A");
-    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => ({ text: "l" })) });
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => owned({ text: "l" }, "A")) });
     await reconcilePrefs(api);
     expect(JSON.parse(localStorage.getItem(PREFS_KEY)!)).toEqual({
       userId: "A",
@@ -415,7 +437,7 @@ describe("per-user cache (Q25)", () => {
     expect(cached()).toBeNull();
     expect(userCss()).toBeNull();
     expect(getPrefs()).toBeNull();
-    answer({ text: "s" });
+    answer(owned({ text: "s" }, "B"));
     await vi.waitFor(() => expect(getPrefs()).toEqual({ text: "s" }));
     expect(cachedUser()).toBe("B");
     stop();
@@ -427,7 +449,7 @@ describe("per-user cache (Q25)", () => {
     setPrefsUser("A");
     const pending = reconcilePrefs(api);
     setPrefsUser("B");
-    answer({ css: "a{}" });
+    answer(owned({ css: "a{}" }, "A"));
     await pending;
     expect(getPrefs()).toBeNull();
     expect(cached()).toBeNull();
@@ -443,6 +465,52 @@ describe("per-user cache (Q25)", () => {
   });
 });
 
+describe("answers name their owner (cross-tab race)", () => {
+  afterEach(() => onPrefsUserMismatch(null));
+
+  it("a GET answered for another user is neither cached nor applied, and the user is re-resolved", async () => {
+    cache({ text: "l" }, "A");
+    bootPrefs();
+    setPrefsUser("A");
+    const resolve = vi.fn();
+    onPrefsUserMismatch(resolve);
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => owned({ css: "b{}" }, "B")) });
+    await reconcilePrefs(api);
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(userCss()).toBeNull();
+    expect(getPrefs()).toEqual({ text: "l" });
+    expect(cached()).toEqual({ text: "l" });
+    expect(cachedUser()).toBe("A");
+    // The page learns B is signed in: A's prefs go, B's (now matching) answer is applied.
+    setPrefsUser("B");
+    await reconcilePrefs(api);
+    expect(getPrefs()).toEqual({ css: "b{}" });
+    expect(cachedUser()).toBe("B");
+  });
+
+  it("an answer without an owner is not trusted", async () => {
+    setPrefsUser("u");
+    const resolve = vi.fn();
+    onPrefsUserMismatch(resolve);
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => owned({ css: "x{}" }, null)) });
+    await reconcilePrefs(api);
+    expect(resolve).toHaveBeenCalled();
+    expect(getPrefs()).toBeNull();
+    expect(cached()).toBeNull();
+  });
+
+  it("a save answered for another user is not cached", async () => {
+    setPrefsUser("A");
+    const resolve = vi.fn();
+    onPrefsUserMismatch(resolve);
+    const api = fakeApi(defaultConfig(), { putPrefs: vi.fn(async (p) => owned(p, "B")) });
+    await savePrefs(api, { text: "l" });
+    expect(resolve).toHaveBeenCalledTimes(1);
+    expect(cached()).toBeNull();
+    expect(getPrefs()).toBeNull();
+  });
+});
+
 describe("watchPrefs", () => {
   let state: DocumentVisibilityState = "visible";
   beforeEach(() => {
@@ -455,7 +523,7 @@ describe("watchPrefs", () => {
 
   it("visibility change refetches", async () => {
     setPrefsUser("u");
-    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => ({ text: "l" })) });
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => owned({ text: "l" })) });
     const stop = watchPrefs(api);
     await vi.waitFor(() => expect(getPrefs()).toEqual({ text: "l" }));
     expect(api.getPrefs).toHaveBeenCalledTimes(1);
@@ -465,7 +533,7 @@ describe("watchPrefs", () => {
     expect(api.getPrefs).toHaveBeenCalledTimes(1);
 
     // Another tab saved meanwhile: this tab picks the server prefs up when it is shown again.
-    api.getPrefs.mockResolvedValueOnce({ css: "a { color: red }" });
+    api.getPrefs.mockResolvedValueOnce(owned({ css: "a { color: red }" }));
     state = "visible";
     document.dispatchEvent(new Event("visibilitychange"));
     expect(api.getPrefs).toHaveBeenCalledTimes(2);

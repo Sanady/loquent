@@ -400,15 +400,39 @@ def at_keywords(css: str, *, unicode_range: bool = False, narrow: bool = False) 
 # (unicode_range, narrow): CSS Syntax 3, unicode-range, narrow idents, both.
 SCAN_VARIANTS = ((False, False), (True, False), (False, True), (True, True))
 
+# The version of the user-CSS rules above. Stored with prefs that carry CSS, so a GET skips the
+# scan for CSS this version already accepted; bump it whenever the rules change, and stored CSS
+# is checked again under the new rules.
+RULES_VERSION = 2
+_URANGE_START = re.compile(r"[uU]\+")
+
+
+def scan_variants(css: str) -> list[tuple[bool, bool]]:
+    """The tokenizer variants that can read ``css`` differently from each other.
+
+    The unicode-range variant only differs where a literal ``u+``/``U+`` starts a token, and
+    the narrow-ident variant only where there is a non-ASCII character; without either, those
+    variants tokenize exactly like the plain scan and are skipped.
+    """
+    urange = bool(_URANGE_START.search(css))
+    narrow = not css.isascii()
+    return [(u, n) for u, n in SCAN_VARIANTS if (urange or not u) and (narrow or not n)]
+
 
 def forbidden_css(css: str) -> bool:
     """True when user CSS contains ``</style``, a NUL, or an ``@import``, ``@layer`` or
     ``@property`` at-rule as any tokenizer variant reads it."""
     if "\0" in css or _STYLE_CLOSE.search(css):
         return True
+    # An at-keyword token starts with a literal "@": the tokenizer only produces one when it
+    # meets the "@" code point itself. An escape such as "\40" never makes one (at the start of
+    # a token it begins an ident, and inside a name it is part of that name), and input
+    # preprocessing only rewrites newlines and NUL. No "@", no at-rule: skip the scan.
+    if "@" not in css:
+        return False
     return any(
         name in FORBIDDEN_AT_RULES
-        for u, n in SCAN_VARIANTS
+        for u, n in scan_variants(css)
         for name in at_keywords(css, unicode_range=u, narrow=n)
     )
 
@@ -431,7 +455,7 @@ def _clean(raw: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-def validate_prefs(raw: dict, settings: Settings) -> Prefs:
+def validate_prefs(raw: dict, settings: Settings, *, scan_css: bool = True) -> Prefs:
     """Check a PUT body against the schema and the current settings.
 
     Raises ``PrefsError`` (a ``ValueError``) whose message is one of:
@@ -439,7 +463,11 @@ def validate_prefs(raw: dict, settings: Settings) -> Prefs:
     ``accent_locked``, ``accent_invalid``, ``css_forbidden`` (``</style``, a NUL, ``@import``,
     ``@layer``, ``@property``, or any CSS while ``allow_user_css`` is off) and
     ``css_too_large``.
-    An empty body is always valid: it clears the prefs (Reset).
+    An empty body is always valid: it clears the prefs (Reset). ``scan_css=False`` skips
+    the (costly) at-rule scan for CSS already accepted under the current ``RULES_VERSION``;
+    every other check still runs.
+
+    CPU-bound on large CSS: call it off the event loop (``run_in_threadpool``).
     """
     if not isinstance(raw, dict):
         raise PrefsError("invalid")
@@ -465,7 +493,9 @@ def validate_prefs(raw: dict, settings: Settings) -> Prefs:
             raise PrefsError("css_forbidden")
         if len(prefs.css.encode("utf-8")) > settings.max_user_css_kb * 1024:
             raise PrefsError("css_too_large")
-        if forbidden_css(prefs.css):
+        if scan_css and forbidden_css(prefs.css):
+            raise PrefsError("css_forbidden")
+        if not scan_css and ("\0" in prefs.css or _STYLE_CLOSE.search(prefs.css)):
             raise PrefsError("css_forbidden")
     return prefs
 
@@ -476,14 +506,51 @@ def filter_prefs(stored: dict, settings: Settings) -> dict:
     A theme no longer in ``themes``, ``css`` while ``allow_user_css`` is off, ``accent`` while
     it is locked, and anything that fails today's validation are dropped silently (Review
     Focus 2). With ``allow_user_prefs`` off the result is ``{}``.
+
+    Stored CSS is scanned for forbidden at-rules only when the row's ``rules_version`` is not
+    the current one (older rows have none, so they are scanned).
     """
     if not settings.allow_user_prefs or not isinstance(stored, dict):
         return {}
+    scan = stored.get("rules_version") != RULES_VERSION
     out: dict[str, Any] = {}
     for key, value in stored.items():
+        if key == "rules_version":
+            continue
         try:
-            one = validate_prefs({key: value}, settings).model_dump(exclude_none=True)
+            one = validate_prefs({key: value}, settings, scan_css=scan)
+            one = one.model_dump(exclude_none=True)
         except ValueError:
             continue
         out.update(one)
     return out
+
+
+def to_stored(prefs: Prefs) -> dict:
+    """The row to store for prefs that passed ``validate_prefs``: CSS carries the rules
+    version it was checked under."""
+    row = prefs.model_dump(exclude_none=True)
+    if "css" in row:
+        row["rules_version"] = RULES_VERSION
+    return row
+
+
+def prefs_for_get(stored: dict, settings: Settings) -> tuple[dict, dict | None]:
+    """GET: the prefs to serve, and an upgraded row to store (or None). Scans CSS at most once.
+
+    A row whose CSS was checked under older rules (or none) is scanned once more: when it
+    passes, the row comes back marked with the current ``RULES_VERSION`` so later GETs skip
+    the scan; when it fails, its CSS is left out of the answer but stays stored (a read never
+    deletes user data), and is scanned again on the next GET.
+
+    CPU-bound on large CSS: call it off the event loop (``run_in_threadpool``).
+    """
+    if not isinstance(stored, dict) or stored.get("rules_version") == RULES_VERSION:
+        return filter_prefs(stored, settings), None
+    css = stored.get("css")
+    if isinstance(css, str) and css and not forbidden_css(css):
+        upgraded = {**stored, "rules_version": RULES_VERSION}
+        return filter_prefs(upgraded, settings), upgraded
+    # No CSS, or CSS today's rules refuse: everything else needs no scan.
+    rest = {k: v for k, v in stored.items() if k != "css"}
+    return filter_prefs({**rest, "rules_version": RULES_VERSION}, settings), None

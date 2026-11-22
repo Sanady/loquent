@@ -1,17 +1,26 @@
-"""The signed-in user's appearance prefs: GET and PUT /api/prefs."""
+"""The signed-in user's appearance prefs: GET and PUT /api/prefs.
+
+Validating and filtering user CSS is CPU-bound (up to ``max_user_css_kb``), so both run in the
+threadpool: one user's stylesheet never stalls the event loop that streams everyone's runs.
+Each response names its owner in ``X-Loquent-User`` (the id prefs are scoped by), so a client
+can tell when the session changed under it (another tab signed in as someone else).
+"""
 
 from __future__ import annotations
 
 from typing import Any
 
 from pydantic import RootModel
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from loquent.prefs import PrefsError, filter_prefs, validate_prefs
+from loquent.prefs import PrefsError, filter_prefs, prefs_for_get, to_stored, validate_prefs
 
 from .deps import Deps, json_body
+
+USER_HEADER = "X-Loquent-User"
 
 
 class _AnyJson(RootModel[Any]):
@@ -23,19 +32,30 @@ def routes(deps: Deps) -> list[Route]:
 
     async def get_prefs(request: Request) -> JSONResponse:
         user = await deps.user(request)
+        stored = await store.get_user_prefs(user.id)
         # Settings may have changed since the row was written: serve only what they allow.
-        return JSONResponse(filter_prefs(await store.get_user_prefs(user.id), deps.settings))
+        out, upgraded = await run_in_threadpool(prefs_for_get, stored, deps.settings)
+        # A row last checked under older CSS rules passed today's: mark it, so the next GET
+        # skips the scan. Only if it is still the row we read (a PUT may have landed since).
+        if upgraded is not None and await store.get_user_prefs(user.id) == stored:
+            await store.set_user_prefs(user.id, upgraded)
+        return JSONResponse(out, headers={USER_HEADER: user.id})
 
     async def put_prefs(request: Request) -> JSONResponse:
         user = await deps.user(request)  # CSRF as for every non-GET route
         body = await json_body(request, _AnyJson)
         try:
-            prefs = validate_prefs(body.root, deps.settings)
+            prefs = await run_in_threadpool(validate_prefs, body.root, deps.settings)
         except PrefsError as e:
-            return JSONResponse({"error": "invalid_prefs", "reason": e.code}, status_code=400)
-        stored = prefs.model_dump(exclude_none=True)
+            return JSONResponse(
+                {"error": "invalid_prefs", "reason": e.code},
+                status_code=400,
+                headers={USER_HEADER: user.id},
+            )
+        stored = to_stored(prefs)  # carries RULES_VERSION: GETs don't scan this CSS again
         await store.set_user_prefs(user.id, stored)  # replace, not merge
-        return JSONResponse(filter_prefs(stored, deps.settings))
+        out = await run_in_threadpool(filter_prefs, stored, deps.settings)
+        return JSONResponse(out, headers={USER_HEADER: user.id})
 
     return [
         Route("/api/prefs", get_prefs, methods=["GET"]),

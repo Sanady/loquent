@@ -244,5 +244,22 @@ export function atKeywords(css: string, variant: ScanVariant = {}): string[] {
  */
 export function forbiddenCss(css: string): boolean {
   if (css.includes("\0") || STYLE_CLOSE.test(css)) return true;
-  return SCAN_VARIANTS.some((v) => atKeywords(css, v).some((k) => FORBIDDEN_AT_RULES.includes(k)));
+  // An at-keyword token starts with a literal "@": the tokenizer only produces one when it
+  // meets the "@" code point itself. An escape such as "\40" never makes one (at the start of
+  // a token it begins an ident, inside a name it is part of the name), and preprocessing only
+  // rewrites newlines and NUL. No "@", no at-rule: skip the scan.
+  if (!css.includes("@")) return false;
+  return scanVariants(css).some((v) => atKeywords(css, v).some((k) => FORBIDDEN_AT_RULES.includes(k)));
+}
+
+/**
+ * The tokenizer variants that can read `css` differently from each other: the unicode-range
+ * variant only differs where a literal `u+`/`U+` starts a token, and the narrow-ident variant
+ * only where there is a non-ASCII character. Without either, they equal the plain scan.
+ */
+export function scanVariants(css: string): ScanVariant[] {
+  const urange = /[uU]\+/.test(css);
+  // eslint-disable-next-line no-control-regex
+  const narrow = /[^\x00-\x7f]/.test(css);
+  return SCAN_VARIANTS.filter((v) => (urange || !v.unicodeRange) && (narrow || !v.narrow));
 }

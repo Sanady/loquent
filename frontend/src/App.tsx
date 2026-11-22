@@ -8,7 +8,7 @@ import { ThreadList } from "./components/ThreadList";
 import { part } from "./parts";
 import { appStore, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
-import { applyPrefs, prefsThemeId, setPrefsUser, usePrefs } from "./state/appearance";
+import { applyPrefs, onPrefsUserMismatch, prefsThemeId, setPrefsUser, usePrefs } from "./state/appearance";
 import { allowedThemes, previewTheme, useSystemDark, type ThemePref } from "./theme";
 import type { ThemeId } from "./themes";
 
@@ -209,6 +209,13 @@ function Shell() {
   }, [store]);
 
   useEffect(load, [load]);
+
+  // A prefs answer for someone else means the session changed under this page (another tab
+  // signed in as someone else): find out who is signed in now, which re-runs setPrefsUser.
+  useEffect(() => {
+    onPrefsUserMismatch(() => void store.getState().init());
+    return () => onPrefsUserMismatch(null);
+  }, [store]);
 
   const userKnown = userId !== null || (loaded && config !== null);
   useEffect(() => {

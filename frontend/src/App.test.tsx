@@ -5,7 +5,7 @@ import { loadThemeFonts } from "./fonts";
 import { ApiError } from "./api/client";
 import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, setPrefs, USER_CSS_ID, watchPrefs } from "./state/appearance";
 import { createAppStore } from "./state/store";
-import { botMsg, defaultConfig, fakeApi, readyStore, userMsg, view } from "./test/helpers";
+import { botMsg, defaultConfig, fakeApi, owned, readyStore, userMsg, view } from "./test/helpers";
 
 vi.mock("./fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
 
@@ -324,7 +324,7 @@ describe("App", () => {
         expect(userSheets()).toEqual([null, null]);
         expect(getPrefs()).toBeNull();
         // The next fetch (the tab is shown again) brings B's own prefs.
-        api.getPrefs.mockResolvedValueOnce({ css: "b { color: blue }" });
+        api.getPrefs.mockResolvedValueOnce(owned({ css: "b { color: blue }" }, "B"));
         await act(async () => void window.dispatchEvent(new Event("focus")));
         await vi.waitFor(() => expect(document.getElementById(USER_CSS_ID)?.textContent).toBe("b { color: blue }"));
         expect(JSON.parse(localStorage.getItem(PREFS_KEY)!).userId).toBe("B");
@@ -336,10 +336,30 @@ describe("App", () => {
       }
     });
 
+    it("prefs answered for another user make the app re-check who is signed in", async () => {
+      const me = vi.fn(async () => ({ user: { id: "u" }, csrf: "" }));
+      const api = fakeApi(defaultConfig(), {
+        threads: vi.fn(async () => threads),
+        me,
+        getPrefs: vi.fn(async () => owned({ css: "x { color: red }" }, "other")),
+      });
+      const stop = watchPrefs(api);
+      try {
+        render(<App store={createAppStore(api, { pageQuery: () => ({}) })} />);
+        await screen.findByRole("form", { name: /message/i });
+        await vi.waitFor(() => expect(api.getPrefs).toHaveBeenCalled());
+        await vi.waitFor(() => expect(me).toHaveBeenCalledTimes(2));
+        expect(document.getElementById(USER_CSS_ID)).toBeNull();
+        expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+      } finally {
+        stop();
+      }
+    });
+
     it("no-auth: the cache of the same local user stays; another user's is dropped", async () => {
       localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "someone-else", prefs: A_PREFS, gates: OPEN }));
       bootPrefs();
-      const api = fakeApi(defaultConfig(), { threads: vi.fn(async () => threads), getPrefs: vi.fn(async () => ({ text: "s" })) });
+      const api = fakeApi(defaultConfig(), { threads: vi.fn(async () => threads), getPrefs: vi.fn(async () => owned({ text: "s" })) });
       const stop = watchPrefs(api);
       try {
         render(<App store={createAppStore(api, { pageQuery: () => ({}) })} />);

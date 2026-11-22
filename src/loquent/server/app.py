@@ -96,6 +96,7 @@ def create_app(
                 allow_credentials=True,
                 allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                 allow_headers=["Content-Type", CSRF_HEADER],
+                expose_headers=[routes_prefs.USER_HEADER],
             )
         )
 

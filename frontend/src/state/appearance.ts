@@ -17,7 +17,7 @@
  * - A `?theme=` preview beats the theme pref and is never persisted (theme.ts).
  */
 import { useSyncExternalStore } from "react";
-import type { Api, AppConfig, Prefs } from "../api/client";
+import type { Api, AppConfig, OwnedPrefs, Prefs } from "../api/client";
 import { allowedThemes, applyAppearance, effectiveThemeId, PREFS_SHEET_ID, previewTheme, systemDark, type ThemePref } from "../theme";
 import { THEMES, type ThemeId } from "../themes";
 import { forbiddenCss } from "./userCss";
@@ -181,16 +181,20 @@ export function prefsThemeId(p: Prefs | null, cfg: PrefsConfig | null, brand: Re
 
 /** Warn once per distinct refusal: applyPrefs runs on every render. */
 const warned = new Set<string>();
+/** The last user CSS that passed the check: applyPrefs runs on every render, the scan once. */
+let acceptedCss: string | null = null;
 
 /** Write the user CSS as text into <style id="lq-user-css">, kept as the last child of <body>. */
 function writeUserCss(doc: Document, css: string): void {
   let style = doc.getElementById(USER_CSS_ID);
-  if (css && forbiddenCss(css)) {
-    if (!warned.has(css)) {
-      warned.add(css);
-      console.warn("loquent appearance: user CSS with @import, @layer, @property, a NUL or </style was not applied.");
-    }
-    css = "";
+  if (css && css !== acceptedCss) {
+    if (forbiddenCss(css)) {
+      if (!warned.has(css)) {
+        warned.add(css);
+        console.warn("loquent appearance: user CSS with @import, @layer, @property, a NUL or </style was not applied.");
+      }
+      css = "";
+    } else acceptedCss = css;
   }
   if (!css) {
     style?.remove();
@@ -240,6 +244,27 @@ let seq = 0;
 let inflight: Promise<Prefs> | null = null;
 let pendingWrite: Promise<unknown> | null = null;
 
+let resolveUser: (() => void) | null = null;
+
+/**
+ * What to do when a prefs answer belongs to someone other than the user this page holds (the
+ * session changed under it, e.g. another tab signed in as someone else): re-resolve who is
+ * signed in (App passes the store's init, whose me() then calls setPrefsUser).
+ */
+export function onPrefsUserMismatch(fn: (() => void) | null): void {
+  resolveUser = fn;
+}
+
+/**
+ * The prefs of an answer, when it belongs to the user this page holds. Otherwise null: the
+ * answer is neither cached nor applied, and the signed-in user is re-resolved.
+ */
+function ownAnswer(answer: OwnedPrefs): Prefs | null {
+  if (typeof user === "string" && answer.user === user) return sanitize(answer.prefs) ?? {};
+  resolveUser?.();
+  return null;
+}
+
 /** Store the server's answer for the signed-in user: memory and cache. */
 function commit(p: Prefs): void {
   const who = typeof user === "string" ? user : null;
@@ -286,8 +311,11 @@ export function reconcilePrefs(api: PrefsApi): Promise<Prefs> {
   const mine = ++seq;
   const run: Promise<Prefs> = (async () => {
     if (pendingWrite) await pendingWrite.catch(() => {});
-    const server = sanitize(await api.getPrefs()) ?? {};
-    if (mine === seq) commit(server);
+    const answer = await api.getPrefs();
+    if (mine !== seq) return sanitize(answer.prefs) ?? {};
+    const server = ownAnswer(answer);
+    if (server === null) return current ?? {};
+    commit(server);
     return server;
   })().finally(() => {
     if (inflight === run) inflight = null;
@@ -303,8 +331,11 @@ export async function savePrefs(api: PrefsApi, p: Prefs): Promise<Prefs> {
   const write = api.putPrefs(p);
   pendingWrite = write;
   try {
-    const server = sanitize(await write) ?? {};
-    if (mine === seq) commit(server);
+    const answer = await write;
+    if (mine !== seq) return sanitize(answer.prefs) ?? {};
+    const server = ownAnswer(answer);
+    if (server === null) return current ?? {};
+    commit(server);
     return server;
   } finally {
     if (pendingWrite === write) pendingWrite = null;

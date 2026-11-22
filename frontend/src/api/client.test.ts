@@ -57,13 +57,13 @@ describe("api client", () => {
   it("prefs: GET and PUT relative to the base path, PUT with csrf and JSON, errors keep the reason", async () => {
     fetchMock.mockResolvedValueOnce(json({ user: { id: "u" }, csrf: "tok" }));
     await api.login("a", "b");
-    fetchMock.mockResolvedValueOnce(json({ text: "l" }));
-    expect(await api.getPrefs()).toEqual({ text: "l" });
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ text: "l" }), { status: 200, headers: { "X-Loquent-User": "u1" } }));
+    expect(await api.getPrefs()).toEqual({ prefs: { text: "l" }, user: "u1" });
     expect(fetchMock.mock.calls[1][0]).toBe("api/prefs");
     expect(fetchMock.mock.calls[1][1].method).toBe("GET");
     expect(headersOf(1)["X-Loquent-CSRF"]).toBeUndefined();
     fetchMock.mockResolvedValueOnce(json({ density: "compact" }));
-    expect(await api.putPrefs({ density: "compact" })).toEqual({ density: "compact" });
+    expect(await api.putPrefs({ density: "compact" })).toEqual({ prefs: { density: "compact" }, user: null });
     expect(fetchMock.mock.calls[2][0]).toBe("api/prefs");
     expect(fetchMock.mock.calls[2][1].method).toBe("PUT");
     expect(headersOf(2)["X-Loquent-CSRF"]).toBe("tok");

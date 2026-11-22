@@ -1,5 +1,5 @@
 {
-  "_comment": "User CSS the server refuses (css_forbidden) and the client refuses to apply, and CSS both accept. Read by tests/test_prefs.py and src/state/appearance.test.ts. Forbidden: </style, a NUL, and @import/@layer/@property as ANY tokenizer variant reads them (CSS Syntax 3, unicode-range, narrow non-ASCII idents).",
+  "_comment": "User CSS the server refuses (css_forbidden) and the client refuses to apply, and CSS both accept. Read by tests/test_prefs.py and src/state/appearance.test.ts. Forbidden: </style, a NUL, and @import/@layer/@property as ANY tokenizer variant reads them (CSS Syntax 3, unicode-range, narrow non-ASCII idents). `variants`: the [unicode_range, narrow] tokenizer variants each side runs for that input (identical variants are collapsed).",
   "forbidden": [
     "@import url(evil.css);",
     "@import 'x.css' layer(lq.lock);",
@@ -72,6 +72,102 @@
     "@property-x { }",
     "a::before { content: \"@property --x\" }",
     "@font-face { font-family: X; src: url(x.woff2); unicode-range: U+0025-00FF, u+4?? }",
-    "a { content: \"é 中\" }"
+    "a { content: \"é 中\" }",
+    "\\40 import url(x.css);",
+    "a\\40layer{}",
+    "\\@import x;"
+  ],
+  "variants": [
+    {
+      "css": "@media x {}",
+      "variants": [
+        [
+          false,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "a { color: red }",
+      "variants": [
+        [
+          false,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "@media x {} u+1",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "@media x {} U+1",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "@media é {}",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          false,
+          true
+        ]
+      ]
+    },
+    {
+      "css": "@x é u+1",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ],
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          true
+        ]
+      ]
+    },
+    {
+      "css": "@x 😀",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          false,
+          true
+        ]
+      ]
+    }
   ]
 }

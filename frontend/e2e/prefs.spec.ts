@@ -20,7 +20,10 @@ test.afterEach(async ({ request }) => {
 });
 
 test("stored prefs and user css apply, after the developer stylesheet", async ({ page, request }) => {
-  expect((await put(request, PREFS)).status()).toBe(200);
+  const saved = await put(request, PREFS);
+  expect(saved.status()).toBe(200);
+  const owner = saved.headers()["x-loquent-user"];
+  expect(owner).toBeTruthy();
   await page.goto("/");
   const html = page.locator("html");
   await expect(html).toHaveAttribute("data-lq-theme", "editorial");
@@ -46,7 +49,7 @@ test("stored prefs and user css apply, after the developer stylesheet", async ({
   // Cached per user: the local user's id, the prefs, and the gates seen in the config.
   const entry = JSON.parse(order.cache!);
   expect(entry.prefs).toEqual(PREFS);
-  expect(typeof entry.userId).toBe("string");
+  expect(entry.userId).toBe(owner); // the id the server scopes prefs by
   expect(entry.gates).toEqual({ allow_user_prefs: true, allow_user_css: true, lock_tokens: [] });
 
   // Another device changed the prefs: on the next load the server wins over the cache.

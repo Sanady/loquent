@@ -6,11 +6,15 @@ from pathlib import Path
 import pytest
 
 from loquent.prefs import (
+    RULES_VERSION,
     Prefs,
     at_keywords,
     filter_prefs,
     forbidden_css,
     is_css_color,
+    prefs_for_get,
+    scan_variants,
+    to_stored,
     validate_prefs,
 )
 from loquent.settings import Settings
@@ -265,3 +269,53 @@ def test_max_user_css_kb_is_capped():
     assert Settings(max_user_css_kb=512).max_user_css_kb == 512
     with pytest.raises(ValidationError):
         Settings(max_user_css_kb=513)
+
+
+# ---------- Q28: fewer scans ----------
+
+
+def test_no_at_sign_skips_the_scan(monkeypatch):
+    from loquent import prefs as prefs_mod
+
+    monkeypatch.setattr(prefs_mod, "at_keywords", lambda *a, **k: ["layer"])
+    assert not forbidden_css("a { color: red } \\40 layer x; \\0040import")
+    assert forbidden_css("@x")  # with an "@" the (patched) scan runs
+    # The cheap checks run regardless.
+    assert forbidden_css("a{}</style")
+    assert forbidden_css("a{}\x00")
+
+
+@pytest.mark.parametrize(
+    ("css", "expected"),
+    [
+        ("@media x {}", [(False, False)]),
+        ("@media x {} u+1", [(False, False), (True, False)]),
+        ("@media x {} U+1", [(False, False), (True, False)]),
+        ("@media \u00e9 {}", [(False, False), (False, True)]),
+        ("@x \u00e9 u+1", [(False, False), (True, False), (False, True), (True, True)]),
+    ],
+)
+def test_scan_variants_collapse_when_identical(css, expected):
+    assert scan_variants(css) == expected
+
+
+def test_escaped_at_signs_are_not_at_keywords():
+    """Why the early return is sound: an escaped "@" never starts an at-keyword."""
+    for css in ["\\40 layer x;", "\\@layer x;", "a\\40import"]:
+        assert "import" not in at_keywords(css) and "layer" not in at_keywords(css)
+
+
+def test_prefs_for_get_and_to_stored():
+    s = Settings()
+    assert to_stored(Prefs(text="l")) == {"text": "l"}
+    assert to_stored(Prefs(css="a{}")) == {"css": "a{}", "rules_version": RULES_VERSION}
+    row = {"css": "a{}", "rules_version": RULES_VERSION}
+    assert prefs_for_get(row, s) == ({"css": "a{}"}, None)
+    assert prefs_for_get({"css": "a{}"}, s) == ({"css": "a{}"}, row)
+    assert prefs_for_get({"css": "@import 'x';", "text": "s"}, s) == ({"text": "s"}, None)
+    assert prefs_for_get({"text": "s"}, s) == ({"text": "s"}, None)
+
+
+@pytest.mark.parametrize("case", _cases()["variants"], ids=lambda c: c["css"])
+def test_scan_variants_match_the_shared_cases(case):
+    assert scan_variants(case["css"]) == [tuple(v) for v in case["variants"]]

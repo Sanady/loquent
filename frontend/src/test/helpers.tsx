@@ -1,5 +1,5 @@
 import { vi, type Mock } from "vitest";
-import type { Api, AppConfig } from "../api/client";
+import type { Api, AppConfig, OwnedPrefs, Prefs } from "../api/client";
 import { createAppStore, type AppState, type AppStore } from "../state/store";
 import { emptyView, type Item, type ThreadView } from "../state/reducer";
 
@@ -22,6 +22,9 @@ export const defaultConfig = (over: Partial<AppConfig> = {}): AppConfig => ({
   ...over,
 });
 
+/** A prefs answer as the server sends it: the prefs and their owner (the fake user "u"). */
+export const owned = (prefs: Prefs, user: string | null = "u"): OwnedPrefs => ({ prefs, user });
+
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export type FakeApi = Api & { [K in keyof Api]: Mock<any> };
 
@@ -41,8 +44,8 @@ export function fakeApi(config: AppConfig = defaultConfig(), over: Partial<Recor
     upload: vi.fn(),
     fileUrl: vi.fn(async (id: string) => ({ url: `https://files.test/${id}?sig=1` })),
     startRun: vi.fn(),
-    getPrefs: vi.fn(async () => ({})),
-    putPrefs: vi.fn(async (p: unknown) => p),
+    getPrefs: vi.fn(async () => owned({})),
+    putPrefs: vi.fn(async (p: Prefs) => owned(p)),
   };
   return { ...base, ...over } as never;
 }
