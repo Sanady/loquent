@@ -436,3 +436,74 @@ async def test_get_does_not_scan_css_it_would_drop_anyway(monkeypatch):
             await c.store.set_user_prefs(local.id, row)
             assert (await c.get("/api/prefs")).json() == expected
     assert calls == []
+
+
+async def test_delete_prefs_resets():
+    async with make_client() as c:
+        await c.put("/api/prefs", json=PREFS)
+        r = await c.delete("/api/prefs")
+        assert r.status_code == 200
+        assert r.json() == {}
+        local = await c.store.get_user_by_username("local")
+        assert r.headers["x-loquent-user"] == local.id
+        assert await c.store.get_user_prefs(local.id) == {}
+        assert (await c.delete("/api/prefs")).status_code == 200  # idempotent
+        # PUT {} still clears too.
+        await c.put("/api/prefs", json={"text": "l"})
+        assert (await c.put("/api/prefs", json={})).json() == {}
+        assert (await c.get("/api/prefs")).json() == {}
+
+
+async def test_delete_prefs_needs_auth_and_csrf():
+    async with make_client() as c:  # auth none: the header must be present
+        await c.put("/api/prefs", json={"text": "l"})
+        async with new_client(c.app) as bare:
+            r = await bare.delete("/api/prefs")
+            assert r.status_code == 403
+            assert r.json() == {"error": "csrf"}
+        assert (await c.get("/api/prefs")).json() == {"text": "l"}
+    async with make_client(settings=password_settings()) as c:
+        await add_user(c, "alice")
+        async with new_client(c.app) as anon:
+            assert (
+                await anon.delete("/api/prefs", headers={"X-Loquent-CSRF": "x"})
+            ).status_code == 401
+        csrf = await login(c, "alice")
+        await c.put("/api/prefs", json={"text": "l"}, headers={"X-Loquent-CSRF": csrf})
+        r = await c.delete("/api/prefs")
+        assert r.status_code == 403
+        r = await c.delete("/api/prefs", headers={"X-Loquent-CSRF": "nope"})
+        assert r.status_code == 403
+        assert (await c.get("/api/prefs")).json() == {"text": "l"}
+        assert (await c.delete("/api/prefs", headers={"X-Loquent-CSRF": csrf})).status_code == 200
+        assert (await c.get("/api/prefs")).json() == {}
+
+
+async def test_delete_prefs_is_owner_scoped():
+    async with make_client(settings=password_settings()) as a:
+        await add_user(a, "alice")
+        await add_user(a, "bob")
+        csrf_a = await login(a, "alice")
+        async with new_client(a.app) as b:
+            csrf_b = await login(b, "bob")
+            await a.put("/api/prefs", json={"text": "l"}, headers={"X-Loquent-CSRF": csrf_a})
+            await b.put("/api/prefs", json={"text": "s"}, headers={"X-Loquent-CSRF": csrf_b})
+            assert (
+                await b.delete("/api/prefs", headers={"X-Loquent-CSRF": csrf_b})
+            ).status_code == 200
+            assert (await b.get("/api/prefs")).json() == {}
+            assert (await a.get("/api/prefs")).json() == {"text": "l"}
+
+
+async def test_delete_prefs_works_when_the_rate_limiter_refuses():
+    async def refuse(request, user):
+        return False
+
+    async with make_client(rate_limiter=refuse) as c:
+        await c.get("/api/prefs")
+        local = await c.store.get_user_by_username("local")
+        await c.store.set_user_prefs(local.id, {"css": "a{}", "rules_version": RULES_VERSION})
+        assert (await c.put("/api/prefs", json={})).status_code == 429
+        r = await c.delete("/api/prefs")
+        assert r.status_code == 200
+        assert await c.store.get_user_prefs(local.id) == {}

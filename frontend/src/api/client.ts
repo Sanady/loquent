@@ -90,7 +90,7 @@ export interface OwnedPrefs {
   user: string | null;
 }
 
-async function prefsRequest(method: "GET" | "PUT", body?: Prefs): Promise<OwnedPrefs> {
+async function prefsRequest(method: "GET" | "PUT" | "DELETE", body?: Prefs): Promise<OwnedPrefs> {
   const headers: Record<string, string> = {};
   const init: RequestInit = { method, headers };
   if (method !== "GET") headers["X-Loquent-CSRF"] = csrfHeader();
@@ -165,6 +165,8 @@ export const api = {
   getPrefs: () => prefsRequest("GET"),
   /** Replace the prefs (`{}` clears them). A 400 has code `invalid_prefs` and a `reason`. */
   putPrefs: (prefs: Prefs) => prefsRequest("PUT", prefs),
+  /** Reset: clear the stored prefs. Not rate-limited, so recovery always works. */
+  deletePrefs: () => prefsRequest("DELETE"),
 
   /** Start a run; yields live SSE events. Throws ApiError on non-2xx. */
   async *startRun(body: RunBody, signal?: AbortSignal): AsyncIterable<StreamedEvent> {

@@ -69,6 +69,12 @@ describe("api client", () => {
     expect(headersOf(2)["X-Loquent-CSRF"]).toBe("tok");
     expect(headersOf(2)["Content-Type"]).toBe("application/json");
     expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ density: "compact" });
+    fetchMock.mockResolvedValueOnce(new Response("{}", { status: 200, headers: { "X-Loquent-User": "u1" } }));
+    expect(await api.deletePrefs()).toEqual({ prefs: {}, user: "u1" });
+    expect(fetchMock.mock.calls[3][0]).toBe("api/prefs");
+    expect(fetchMock.mock.calls[3][1].method).toBe("DELETE");
+    expect(headersOf(3)["X-Loquent-CSRF"]).toBe("tok");
+    expect(fetchMock.mock.calls[3][1].body).toBeUndefined();
     fetchMock.mockResolvedValueOnce(json({ error: "invalid_prefs", reason: "css_too_large" }, 400));
     const err = await api.putPrefs({ css: "x" }).catch((e) => e);
     expect(err).toBeInstanceOf(ApiError);

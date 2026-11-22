@@ -57,7 +57,15 @@ def routes(deps: Deps) -> list[Route]:
         out = await run_in_threadpool(filter_prefs, stored, deps.settings)
         return JSONResponse(out, headers={USER_HEADER: user.id})
 
+    async def delete_prefs(request: Request) -> JSONResponse:
+        # Reset appearance: the recovery path. CSRF and owner scope as for PUT, but no rate
+        # limit: it is idempotent, cheap (no CSS to scan) and must always work.
+        user = await deps.user(request)
+        await store.set_user_prefs(user.id, {})
+        return JSONResponse({}, headers={USER_HEADER: user.id})
+
     return [
         Route("/api/prefs", get_prefs, methods=["GET"]),
         Route("/api/prefs", put_prefs, methods=["PUT"]),
+        Route("/api/prefs", delete_prefs, methods=["DELETE"]),
     ]

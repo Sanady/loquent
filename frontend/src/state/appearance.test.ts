@@ -14,6 +14,7 @@ import {
   resetAppearance,
   savePrefs,
   onPrefsUserMismatch,
+  PrefsOwnerMismatch,
   setPrefs,
   setPrefsUser,
   USER_CSS_ID,
@@ -324,7 +325,8 @@ describe("cache and server", () => {
     expect(sheet("lq-prefs")).not.toBe("");
     const api = fakeApi();
     await resetAppearance(api);
-    expect(api.putPrefs).toHaveBeenCalledWith({});
+    expect(api.deletePrefs).toHaveBeenCalledTimes(1);
+    expect(api.putPrefs).not.toHaveBeenCalled();
     expect(cached()).toBeNull();
     expect(userCss()).toBeNull();
     expect(document.getElementById("lq-prefs")).toBeNull();
@@ -488,7 +490,8 @@ describe("answers name their owner (cross-tab race)", () => {
     expect(cachedUser()).toBe("B");
   });
 
-  it("an answer without an owner is not trusted", async () => {
+  it("an answer without an owner is not trusted, and warns once", async () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
     setPrefsUser("u");
     const resolve = vi.fn();
     onPrefsUserMismatch(resolve);
@@ -497,6 +500,8 @@ describe("answers name their owner (cross-tab race)", () => {
     expect(resolve).toHaveBeenCalled();
     expect(getPrefs()).toBeNull();
     expect(cached()).toBeNull();
+    await reconcilePrefs(api);
+    expect(warn.mock.calls.filter(([m]) => String(m).includes("X-Loquent-User"))).toHaveLength(1);
   });
 
   it("a save answered for another user is not cached", async () => {
@@ -504,7 +509,7 @@ describe("answers name their owner (cross-tab race)", () => {
     const resolve = vi.fn();
     onPrefsUserMismatch(resolve);
     const api = fakeApi(defaultConfig(), { putPrefs: vi.fn(async (p) => owned(p, "B")) });
-    await savePrefs(api, { text: "l" });
+    await expect(savePrefs(api, { text: "l" })).rejects.toBeInstanceOf(PrefsOwnerMismatch);
     expect(resolve).toHaveBeenCalledTimes(1);
     expect(cached()).toBeNull();
     expect(getPrefs()).toBeNull();

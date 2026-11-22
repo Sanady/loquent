@@ -46,6 +46,7 @@ export function fakeApi(config: AppConfig = defaultConfig(), over: Partial<Recor
     startRun: vi.fn(),
     getPrefs: vi.fn(async () => owned({})),
     putPrefs: vi.fn(async (p: Prefs) => owned(p)),
+    deletePrefs: vi.fn(async () => owned({})),
   };
   return { ...base, ...over } as never;
 }

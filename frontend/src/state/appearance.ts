@@ -29,7 +29,15 @@ export const PREFS_KEY = "lq-prefs";
 /** The `<style>` holding the user's CSS: the last child of <body>, after branding/custom.css. */
 export const USER_CSS_ID = "lq-user-css";
 
-export type PrefsApi = Pick<Api, "getPrefs" | "putPrefs">;
+export type PrefsApi = Pick<Api, "getPrefs" | "putPrefs" | "deletePrefs">;
+
+/** savePrefs rejects with this when the server answered for a user other than this page's. */
+export class PrefsOwnerMismatch extends Error {
+  constructor() {
+    super("prefs_user_mismatch");
+    this.name = "PrefsOwnerMismatch";
+  }
+}
 /** The config keys prefs depend on; null before the config has loaded. */
 export type PrefsConfig = Partial<Pick<AppConfig, "default_theme" | "themes" | "allow_user_css" | "allow_user_prefs" | "lock_tokens">>;
 
@@ -259,8 +267,15 @@ export function onPrefsUserMismatch(fn: (() => void) | null): void {
  * The prefs of an answer, when it belongs to the user this page holds. Otherwise null: the
  * answer is neither cached nor applied, and the signed-in user is re-resolved.
  */
+let warnedNoOwner = false;
+
 function ownAnswer(answer: OwnedPrefs): Prefs | null {
   if (typeof user === "string" && answer.user === user) return sanitize(answer.prefs) ?? {};
+  if (answer.user === null && !warnedNoOwner) {
+    // A proxy that drops response headers, or a server without it: prefs can't be trusted.
+    warnedNoOwner = true;
+    console.warn("loquent appearance: the prefs answer has no X-Loquent-User header; ignored.");
+  }
   resolveUser?.();
   return null;
 }
@@ -303,6 +318,9 @@ function cachedOwner(): string | null | undefined {
  * one request, a call waits for a save or Reset in progress, and a response that a later save,
  * Reset or sign-out has overtaken is not applied. Rejects when the fetch fails (nothing
  * changes). In safe mode nothing is fetched.
+ *
+ * Render getPrefs()/usePrefs(), never this return value: when the answer was overtaken or
+ * belongs to another user, the value returned is not what the page applies.
  */
 export function reconcilePrefs(api: PrefsApi): Promise<Prefs> {
   // Safe mode fetches nothing; nor does anything run before the signed-in user is known.
@@ -324,7 +342,13 @@ export function reconcilePrefs(api: PrefsApi): Promise<Prefs> {
   return run;
 }
 
-/** Explicit save (the Appearance panel): PUT the whole set, then cache and apply the result. */
+/**
+ * Explicit save (the Appearance panel): PUT the whole set, then cache and apply the result.
+ * Rejects with PrefsOwnerMismatch when the server answered for another user (nothing is
+ * cached or applied; the signed-in user is re-resolved), and with the ApiError of a refused
+ * PUT. Render getPrefs()/usePrefs(), never the return value: a save overtaken by a later save,
+ * Reset or sign-out returns the server's answer without applying it.
+ */
 export async function savePrefs(api: PrefsApi, p: Prefs): Promise<Prefs> {
   const mine = ++seq;
   inflight = null;
@@ -334,7 +358,7 @@ export async function savePrefs(api: PrefsApi, p: Prefs): Promise<Prefs> {
     const answer = await write;
     if (mine !== seq) return sanitize(answer.prefs) ?? {};
     const server = ownAnswer(answer);
-    if (server === null) return current ?? {};
+    if (server === null) throw new PrefsOwnerMismatch();
     commit(server);
     return server;
   } finally {
@@ -344,12 +368,13 @@ export async function savePrefs(api: PrefsApi, p: Prefs): Promise<Prefs> {
 
 /**
  * Reset appearance: clear the cache and the applied prefs and user CSS at once (so it works
- * even when the request fails), then PUT `{}` to clear the server copy. Works in safe mode.
+ * even when the request fails), then DELETE api/prefs to clear the server copy (not
+ * rate-limited, so recovery always works). Works in safe mode.
  */
 export async function resetAppearance(api: PrefsApi): Promise<void> {
   clearPrefs();
   setPrefs({}, typeof user === "string" ? user : null);
-  const write = api.putPrefs({});
+  const write = api.deletePrefs();
   pendingWrite = write;
   try {
     await write;
