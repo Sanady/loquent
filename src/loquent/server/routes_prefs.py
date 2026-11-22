@@ -18,7 +18,7 @@ from starlette.routing import Route
 
 from loquent.prefs import PrefsError, filter_prefs, prefs_for_get, to_stored, validate_prefs
 
-from .deps import Deps, json_body
+from .deps import ApiError, Deps, json_body
 
 USER_HEADER = "X-Loquent-User"
 
@@ -34,15 +34,15 @@ def routes(deps: Deps) -> list[Route]:
         user = await deps.user(request)
         stored = await store.get_user_prefs(user.id)
         # Settings may have changed since the row was written: serve only what they allow.
-        out, upgraded = await run_in_threadpool(prefs_for_get, stored, deps.settings)
-        # A row last checked under older CSS rules passed today's: mark it, so the next GET
-        # skips the scan. Only if it is still the row we read (a PUT may have landed since).
-        if upgraded is not None and await store.get_user_prefs(user.id) == stored:
-            await store.set_user_prefs(user.id, upgraded)
+        # Read-only: a GET never writes the row (it could overwrite a concurrent PUT).
+        out = await run_in_threadpool(prefs_for_get, stored, deps.settings)
         return JSONResponse(out, headers={USER_HEADER: user.id})
 
     async def put_prefs(request: Request) -> JSONResponse:
         user = await deps.user(request)  # CSRF as for every non-GET route
+        # The same policy as sends and uploads: a PUT can cost a large CSS scan.
+        if deps.rate_limiter is not None and not await deps.rate_limiter(request, user):
+            raise ApiError(429, "rate_limited")
         body = await json_body(request, _AnyJson)
         try:
             prefs = await run_in_threadpool(validate_prefs, body.root, deps.settings)

@@ -535,22 +535,20 @@ def to_stored(prefs: Prefs) -> dict:
     return row
 
 
-def prefs_for_get(stored: dict, settings: Settings) -> tuple[dict, dict | None]:
-    """GET: the prefs to serve, and an upgraded row to store (or None). Scans CSS at most once.
+def prefs_for_get(stored: dict, settings: Settings) -> dict:
+    """GET: the prefs to serve. Scans the CSS at most once, and never changes the row.
 
-    A row whose CSS was checked under older rules (or none) is scanned once more: when it
-    passes, the row comes back marked with the current ``RULES_VERSION`` so later GETs skip
-    the scan; when it fails, its CSS is left out of the answer but stays stored (a read never
-    deletes user data), and is scanned again on the next GET.
+    CSS checked under the current ``RULES_VERSION`` (stored by a PUT) is not scanned again. A
+    row with an older version, or none, is scanned on every GET until the user's next PUT
+    rewrites it: a GET never writes (a write-back could overwrite a concurrent PUT). CSS that
+    today's rules refuse is left out of the answer and stays stored.
 
     CPU-bound on large CSS: call it off the event loop (``run_in_threadpool``).
     """
     if not isinstance(stored, dict) or stored.get("rules_version") == RULES_VERSION:
-        return filter_prefs(stored, settings), None
+        return filter_prefs(stored, settings)
     css = stored.get("css")
-    if isinstance(css, str) and css and not forbidden_css(css):
-        upgraded = {**stored, "rules_version": RULES_VERSION}
-        return filter_prefs(upgraded, settings), upgraded
-    # No CSS, or CSS today's rules refuse: everything else needs no scan.
-    rest = {k: v for k, v in stored.items() if k != "css"}
-    return filter_prefs({**rest, "rules_version": RULES_VERSION}, settings), None
+    passes = isinstance(css, str) and bool(css) and not forbidden_css(css)
+    # Scanned just now: mark a local copy as checked so filter_prefs doesn't scan it again.
+    view = {k: v for k, v in stored.items() if k != "css" or passes}
+    return filter_prefs({**view, "rules_version": RULES_VERSION}, settings)

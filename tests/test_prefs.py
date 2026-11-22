@@ -310,10 +310,10 @@ def test_prefs_for_get_and_to_stored():
     assert to_stored(Prefs(text="l")) == {"text": "l"}
     assert to_stored(Prefs(css="a{}")) == {"css": "a{}", "rules_version": RULES_VERSION}
     row = {"css": "a{}", "rules_version": RULES_VERSION}
-    assert prefs_for_get(row, s) == ({"css": "a{}"}, None)
-    assert prefs_for_get({"css": "a{}"}, s) == ({"css": "a{}"}, row)
-    assert prefs_for_get({"css": "@import 'x';", "text": "s"}, s) == ({"text": "s"}, None)
-    assert prefs_for_get({"text": "s"}, s) == ({"text": "s"}, None)
+    assert prefs_for_get(row, s) == {"css": "a{}"}
+    assert prefs_for_get({"css": "a{}"}, s) == {"css": "a{}"}
+    assert prefs_for_get({"css": "@import 'x';", "text": "s"}, s) == {"text": "s"}
+    assert prefs_for_get({"text": "s"}, s) == {"text": "s"}
 
 
 @pytest.mark.parametrize("case", _cases()["variants"], ids=lambda c: c["css"])

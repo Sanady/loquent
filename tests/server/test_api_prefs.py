@@ -1,5 +1,7 @@
 """GET/PUT /api/prefs: owner scoping, CSRF in both auth modes, validation and filtering."""
 
+import json
+
 from srv import add_user, login, make_client, new_client, password_settings
 
 from loquent.prefs import RULES_VERSION
@@ -131,9 +133,8 @@ async def test_get_drops_theme_no_longer_allowed():
         r = await c.get("/api/prefs")
         assert r.status_code == 200
         assert r.json() == {"accent": "#e11d48", "text": "l", "css": "a{}"}
-        # The theme stays stored: allowing it again brings it back. (The read only marked the
-        # row's CSS as checked under the current rules.)
-        assert await c.store.get_user_prefs(local.id) == {**stored, "rules_version": RULES_VERSION}
+        # The row is untouched: allowing the theme again brings it back.
+        assert await c.store.get_user_prefs(local.id) == stored
 
 
 async def test_get_filters_by_current_settings():
@@ -226,30 +227,108 @@ async def test_put_stores_the_rules_version_and_get_skips_the_scan(monkeypatch):
         assert calls == []
 
 
-async def test_get_rescans_rows_from_older_rules_once():
+async def test_get_never_writes_the_row(monkeypatch):
+    """Q29: a GET is read-only, for current, old and unversioned rows alike (a write-back
+    could overwrite a concurrent PUT)."""
+    async with make_client() as c:
+        await c.get("/api/prefs")
+        local = await c.store.get_user_by_username("local")
+        writes = []
+        real_set = c.store.set_user_prefs
+
+        async def spy(user_id, prefs):
+            writes.append(prefs)
+            await real_set(user_id, prefs)
+
+        rows = [
+            {"css": "@media x { a{} }", "text": "l"},  # before rules_version
+            {"css": "@media x { a{} }", "rules_version": RULES_VERSION - 1},
+            {"css": "@property --x { syntax: '*'; inherits: false }", "text": "l"},
+            {"css": "a{}", "rules_version": RULES_VERSION},
+            {"theme": "neon", "junk": [1, {"a": None}], "text": "s"},
+        ]
+        for row in rows:
+            await real_set(local.id, row)
+            before = json.dumps(await c.store.get_user_prefs(local.id), sort_keys=True)
+            monkeypatch.setattr(c.store, "set_user_prefs", spy)
+            for _ in range(2):
+                assert (await c.get("/api/prefs")).status_code == 200
+            monkeypatch.setattr(c.store, "set_user_prefs", real_set)
+            after = json.dumps(await c.store.get_user_prefs(local.id), sort_keys=True)
+            assert after == before, row
+        assert writes == []
+
+
+async def test_get_scans_old_rows_every_time_until_a_put():
     from loquent import prefs as prefs_mod
 
     async with make_client() as c:
         await c.get("/api/prefs")
         local = await c.store.get_user_by_username("local")
-        # A row from before rules_version: scanned, passes, and is marked.
-        await c.store.set_user_prefs(local.id, {"css": "@media x { a{} }", "text": "l"})
-        assert (await c.get("/api/prefs")).json() == {"css": "@media x { a{} }", "text": "l"}
-        assert (await c.store.get_user_prefs(local.id))["rules_version"] == RULES_VERSION
-        # A row whose CSS today's rules refuse (stored under older ones): the CSS is left out
-        # of every answer but kept, and the rest is served.
-        old = {"css": "@property --x { syntax: '*'; inherits: false }", "text": "l"}
-        await c.store.set_user_prefs(local.id, {**old, "rules_version": RULES_VERSION - 1})
-        assert (await c.get("/api/prefs")).json() == {"text": "l"}
-        assert (await c.store.get_user_prefs(local.id))["css"] == old["css"]
-        assert (await c.store.get_user_prefs(local.id))["rules_version"] == RULES_VERSION - 1
-        # A row that claims the current version but holds forbidden CSS (tampered, or a bug):
-        # the cheap checks still run on every GET.
+        old = {"css": "@media x { a{} }", "text": "l"}
+        await c.store.set_user_prefs(local.id, old)
+        calls = []
+        real = prefs_mod.forbidden_css
+        prefs_mod.forbidden_css = lambda css: calls.append(css) or real(css)
+        try:
+            for _ in range(2):
+                assert (await c.get("/api/prefs")).json() == old
+            assert len(calls) == 2  # once per GET, never twice in one
+            # Refused under today's rules: left out of the answer, kept in the store.
+            bad = {"css": "@property --x { syntax: '*'; inherits: false }", "text": "l"}
+            await c.store.set_user_prefs(local.id, bad)
+            assert (await c.get("/api/prefs")).json() == {"text": "l"}
+            assert await c.store.get_user_prefs(local.id) == bad
+            # A PUT rewrites the row with the current version: GETs stop scanning.
+            await c.put("/api/prefs", json=old)
+            calls.clear()
+            assert (await c.get("/api/prefs")).json() == old
+            assert calls == []
+        finally:
+            prefs_mod.forbidden_css = real
+        # A row claiming the current version still gets the cheap checks on every GET.
         await c.store.set_user_prefs(
             local.id, {"css": "a{}</style>", "rules_version": RULES_VERSION}
         )
         assert (await c.get("/api/prefs")).json() == {}
-        assert prefs_mod.RULES_VERSION == RULES_VERSION
+
+
+async def test_put_prefs_is_rate_limited_like_sends_and_uploads():
+    seen = []
+
+    async def limiter(request, user):
+        seen.append((request.method, request.url.path))
+        return False
+
+    async with make_client(rate_limiter=limiter) as c:
+        r = await c.put("/api/prefs", json={"css": "a{}"})
+        assert r.status_code == 429
+        assert r.json() == {"error": "rate_limited"}
+        assert seen == [("PUT", "/api/prefs")]
+        assert (await c.get("/api/prefs")).json() == {}  # nothing stored; GET not limited
+        assert seen == [("PUT", "/api/prefs")]
+
+
+async def test_stale_csrf_from_another_session_cannot_write_prefs():
+    """Password mode: a tab still holding A's CSRF token, under B's session cookie (B signed
+    in in another tab), is refused: the token is bound to the session. A cross-user PUT can
+    only happen in auth none, which has one identity."""
+    async with make_client(settings=password_settings()) as c:
+        await add_user(c, "alice")
+        await add_user(c, "bob")
+        csrf_a = await login(c, "alice")
+        csrf_b = await login(c, "bob")  # same cookie jar: the session is now bob's
+        assert csrf_a != csrf_b
+        r = await c.put("/api/prefs", json={"text": "l"}, headers={"X-Loquent-CSRF": csrf_a})
+        assert r.status_code == 403
+        assert r.json() == {"error": "csrf"}
+        bob = await c.store.get_user_by_username("bob")
+        alice = await c.store.get_user_by_username("alice")
+        assert await c.store.get_user_prefs(bob.id) == {}
+        assert await c.store.get_user_prefs(alice.id) == {}
+        r = await c.put("/api/prefs", json={"text": "l"}, headers={"X-Loquent-CSRF": csrf_b})
+        assert r.status_code == 200
+        assert r.headers["x-loquent-user"] == bob.id
 
 
 async def test_large_css_put_and_get_are_fast_and_off_the_event_loop():

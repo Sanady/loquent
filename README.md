@@ -691,8 +691,9 @@ app = App(
   is answered `401`. The mode `"password"` is reserved for the built-in sign-in. The
   loopback-only rule of `auth=none` does not apply to your authenticator, and file URLs are
   still signed with `secret_key`.
-- **`rate_limiter=`**: `async (request, user) -> bool`, called before every run start and
-  upload; `False` is answered `429 {"error": "rate_limited"}`.
+- **`rate_limiter=`**: `async (request, user) -> bool`, called before every run start,
+  upload and appearance save (`PUT /api/prefs`); `False` is answered
+  `429 {"error": "rate_limited"}`.
 
 ## FAQ
 
