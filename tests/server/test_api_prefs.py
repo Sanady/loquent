@@ -507,3 +507,72 @@ async def test_delete_prefs_works_when_the_rate_limiter_refuses():
         r = await c.delete("/api/prefs")
         assert r.status_code == 200
         assert await c.store.get_user_prefs(local.id) == {}
+
+
+# Q31: a PUT replaces what the client can see and keeps what the settings hide from it.
+
+
+async def _local_with(c, stored: dict) -> str:
+    await c.get("/api/prefs")
+    local = await c.store.get_user_by_username("local")
+    await c.store.set_user_prefs(local.id, stored)
+    return local.id
+
+
+async def test_put_keeps_a_locked_accent():
+    async with make_client(settings=Settings(lock_tokens=["accent"])) as c:
+        uid = await _local_with(c, {"accent": "#e11d48", "text": "l"})
+        r = await c.put("/api/prefs", json={"density": "compact"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"density": "compact"}  # the answer is filtered like a GET
+        assert await c.store.get_user_prefs(uid) == {"accent": "#e11d48", "density": "compact"}
+
+
+async def test_put_keeps_css_while_user_css_is_off_with_its_rules_version():
+    stored = {"css": "a{}", "rules_version": RULES_VERSION - 1, "theme": "midnight"}
+    async with make_client(settings=Settings(allow_user_css=False)) as c:
+        uid = await _local_with(c, stored)
+        r = await c.put("/api/prefs", json={"text": "s"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"text": "s"}
+        # The CSS comes back untouched, under the version it was checked with (so a later GET
+        # with CSS allowed again re-scans it as an old row).
+        assert await c.store.get_user_prefs(uid) == {
+            "css": "a{}",
+            "rules_version": RULES_VERSION - 1,
+            "text": "s",
+        }
+    async with make_client(settings=Settings(allow_user_css=False)) as c:
+        uid = await _local_with(c, {"css": "a{}"})  # a row from before rules_version
+        await c.put("/api/prefs", json={})
+        assert await c.store.get_user_prefs(uid) == {"css": "a{}"}
+
+
+async def test_put_keeps_a_theme_no_longer_allowed_until_another_is_chosen():
+    async with make_client(settings=Settings(themes=["graphite", "midnight"])) as c:
+        uid = await _local_with(c, {"theme": "editorial", "text": "l"})
+        r = await c.put("/api/prefs", json={"text": "s"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"text": "s"}
+        assert await c.store.get_user_prefs(uid) == {"theme": "editorial", "text": "s"}
+        # Choosing a visible theme replaces it.
+        await c.put("/api/prefs", json={"theme": "midnight"})
+        assert await c.store.get_user_prefs(uid) == {"theme": "midnight"}
+
+
+async def test_put_clears_a_visible_key_it_omits_and_delete_clears_hidden_ones():
+    async with make_client(settings=Settings(lock_tokens=["accent"])) as c:
+        uid = await _local_with(c, {"accent": "#e11d48", "css": "a{}", "theme": "midnight"})
+        await c.put("/api/prefs", json={"theme": "midnight"})
+        # css is visible: omitted, so cleared. The locked accent is hidden: kept.
+        assert await c.store.get_user_prefs(uid) == {"accent": "#e11d48", "theme": "midnight"}
+        await c.delete("/api/prefs")
+        assert await c.store.get_user_prefs(uid) == {}
+
+
+async def test_put_with_prefs_disabled_keeps_nothing_hidden():
+    # Everything is hidden then, and the only PUT allowed is {}: it still clears the row.
+    async with make_client(settings=Settings(allow_user_prefs=False)) as c:
+        uid = await _local_with(c, {"accent": "#e11d48", "text": "l"})
+        assert (await c.put("/api/prefs", json={})).status_code == 200
+        assert await c.store.get_user_prefs(uid) == {}

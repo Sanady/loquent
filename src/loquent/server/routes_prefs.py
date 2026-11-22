@@ -1,4 +1,4 @@
-"""The signed-in user's appearance prefs: GET and PUT /api/prefs.
+"""The signed-in user's appearance prefs: GET, PUT and DELETE /api/prefs.
 
 Validating and filtering user CSS is CPU-bound (up to ``max_user_css_kb``), so both run in the
 threadpool: one user's stylesheet never stalls the event loop that streams everyone's runs.
@@ -16,7 +16,14 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
-from loquent.prefs import PrefsError, filter_prefs, prefs_for_get, to_stored, validate_prefs
+from loquent.prefs import (
+    PrefsError,
+    filter_prefs,
+    hidden_stored,
+    prefs_for_get,
+    to_stored,
+    validate_prefs,
+)
 
 from .deps import ApiError, Deps, json_body
 
@@ -52,8 +59,12 @@ def routes(deps: Deps) -> list[Route]:
                 status_code=400,
                 headers={USER_HEADER: user.id},
             )
-        stored = to_stored(prefs)  # carries RULES_VERSION: GETs don't scan this CSS again
-        await store.set_user_prefs(user.id, stored)  # replace, not merge
+        # Replace what the client can see; keep what today's settings hide from it (a locked
+        # accent, CSS while user CSS is off, a theme no longer allowed: Ruling Q31). The body
+        # can't carry those keys, so the visible set always wins where both could apply.
+        hidden = hidden_stored(await store.get_user_prefs(user.id), deps.settings)
+        stored = {**hidden, **to_stored(prefs)}  # new CSS carries RULES_VERSION
+        await store.set_user_prefs(user.id, stored)
         out = await run_in_threadpool(filter_prefs, stored, deps.settings)
         return JSONResponse(out, headers={USER_HEADER: user.id})
 

@@ -393,7 +393,8 @@ button and the panel are not rendered.
   layout works) opens the panel scrolled to Reset from anywhere, even when user CSS hides the
   header. `?safe=1` skips the user's prefs and CSS for one page load and shows a banner, "Safe
   mode: your custom appearance is off for this page", with **Reset appearance**.
-- **API.** `GET /api/prefs`, `PUT /api/prefs` (replace) and `DELETE /api/prefs` (Reset,
+- **API.** `GET /api/prefs`, `PUT /api/prefs` (replaces the keys the user can see, keeps
+  stored ones the settings hide, such as a locked accent) and `DELETE /api/prefs` (Reset,
   never rate-limited). The panel maps the server's refusal reasons (`css_too_large`,
   `css_forbidden`, `theme_not_allowed`, `prefs_disabled`, `accent_invalid`, `accent_locked`,
   `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself

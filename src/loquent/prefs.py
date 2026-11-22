@@ -535,6 +535,31 @@ def to_stored(prefs: Prefs) -> dict:
     return row
 
 
+def hidden_stored(stored: dict, settings: Settings) -> dict:
+    """The stored keys today's settings hide from the client, to keep through a PUT.
+
+    A PUT replaces the keys the client can see; it must not delete what the client was never
+    shown (Ruling Q31): a locked ``accent``, ``css`` while ``allow_user_css`` is off (with the
+    ``rules_version`` it was checked under, absent for older rows) and a ``theme`` no longer
+    in ``themes``. The values go back as stored, without re-validation: the incoming body
+    can't hold these keys (validation refuses each of them), and GET still filters them.
+    With ``allow_user_prefs`` off nothing is kept, so PUT ``{}`` still clears the row.
+    """
+    if not isinstance(stored, dict) or not settings.allow_user_prefs:
+        return {}
+    out: dict[str, Any] = {}
+    if "accent" in settings.lock_tokens and "accent" in stored:
+        out["accent"] = stored["accent"]
+    if not settings.allow_user_css and "css" in stored:
+        out["css"] = stored["css"]
+        if "rules_version" in stored:
+            out["rules_version"] = stored["rules_version"]
+    theme = stored.get("theme")
+    if isinstance(theme, str) and theme != "system" and theme not in settings.themes:
+        out["theme"] = theme
+    return out
+
+
 def prefs_for_get(stored: dict, settings: Settings) -> dict:
     """GET: the prefs to serve. Scans the CSS at most once, and never changes the row.
 

@@ -568,7 +568,7 @@ The prefs API, used by the panel:
 | Method | Path | Does |
 |---|---|---|
 | `GET` | `/api/prefs` | The signed-in user's prefs, minus anything today's settings no longer allow. |
-| `PUT` | `/api/prefs` | Replace them: `{"theme", "accent", "text", "density", "css"}`, every key optional. Goes through `rate_limiter`, like runs and uploads. |
+| `PUT` | `/api/prefs` | Replace them: `{"theme", "accent", "text", "density", "css"}`, every key optional, and a key left out is cleared. Stored keys the settings hide (a locked `accent`, `css` while `allow_user_css` is off, a theme no longer in `themes`) are kept. Goes through `rate_limiter`, like runs and uploads. |
 | `DELETE` | `/api/prefs` | Clear them (Reset). Never rate-limited, so recovery always works. |
 
 `PUT` and `DELETE` need the `X-Loquent-CSRF` header, as every other write does. A refused
