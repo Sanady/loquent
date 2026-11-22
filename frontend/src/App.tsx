@@ -145,7 +145,8 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
     }
     wasModal.current = true;
     document.querySelector<HTMLElement>(`#${NAV_ID} button`)?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setDrawerOpen(false);
+    // An Escape something else already handled (the Appearance panel) leaves the drawer open.
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && setDrawerOpen(false);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [drawerModal]);

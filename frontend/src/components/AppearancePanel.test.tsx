@@ -4,6 +4,9 @@ import { App } from "../App";
 import { ApiError, type AppConfig } from "../api/client";
 import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, setPrefs, USER_CSS_ID } from "../state/appearance";
 import { createAppStore } from "../state/store";
+import appearanceCss from "../styles/components/appearance.css?raw";
+import { contrast, parseColor } from "../theme";
+import { THEMES, THEME_TOKENS } from "../themes";
 import { defaultConfig, fakeApi, owned } from "../test/helpers";
 
 vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
@@ -45,7 +48,7 @@ describe("AppearancePanel", () => {
     const dialog = await openPanel();
     const themes = within(within(dialog).getByRole("group", { name: "Theme" })).getAllByRole("radio");
     // System first, then the allowed themes in configured order.
-    expect(themes.map((r) => r.getAttribute("aria-label"))).toEqual(["System", "Midnight", "Graphite"]);
+    expect(themes.map((r) => r.getAttribute("aria-label"))).toEqual(["System, follows your device", "Midnight", "Graphite"]);
     // Each card is a live preview: its own theme tokens scope to it.
     const cards = dialog.querySelectorAll(".lq-theme-card [data-lq-theme]");
     expect([...cards].map((c) => c.getAttribute("data-lq-theme"))).toEqual(["graphite", "midnight", "midnight", "graphite"]);
@@ -77,9 +80,13 @@ describe("AppearancePanel", () => {
     expect(within(group).getByRole("radio", { name: "Theme default" })).toHaveProperty("checked", true);
     fireEvent.click(within(group).getByRole("radio", { name: "Rose" }));
     await vi.waitFor(() => expect(document.getElementById("lq-prefs")?.textContent).toContain("--lq-accent: #e11d48"));
-    fireEvent.change(within(group).getByLabelText("Custom accent color"), { target: { value: "#123456" } });
+    const custom = within(group).getByLabelText("Custom accent color");
+    expect(custom.hasAttribute("aria-describedby")).toBe(false);
+    fireEvent.change(custom, { target: { value: "#123456" } });
     await vi.waitFor(() => expect(document.getElementById("lq-prefs")?.textContent).toContain("#123456"));
     expect(within(group).getByRole("radio", { name: "Rose" })).toHaveProperty("checked", false);
+    // No radio is checked then: the custom colour says it is the selected one.
+    expect(document.getElementById(custom.getAttribute("aria-describedby")!)?.textContent).toBe("Selected");
   });
 
   it("css editor hidden when user css disabled", async () => {
@@ -108,10 +115,55 @@ describe("AppearancePanel", () => {
     expect(localStorage.getItem(PREFS_KEY)).toBeNull();
     vi.useRealTimers();
     // Closing without saving goes back to the saved prefs.
-    fireEvent.keyDown(dialog, { key: "Escape" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
     expect(screen.queryByRole("dialog")).toBeNull();
     expect(userCss()).toBeNull();
     expect(api.putPrefs).not.toHaveBeenCalled();
+  });
+
+  it("Escape and the scrim ask before discarding unsaved changes; Cancel and Close don't", async () => {
+    await renderApp();
+    let dialog = await openPanel();
+    const textbox = within(dialog).getByRole("textbox", { name: "Custom CSS" });
+    textbox.focus();
+    fireEvent.change(textbox, { target: { value: "a { color: red }" } });
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Large" }));
+
+    // Escape while typing: the panel stays and asks; the draft is still shown.
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    const ask = within(dialog).getByRole("group", { name: "Discard unsaved changes?" });
+    expect(document.activeElement).toBe(within(ask).getByRole("button", { name: "Keep editing" }));
+    expect(html().getAttribute("data-lq-text")).toBe("l");
+    expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull(); // the confirm takes its place
+    // Keep editing: back where the user was, nothing lost.
+    fireEvent.click(within(ask).getByRole("button", { name: "Keep editing" }));
+    expect(document.activeElement).toBe(textbox);
+    expect(within(dialog).queryByRole("group", { name: "Discard unsaved changes?" })).toBeNull();
+    expect((textbox as HTMLTextAreaElement).value).toBe("a { color: red }");
+    // Escape on the confirm backs out of it, too.
+    fireEvent.keyDown(textbox, { key: "Escape" });
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeTruthy();
+    expect(within(dialog).queryByRole("group", { name: "Discard unsaved changes?" })).toBeNull();
+    // An Escape that ends an input method composition is the IME's, not ours.
+    fireEvent.keyDown(textbox, { key: "Escape", isComposing: true });
+    expect(within(dialog).queryByRole("group", { name: "Discard unsaved changes?" })).toBeNull();
+
+    // The scrim asks too; Discard closes and reverts.
+    fireEvent.click(document.querySelector(".lq-ap-scrim")!);
+    fireEvent.click(within(dialog).getByRole("button", { name: "Discard" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(html().getAttribute("data-lq-text")).toBe("m");
+
+    // Close (×) is immediate even with unsaved changes.
+    dialog = await openPanel();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Small" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    // Nothing unsaved: Escape and the scrim close at once.
+    await openPanel();
+    fireEvent.click(document.querySelector(".lq-ap-scrim")!);
+    expect(screen.queryByRole("dialog")).toBeNull();
   });
 
   it("choices preview at once and Cancel reverts them", async () => {
@@ -137,9 +189,16 @@ describe("AppearancePanel", () => {
     expect(save).toHaveProperty("disabled", true); // nothing changed yet
     fireEvent.click(within(dialog).getByRole("radio", { name: "Midnight" }));
     fireEvent.change(within(dialog).getByRole("textbox", { name: "Custom CSS" }), { target: { value: "a { color: red }" } });
+    // The status region is there from the start (empty), so its new text is announced.
+    const status = dialog.querySelector(".lq-ap-foot [role=status]")!;
+    expect(status.textContent).toBe("");
+    save.focus();
     fireEvent.click(save);
     await vi.waitFor(() => expect(api.putPrefs).toHaveBeenCalledWith({ theme: "midnight", css: "a { color: red }" }));
-    await within(dialog).findByText("Saved.");
+    await vi.waitFor(() => expect(status.textContent).toBe("Saved."));
+    expect(dialog.querySelector(".lq-ap-foot [role=status]")).toBe(status);
+    // Save is disabled now; focus moved on rather than dropping to <body>.
+    expect(document.activeElement).toBe(within(dialog).getByRole("button", { name: "Close" }));
     // The saved set is what the page shows and caches, and it stays after the panel closes.
     expect(getPrefs()).toEqual({ theme: "midnight", css: "a { color: red }" });
     expect(JSON.parse(localStorage.getItem(PREFS_KEY)!).prefs).toEqual({ theme: "midnight", css: "a { color: red }" });
@@ -207,6 +266,22 @@ describe("AppearancePanel", () => {
     expect(appearanceButton().getAttribute("aria-expanded")).toBe("false");
   });
 
+  it("one Escape closes the panel opened over the narrow drawer, not the drawer too", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("max-width"), addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
+    try {
+      await renderApp();
+      fireEvent.click(screen.getByRole("button", { name: /show chats/i }));
+      expect(document.querySelector('[data-lq-part~="drawer"]')).not.toBeNull();
+      shortcut();
+      const dialog = await screen.findByRole("dialog", { name: "Appearance" });
+      fireEvent.keyDown(dialog, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.querySelector('[data-lq-part~="drawer"]')).not.toBeNull();
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("theme cards are disabled while a ?theme= preview is active; other sections work", async () => {
     window.history.replaceState(null, "", "/?theme=midnight");
     await renderApp(defaultConfig({ default_theme: "graphite" }));
@@ -251,7 +326,7 @@ describe("AppearancePanel", () => {
 
     it.each([
       ["css_too_large", "Custom CSS is over the 32 KB limit."],
-      ["css_forbidden", "Custom CSS can't use @import, @layer or @property."],
+      ["css_forbidden", "Custom CSS can't use @import, @layer, @property or a closing </style> tag."],
       ["theme_not_allowed", "That theme isn't available any more. Pick another one."],
       ["prefs_disabled", "Personal appearance settings are turned off for this app."],
       ["accent_invalid", "That accent isn't a color the app can use. Pick another one."],
@@ -279,7 +354,7 @@ describe("AppearancePanel", () => {
     it("forbidden css is caught before Save, with nothing sent", async () => {
       const { api, dialog } = await save({}, "@import url(x.css);");
       const textbox = within(dialog).getByRole("textbox", { name: "Custom CSS" });
-      expect((await within(dialog).findByRole("alert")).textContent).toBe("Custom CSS can't use @import, @layer or @property.");
+      expect((await within(dialog).findByRole("alert")).textContent).toBe("Custom CSS can't use @import, @layer, @property or a closing </style> tag.");
       expect(textbox.getAttribute("aria-invalid")).toBe("true");
       expect(api.putPrefs).not.toHaveBeenCalled();
     });
@@ -306,10 +381,19 @@ describe("AppearancePanel", () => {
       const { api } = await renderApp();
       const banner = screen.getByRole("region", { name: "Safe mode" });
       expect(banner.textContent).toContain("Safe mode: your custom appearance is off for this page");
-      fireEvent.click(within(banner).getByRole("button", { name: "Reset appearance" }));
+      const status = within(banner).getByRole("status");
+      expect(status.textContent).toBe("");
+      const reset = within(banner).getByRole("button", { name: "Reset appearance" });
+      reset.focus();
+      fireEvent.click(reset);
       await vi.waitFor(() => expect(api.deletePrefs).toHaveBeenCalled());
-      await within(banner).findByText(/Appearance reset/);
-      expect(within(banner).getByRole("link", { name: "Leave safe mode" }).getAttribute("href")).toBe("/");
+      await vi.waitFor(() => expect(status.textContent).toBe("Appearance reset."));
+      expect(within(banner).getByRole("status")).toBe(status);
+      const leave = within(banner).getByRole("link", { name: "Leave safe mode" });
+      expect(leave.getAttribute("href")).toBe("/");
+      // The Reset button is gone; focus moved on to the way out.
+      expect(within(banner).queryByRole("button", { name: "Reset appearance" })).toBeNull();
+      expect(document.activeElement).toBe(leave);
     });
 
     it("the panel offers only Reset (nothing it showed could be saved over the real prefs)", async () => {
@@ -347,6 +431,23 @@ describe("AppearancePanel", () => {
       expect(seen).not.toContain(null); // never stripped on the way
     } finally {
       watch.disconnect();
+    }
+  });
+});
+
+describe("appearance.css", () => {
+  it("the chosen segment has an accent border of 3:1 or better against its fill and the track, in every theme", () => {
+    const rule = /\.lq-seg-opt:has\(input:checked\)\s*\{([^}]*)\}/.exec(appearanceCss)?.[1] ?? "";
+    expect(rule).toMatch(/border-color:\s*var\(--lq-accent\)/);
+    expect(rule).toMatch(/background:\s*var\(--lq-surface-raised\)/);
+    expect(appearanceCss).toMatch(/\.lq-seg\s*\{[^}]*background:\s*var\(--lq-bg-subtle\)/);
+    expect(/\.lq-seg-opt\s*\{[^}]*border:\s*2px solid transparent/.test(appearanceCss)).toBe(true);
+    for (const t of THEMES) {
+      const tok = THEME_TOKENS[t];
+      for (const against of ["surface-raised", "bg-subtle"] as const) {
+        const ratio = contrast(parseColor(tok.accent)!, parseColor(tok[against])!);
+        expect(ratio, `${t}: accent on ${against}`).toBeGreaterThanOrEqual(3);
+      }
     }
   });
 });

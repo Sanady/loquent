@@ -192,7 +192,8 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   tokens, so the cards stay true whatever theme the page is in; "System" shows its light and
   dark pair split on a diagonal. The chosen card takes the `accent` border and `accent-soft`
   wash; accent swatches are rings in `text` colour; text size and density are segmented
-  controls; custom CSS is a `code-bg` monospace editor with a byte counter.
+  controls whose chosen segment carries an `accent` border; custom CSS is a `code-bg`
+  monospace editor with a byte counter.
 - **Motion.** `--lq-duration-fast` 120ms and `--lq-duration-normal` 200ms on
   `cubic-bezier(0.2, 0, 0, 1)`; both drop to 0 under `prefers-reduced-motion: reduce`.
 
@@ -380,13 +381,15 @@ button and the panel are not rendered.
 
 - **Draft, preview, Save.** Every change previews on the page at once (custom CSS 300 ms after
   typing stops) and is stored only on Save. Closing the panel without saving returns to the
-  saved prefs.
+  saved prefs; Escape or a scrim click with unsaved changes first asks "Discard unsaved
+  changes?" inside the panel (Cancel and × close at once).
 - **Where prefs land.** Theme, text size and density are the root attributes above; the
   accent family is written into `<style id="lq-prefs">` (`@layer lq.prefs`); user CSS is the
   text of `<style id="lq-user-css">`, the last element of `<body>`.
 - **The theme cards** put `data-lq-theme` on each thumbnail. Every theme's tokens are scoped
   to `[data-lq-theme="<id>"]`, not `:root`, so any element can carry one; that is also how
-  your CSS can render a themed island.
+  your CSS can render a themed island. The thumbnails show the stock themes (the brand layer
+  is written to `:root`); the page previews the brand-adjusted result.
 - **A `?theme=` preview** disables the theme cards ("Previewing *Theme* from the link"); the
   other sections still work.
 - **Recovery.** **Ctrl+Shift+.** (**Cmd+Shift+.** on a Mac, matched by key position so any

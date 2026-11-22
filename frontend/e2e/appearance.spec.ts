@@ -91,6 +91,12 @@ test("closing without saving reverts the preview; nothing is stored", async ({ p
   await choose(page, "Large");
   await expect(page.locator("html")).toHaveAttribute("data-lq-theme", "editorial");
   await expect(page.locator("html")).toHaveAttribute("data-lq-text", "l");
+  // Escape with unsaved changes asks first, inside the panel.
+  await page.keyboard.press("Escape");
+  const ask = panel(page).getByRole("group", { name: "Discard unsaved changes?" });
+  await expect(ask.getByRole("button", { name: "Keep editing" })).toBeFocused();
+  await ask.getByRole("button", { name: "Keep editing" }).click();
+  await expect(page.locator("html")).toHaveAttribute("data-lq-theme", "editorial");
   await panel(page).getByRole("button", { name: "Cancel" }).click();
   await expect(page.locator("html")).toHaveAttribute("data-lq-theme", "graphite");
   await expect(page.locator("html")).toHaveAttribute("data-lq-text", "m");
@@ -105,5 +111,5 @@ test("forbidden css is refused inline before anything is sent", async ({ page })
   // Client-side check first: nothing reaches the server.
   await panel(page).getByRole("textbox", { name: "Custom CSS" }).fill("@import url(x.css);");
   await panel(page).getByRole("button", { name: "Save" }).click();
-  await expect(panel(page).getByRole("alert")).toHaveText("Custom CSS can't use @import, @layer or @property.");
+  await expect(panel(page).getByRole("alert")).toHaveText("Custom CSS can't use @import, @layer, @property or a closing </style> tag.");
 });

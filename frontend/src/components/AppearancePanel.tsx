@@ -72,7 +72,7 @@ export function formatBytes(n: number): string {
   return n < 1024 ? `${n} B` : `${(n / 1024).toFixed(1)} KB`;
 }
 
-const CSS_FORBIDDEN = "Custom CSS can't use @import, @layer or @property.";
+const CSS_FORBIDDEN = "Custom CSS can't use @import, @layer, @property or a closing </style> tag.";
 const cssTooLarge = (kb: number) => `Custom CSS is over the ${kb} KB limit.`;
 
 /** A refused save in plain words; `css` when it is about the custom CSS. */
@@ -172,14 +172,19 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
   const [cssError, setCssError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [resetNote, setResetNote] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  // Escape or a scrim click with unsaved changes asks first (Ruling Q31); Cancel and × don't.
+  const [discarding, setDiscarding] = useState(false);
 
   const dialogRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
   const resetRef = useRef<HTMLElement>(null);
   const resetButtonRef = useRef<HTMLButtonElement>(null);
   const keepRef = useRef<HTMLButtonElement>(null);
+  const keepEditingRef = useRef<HTMLButtonElement>(null);
+  const beforeDiscard = useRef<HTMLElement | null>(null);
   const cssTyped = useRef(false);
   const wasConfirming = useRef(false);
+  const wasDiscarding = useRef(false);
 
   // Load the saved prefs when they aren't in memory yet (never in safe mode: they are skipped).
   const loaded = safe || saved !== null;
@@ -234,17 +239,36 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
     wasConfirming.current = confirming;
   }, [confirming]);
 
-  // Escape closes (or first backs out of the reset confirm), wherever focus is.
+  const dirty = !samePrefs(normalizePrefs(draft, cfg), normalizePrefs(base, cfg));
+
+  // Escape and the scrim close the panel, but never silently drop unsaved changes: with a
+  // dirty draft they ask first, inside the panel.
+  const requestClose = useCallback(() => {
+    if (!dirty) return onClose();
+    beforeDiscard.current = document.activeElement instanceof HTMLElement && dialogRef.current?.contains(document.activeElement) ? document.activeElement : null;
+    setDiscarding(true);
+  }, [dirty, onClose]);
+
+  // The discard confirm takes focus; "Keep editing" hands it back to where it was.
+  useEffect(() => {
+    if (discarding) keepEditingRef.current?.focus();
+    else if (wasDiscarding.current) (beforeDiscard.current?.isConnected ? beforeDiscard.current : closeRef.current)?.focus();
+    wasDiscarding.current = discarding;
+  }, [discarding]);
+
+  // Escape backs out of an open confirm, else closes (asking first when there are unsaved
+  // changes), wherever focus is. Not while an input method is composing.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.key !== "Escape" || e.defaultPrevented || e.isComposing) return;
       e.preventDefault();
-      if (confirming) setConfirming(false);
-      else onClose();
+      if (discarding) setDiscarding(false);
+      else if (confirming) setConfirming(false);
+      else requestClose();
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
-  }, [confirming, onClose]);
+  }, [confirming, discarding, requestClose]);
 
   // Tab stays inside the dialog.
   const onKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
@@ -267,10 +291,9 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
     cssTyped.current = typed;
     if (typed) setCssError(null);
     setStatus((s) => (s?.kind === "loading" ? s : null));
+    setDiscarding(false);
     setDraft((d) => ({ ...d, ...patch }));
   };
-
-  const dirty = !samePrefs(normalizePrefs(draft, cfg), normalizePrefs(base, cfg));
   const css = draft.css ?? "";
   const bytes = cssBytes(css);
   const over = bytes > maxKb * 1024;
@@ -293,6 +316,8 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
       setDraft(now);
       onPreview(null);
       setStatus({ kind: "ok", text: "Saved." });
+      // Save is disabled now (nothing left to save): focus would fall to <body>.
+      closeRef.current?.focus();
     } catch (e) {
       const m = saveErrorMessage(e, maxKb);
       if (m.css) setCssError(m.text);
@@ -366,8 +391,12 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
           Reset appearance
         </button>
       )}
-      {resetNote && (
-        <p className={`lq-ap-status is-${resetNote.kind}`} role={resetNote.kind === "error" ? "alert" : "status"}>
+      {/* Always present, so a screen reader announces the text when it changes. */}
+      <p className="lq-ap-status" role="status">
+        {resetNote?.kind === "ok" ? resetNote.text : ""}
+      </p>
+      {resetNote?.kind === "error" && (
+        <p className="lq-ap-status is-error" role="alert">
           {resetNote.text}
         </p>
       )}
@@ -380,7 +409,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
 
   return (
     <>
-      <div className="lq-ap-scrim" aria-hidden="true" onClick={onClose} />
+      <div className="lq-ap-scrim" aria-hidden="true" onClick={requestClose} />
       <div
         ref={dialogRef}
         role="dialog"
@@ -417,6 +446,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                   )}
                   <div className="lq-theme-grid">
                     {(["system", ...themes] as ThemePref[]).map((t) => {
+                      const follows = t === "system" && lightPair !== darkPair;
                       const label = t === "system" ? "System" : THEME_LABEL[t];
                       return (
                         <label key={t} className="lq-theme-card">
@@ -424,7 +454,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                             type="radio"
                             className="lq-sr"
                             name={`${id}-theme`}
-                            aria-label={label}
+                            aria-label={follows ? "System, follows your device" : label}
                             disabled={!!preview}
                             checked={(preview ?? themeChoice) === t}
                             onChange={() => change({ theme: t })}
@@ -441,7 +471,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                           </span>
                           <span className="lq-theme-name" aria-hidden="true">
                             {label}
-                            {t === "system" && lightPair !== darkPair && <span className="lq-theme-sub">Follows your device</span>}
+                            {follows && <span className="lq-theme-sub">Follows your device</span>}
                           </span>
                         </label>
                       );
@@ -469,9 +499,15 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                       <input
                         type="color"
                         aria-label="Custom accent color"
+                        aria-describedby={customAccent ? `${id}-custom-on` : undefined}
                         value={toHex(customAccent ? draft.accent : undefined) ?? toHex(defaultAccent) ?? "#4f46e5"}
                         onChange={(e) => change({ accent: e.target.value })}
                       />
+                      {customAccent && (
+                        <span id={`${id}-custom-on`} className="lq-sr">
+                          Selected
+                        </span>
+                      )}
                     </label>
                   </div>
                 </fieldset>
@@ -540,7 +576,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                   )}
                   <p id={ids.cssHint} className="lq-ap-hint">
                     Only you see it. It previews as you type and is kept when you save. Target parts with <code>[data-lq-part~="name"]</code>; @import,
-                    @layer and @property aren't allowed.
+                    @layer, @property and a closing &lt;/style&gt; tag aren't allowed.
                   </p>
                 </div>
               )}
@@ -551,10 +587,14 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
         </div>
 
         {!safe && (
-          <div className="lq-ap-foot">
+          <div className={discarding ? "lq-ap-foot is-discarding" : "lq-ap-foot"}>
             <div className="lq-ap-foot-status">
-              {status && (
-                <p className={`lq-ap-status is-${status.kind}`} role={status.kind === "error" ? "alert" : "status"}>
+              {/* Always present, so a screen reader announces the text when it changes. */}
+              <p className="lq-ap-status" role="status">
+                {status && status.kind !== "error" ? status.text : ""}
+              </p>
+              {status?.kind === "error" && (
+                <p className="lq-ap-status is-error" role="alert">
                   {status.text}
                   {status.reload && (
                     <button type="button" className="lq-btn lq-btn-sm lq-btn-quiet" onClick={() => window.location.reload()}>
@@ -564,12 +604,28 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                 </p>
               )}
             </div>
-            <button type="button" className="lq-btn" onClick={onClose}>
-              Cancel
-            </button>
-            <button type="button" className="lq-btn lq-btn-primary" disabled={!dirty || busy || !loaded} onClick={() => void save()}>
-              {busy ? "Saving…" : "Save"}
-            </button>
+            {discarding ? (
+              <div className="lq-ap-discard" role="group" aria-labelledby={`${id}-discard`}>
+                <p id={`${id}-discard`}>Discard unsaved changes?</p>
+                <div className="lq-ap-actions">
+                  <button ref={keepEditingRef} type="button" className="lq-btn" onClick={() => setDiscarding(false)}>
+                    Keep editing
+                  </button>
+                  <button type="button" className="lq-btn lq-btn-danger" onClick={onClose}>
+                    Discard
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <button type="button" className="lq-btn" onClick={onClose}>
+                  Cancel
+                </button>
+                <button type="button" className="lq-btn lq-btn-primary" disabled={!dirty || busy || !loaded} onClick={() => void save()}>
+                  {busy ? "Saving…" : "Save"}
+                </button>
+              </>
+            )}
           </div>
         )}
       </div>
@@ -580,6 +636,11 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
 /** `?safe=1`: a banner with a way out and Reset (Ruling Q24). */
 export function SafeModeBanner({ api }: { api: PrefsApi }) {
   const [note, setNote] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const leaveRef = useRef<HTMLAnchorElement>(null);
+  // The Reset button goes once it has worked: focus moves on to the way out.
+  useEffect(() => {
+    if (note?.kind === "ok") leaveRef.current?.focus();
+  }, [note]);
   const leave = useMemo(() => {
     const q = new URLSearchParams(window.location.search);
     q.delete("safe");
@@ -588,11 +649,17 @@ export function SafeModeBanner({ api }: { api: PrefsApi }) {
   }, []);
   return (
     <div className="lq-safe-banner" role="region" aria-label="Safe mode">
-      <IconShield />
+      <span className="lq-safe-icon">
+        <IconShield />
+      </span>
       <p className="lq-safe-text">
         <span>Safe mode: your custom appearance is off for this page</span>
-        {note && (
-          <span className={`lq-ap-status is-${note.kind}`} role={note.kind === "error" ? "alert" : "status"}>
+        {/* Always present, so a screen reader announces the text when it changes. */}
+        <span className="lq-ap-status" role="status">
+          {note?.kind === "ok" ? note.text : ""}
+        </span>
+        {note?.kind === "error" && (
+          <span className="lq-ap-status is-error" role="alert">
             {note.text}
           </span>
         )}
@@ -612,7 +679,7 @@ export function SafeModeBanner({ api }: { api: PrefsApi }) {
             Reset appearance
           </button>
         )}
-        <a className="lq-btn lq-btn-sm lq-btn-quiet" href={leave}>
+        <a ref={leaveRef} className="lq-btn lq-btn-sm lq-btn-quiet" href={leave}>
           Leave safe mode
         </a>
       </div>

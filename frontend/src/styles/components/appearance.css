@@ -141,6 +141,11 @@
     color: var(--lq-danger);
     font-weight: var(--lq-weight-medium);
   }
+  /* The status regions stay in the page (so changes are announced) but, while empty, out of
+   * the flow: no grid gap is spent on them. */
+  .lq-ap-status:empty {
+    position: absolute;
+  }
 
   /* ---------- theme cards ---------- */
 
@@ -380,11 +385,14 @@
     border-radius: var(--lq-radius-lg);
     background: var(--lq-bg-subtle);
   }
+  /* The chosen segment is marked by an accent border (3:1 or better on bg-subtle and
+   * surface-raised in every theme), not only by its lighter fill. */
   .lq-seg-opt {
     display: grid;
     place-items: center;
     min-height: 32px;
     padding: 0 var(--lq-space-2);
+    border: 2px solid transparent;
     border-radius: var(--lq-radius-md);
     color: var(--lq-text-muted);
     font-weight: var(--lq-weight-medium);
@@ -397,6 +405,7 @@
     color: var(--lq-text);
   }
   .lq-seg-opt:has(input:checked) {
+    border-color: var(--lq-accent);
     background: var(--lq-surface-raised);
     color: var(--lq-text);
     box-shadow: var(--lq-shadow-1);
@@ -437,9 +446,9 @@
     color: var(--lq-text-muted);
     opacity: 0.8;
   }
+  /* Focus is the outline alone: a coloured border means an error only. */
   .lq-css-editor:focus-visible {
-    border-color: var(--lq-focus-ring);
-    outline-offset: -1px;
+    outline-offset: 1px;
   }
   .lq-css-editor[aria-invalid="true"] {
     border-color: var(--lq-danger);
@@ -501,12 +510,46 @@
     flex: 1;
     min-width: 0;
   }
+  /* A disabled Save reads as unavailable in a neutral grey, not as a faded accent. */
+  .lq-ap-foot .lq-btn-primary:disabled {
+    border-color: var(--lq-border);
+    background: var(--lq-bg-subtle);
+    color: var(--lq-text-muted);
+    box-shadow: none;
+    opacity: 1;
+  }
+
+  /* "Discard unsaved changes?" takes the place of Cancel and Save. */
+  .lq-ap-foot.is-discarding {
+    flex-wrap: wrap;
+    background: color-mix(in srgb, var(--lq-warning) 7%, var(--lq-surface));
+  }
+  .lq-ap-foot.is-discarding .lq-ap-foot-status {
+    flex-basis: 100%;
+  }
+  .lq-ap-foot.is-discarding .lq-ap-foot-status:not(:has(.lq-ap-status:not(:empty))) {
+    display: contents;
+  }
+  .lq-ap-discard {
+    display: flex;
+    flex: 1;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--lq-space-2) var(--lq-space-3);
+  }
+  .lq-ap-discard p {
+    margin: 0;
+    font-weight: var(--lq-weight-medium);
+  }
 
   /* ---------- safe mode banner ---------- */
 
+  /* Icon, text and actions on one row; on narrow screens the actions wrap under the text,
+   * lined up with it, and the icon stays with the first line. */
   .lq-safe-banner {
-    display: flex;
-    flex-wrap: wrap;
+    display: grid;
+    grid-template-columns: auto minmax(0, 1fr) auto;
     align-items: center;
     gap: var(--lq-space-2) var(--lq-space-3);
     width: calc(100% - 2 * var(--lq-space-4));
@@ -518,12 +561,15 @@
     background: color-mix(in srgb, var(--lq-warning) 8%, var(--lq-surface));
     font-size: var(--lq-text-sm);
   }
-  .lq-safe-banner > .lq-icon {
+  .lq-safe-icon {
+    display: flex;
+    align-items: center;
+    align-self: start;
+    height: calc(var(--lq-text-sm) * var(--lq-leading-normal));
     color: var(--lq-warning);
   }
   .lq-safe-text {
     display: grid;
-    flex: 1 1 14rem;
     gap: var(--lq-space-1);
     margin: 0;
     font-weight: var(--lq-weight-medium);
@@ -540,6 +586,12 @@
   @media (max-width: 720px) {
     [data-lq-part~="appearance-panel"] {
       border-left: 0;
+    }
+    .lq-safe-banner {
+      grid-template-columns: auto minmax(0, 1fr);
+    }
+    .lq-safe-actions {
+      grid-column: 2;
     }
     .lq-ap-head {
       padding-left: var(--lq-space-4);

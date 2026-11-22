@@ -540,7 +540,8 @@ Chat users can make the UI their own with the **Appearance** button in the heade
 palette icon). The panel offers:
 
 - **Theme:** "System" (the light/dark pair among `themes`) and each allowed theme, shown as a
-  small live preview.
+  small live preview. The thumbnails show the stock themes, without your `theme` brand keys;
+  the page itself previews the chosen theme with your brand applied.
 - **Accent:** six swatches or any custom color. Hidden when `accent` is in `lock_tokens`.
 - **Text size** (small, medium, large) and **density** (comfortable, compact).
 - **Custom CSS:** a stylesheet for their own screen only, up to `max_user_css_kb`, with a
@@ -550,7 +551,8 @@ palette icon). The panel offers:
 - **Reset appearance**, behind a confirm.
 
 Changes preview live (custom CSS 300 ms after typing stops) and are kept only on **Save**;
-closing the panel without saving goes back to the saved look. Prefs are stored per user on
+closing the panel without saving goes back to the saved look (Escape or a click outside asks
+first when there are unsaved changes). Prefs are stored per user on
 the server, so they follow the user to other devices (in `auth=none` they belong to the one
 local user). With `allow_user_prefs=False` the button and panel are gone.
 
