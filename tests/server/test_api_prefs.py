@@ -331,9 +331,8 @@ async def test_stale_csrf_from_another_session_cannot_write_prefs():
         assert r.headers["x-loquent-user"] == bob.id
 
 
-async def test_large_css_put_and_get_are_fast_and_off_the_event_loop():
-    """Q28: 512 KB of plain CSS validates well within 2 s, and other requests keep flowing."""
-    import asyncio
+async def test_large_css_put_and_get_are_fast():
+    """Q28: 512 KB of plain CSS validates and serves well within 2 s."""
     import time
 
     rule = '[data-lq-part~="message"] .x-1 > p { margin: 0 0 4px; color: #333; }\n'
@@ -347,14 +346,93 @@ async def test_large_css_put_and_get_are_fast_and_off_the_event_loop():
         assert (await c.get("/api/prefs")).json()["css"] == css
         assert time.perf_counter() - start < 2.0
 
-        # Worst case for the scanner: an "@" (so it runs) in non-ASCII CSS with u+ (all four
-        # variants). The event loop still answers a health check meanwhile.
-        heavy = ("a{b:u+1}\u00e9 @media x{} " * 20000)[: 512 * 1024 // 2]
-        put = asyncio.create_task(c.put("/api/prefs", json={"css": heavy}))
-        await asyncio.sleep(0)
+
+async def _health_while_scanning(monkeypatch, request_scan):
+    """Start a request whose CSS scan blocks until released, wait (without blocking the loop)
+    until the scan has started, then time /healthz while the scan is still running.
+
+    If the scan ran on the event loop, the loop would be stuck inside it: the health check
+    could only start after the scan finished, and `finished` would already be set.
+    """
+    import asyncio
+    import threading
+    import time
+
+    from loquent import prefs as prefs_mod
+
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    real = prefs_mod.forbidden_css
+
+    def slow_scan(css):
+        started.set()
+        release.wait(timeout=3)  # "the scan is still running" until the test releases it
+        try:
+            return real(css)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(prefs_mod, "forbidden_css", slow_scan)
+    task = asyncio.create_task(request_scan())
+    try:
+        deadline = time.perf_counter() + 5
+        while not started.is_set():
+            assert time.perf_counter() < deadline, "the scan never started"
+            await asyncio.sleep(0.005)
         t = time.perf_counter()
-        assert (await c.get("/healthz")).status_code == 200
-        health = time.perf_counter() - t
-        r = await put
+        health = await request_scan.client.get("/healthz")
+        elapsed = time.perf_counter() - t
+        assert not finished.is_set(), "the scan ran on the event loop (it blocked until done)"
+        assert health.status_code == 200
+        assert elapsed < 0.5
+    finally:
+        release.set()
+    return await task
+
+
+async def test_put_scan_leaves_the_event_loop_free(monkeypatch):
+    """Q30: PUT validation runs in the threadpool, so other requests are served meanwhile."""
+    async with make_client() as c:
+
+        async def put():
+            return await c.put("/api/prefs", json={"css": "@media x { a{} }"})
+
+        put.client = c
+        r = await _health_while_scanning(monkeypatch, put)
         assert r.status_code == 200
-        assert health < 0.5
+
+
+async def test_get_scan_leaves_the_event_loop_free(monkeypatch):
+    """Q30: the GET-time scan of a row from older rules runs in the threadpool too."""
+    async with make_client() as c:
+        await c.get("/api/prefs")
+        local = await c.store.get_user_by_username("local")
+        await c.store.set_user_prefs(local.id, {"css": "@media x { a{} }"})  # unversioned
+
+        async def get():
+            return await c.get("/api/prefs")
+
+        get.client = c
+        r = await _health_while_scanning(monkeypatch, get)
+        assert r.json() == {"css": "@media x { a{} }"}
+
+
+async def test_get_does_not_scan_css_it_would_drop_anyway(monkeypatch):
+    """Q30: stale CSS that today's settings filter out (off, or over the size limit) is
+    dropped without a scan."""
+    from loquent import prefs as prefs_mod
+
+    calls = []
+    real = prefs_mod.forbidden_css
+    monkeypatch.setattr(prefs_mod, "forbidden_css", lambda css: calls.append(css) or real(css))
+    row = {"css": "@media x { a{} }" + " " * 2000, "text": "l"}
+    for settings, expected in [
+        (Settings(allow_user_css=False), {"text": "l"}),
+        (Settings(allow_user_prefs=False), {}),
+        (Settings(max_user_css_kb=1), {"text": "l"}),
+    ]:
+        async with make_client(settings=settings) as c:
+            await c.get("/api/prefs")
+            local = await c.store.get_user_by_username("local")
+            await c.store.set_user_prefs(local.id, row)
+            assert (await c.get("/api/prefs")).json() == expected
+    assert calls == []

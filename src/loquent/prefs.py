@@ -548,7 +548,16 @@ def prefs_for_get(stored: dict, settings: Settings) -> dict:
     if not isinstance(stored, dict) or stored.get("rules_version") == RULES_VERSION:
         return filter_prefs(stored, settings)
     css = stored.get("css")
-    passes = isinstance(css, str) and bool(css) and not forbidden_css(css)
+    # Only scan CSS today's settings would serve: prefs or CSS turned off, or CSS over today's
+    # size limit, is dropped by filter_prefs anyway, so it is dropped here without a scan.
+    served = (
+        settings.allow_user_prefs
+        and settings.allow_user_css
+        and isinstance(css, str)
+        and bool(css)
+        and len(css.encode("utf-8", "surrogatepass")) <= settings.max_user_css_kb * 1024
+    )
+    passes = served and not forbidden_css(css)
     # Scanned just now: mark a local copy as checked so filter_prefs doesn't scan it again.
     view = {k: v for k, v in stored.items() if k != "css" or passes}
     return filter_prefs({**view, "rules_version": RULES_VERSION}, settings)

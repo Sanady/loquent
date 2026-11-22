@@ -319,3 +319,34 @@ def test_prefs_for_get_and_to_stored():
 @pytest.mark.parametrize("case", _cases()["variants"], ids=lambda c: c["css"])
 def test_scan_variants_match_the_shared_cases(case):
     assert scan_variants(case["css"]) == [tuple(v) for v in case["variants"]]
+
+
+# ---------- Q30: RULES_VERSION guard ----------
+
+# The CSS rules fingerprint for each RULES_VERSION. When this test fails you changed what user
+# CSS is refused: bump RULES_VERSION in src/loquent/prefs.py (so stored CSS is checked again
+# under the new rules) and pin the new fingerprint here under the new version.
+RULES_FINGERPRINTS = {2: "41d3ae747890638a5dccf9c9f9959d8b353183fccebac3aaeb57b3967d5f6010"}
+
+
+def _rules_fingerprint() -> str:
+    import hashlib
+
+    from loquent.prefs import FORBIDDEN_AT_RULES, SCAN_VARIANTS
+
+    material = {
+        "forbidden_at_rules": sorted(FORBIDDEN_AT_RULES),
+        "scan_variants": [list(v) for v in SCAN_VARIANTS],
+        "forbidden_cases": _cases()["forbidden"],
+    }
+    blob = json.dumps(material, sort_keys=True, ensure_ascii=True).encode()
+    return hashlib.sha256(blob).hexdigest()
+
+
+def test_rules_version_is_bumped_when_the_rules_change():
+    fp = _rules_fingerprint()
+    assert RULES_FINGERPRINTS.get(RULES_VERSION) == fp, (
+        "The user-CSS rules changed (FORBIDDEN_AT_RULES, SCAN_VARIANTS or the forbidden cases "
+        "in frontend/src/state/user-css-cases.json). Bump RULES_VERSION in "
+        f"src/loquent/prefs.py and pin RULES_FINGERPRINTS[<new version>] = {fp!r} here."
+    )
