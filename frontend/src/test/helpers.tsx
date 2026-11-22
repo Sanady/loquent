@@ -41,6 +41,8 @@ export function fakeApi(config: AppConfig = defaultConfig(), over: Partial<Recor
     upload: vi.fn(),
     fileUrl: vi.fn(async (id: string) => ({ url: `https://files.test/${id}?sig=1` })),
     startRun: vi.fn(),
+    getPrefs: vi.fn(async () => ({})),
+    putPrefs: vi.fn(async (p: unknown) => p),
   };
   return { ...base, ...over } as never;
 }

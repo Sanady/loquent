@@ -1,0 +1,398 @@
+"""User appearance prefs: the schema, server-side validation and filtering by settings.
+
+Prefs are untrusted user input, so every value is checked here before it is stored, and
+again (key by key) before it is served, because settings can change after a row is written.
+
+User CSS is the sensitive part. It only ever reaches the user's own page, as the
+``textContent`` of a ``<style>`` element, and the CSP blocks external fetches from it. Two
+extra rules keep it from defeating developer settings:
+
+* ``</style`` is refused (defence in depth; ``textContent`` can't close the element anyway).
+* ``@import`` and ``@layer`` are refused (Ruling Q22). Either could put rules into the
+  ``lq.lock`` cascade layer and beat ``lock_tokens``. The check runs on CSS tokens, as a
+  browser reads them: escapes are decoded (``@\\69mport`` is ``@import``), and comments,
+  strings and ``url()`` contents are skipped, so a commented-out ``@import`` is allowed and a
+  ``/*`` inside a string can't hide a real ``@layer`` from the scan.
+"""
+
+from __future__ import annotations
+
+import re
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict, ValidationError
+
+from loquent.settings import Settings, ThemeName
+
+TextSize = Literal["s", "m", "l"]
+Density = Literal["comfortable", "compact"]
+
+
+class Prefs(BaseModel):
+    """One user's appearance prefs. Every field is optional; unset means "the default"."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    theme: ThemeName | None = None
+    accent: str | None = None
+    text: TextSize | None = None
+    density: Density | None = None
+    css: str | None = None
+
+
+class PrefsError(ValueError):
+    """A validation failure; ``str(error)`` is the machine-readable reason code."""
+
+    def __init__(self, code: str) -> None:
+        super().__init__(code)
+        self.code = code
+
+
+# ---------- accent: a strict CSS color allowlist ----------
+
+MAX_ACCENT_CHARS = 64
+
+# CSS Color 4 named colors (transparent and currentcolor are not useful accents).
+_NAMED_COLORS = """
+    aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue
+    blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue
+    cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey
+    darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon
+    darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet
+    deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen
+    fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew
+    hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon
+    lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey
+    lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey
+    lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine
+    mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue
+    mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose
+    moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid
+    palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink
+    plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon
+    sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey
+    snow springgreen steelblue tan teal thistle tomato turquoise violet wheat white
+    whitesmoke yellow yellowgreen
+"""
+NAMED_COLORS = frozenset(_NAMED_COLORS.split())
+
+_HEX = re.compile(r"#(?:[0-9a-f]{3}|[0-9a-f]{6}|[0-9a-f]{8})", re.IGNORECASE)
+_NUM = r"[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:%|deg)?"
+_FUNC = re.compile(
+    rf"(?:rgba?|hsla?)\([ \t]*{_NUM}"
+    rf"(?:[ \t]*,[ \t]*{_NUM}[ \t]*,[ \t]*{_NUM}(?:[ \t]*,[ \t]*{_NUM})?"  # legacy commas
+    rf"|[ \t]+{_NUM}[ \t]+{_NUM}(?:[ \t]*/[ \t]*{_NUM})?)"  # space-separated, / alpha
+    r"[ \t]*\)",
+    re.IGNORECASE,
+)
+
+
+def is_css_color(value: str) -> bool:
+    """True for ``#rgb``, ``#rrggbb``, ``#rrggbbaa``, numeric ``rgb()``/``rgba()``/``hsl()``/
+    ``hsla()`` and CSS named colors. Everything else (``var()``, ``calc()``, escapes,
+    anything that could end a declaration) is refused."""
+    if not isinstance(value, str):
+        return False
+    v = value.strip()
+    if not v or len(v) > MAX_ACCENT_CHARS or not v.isascii():
+        return False
+    return bool(_HEX.fullmatch(v) or _FUNC.fullmatch(v) or v.lower() in NAMED_COLORS)
+
+
+# ---------- user CSS: a CSS Syntax 3 tokenizer, just enough to find at-keywords ----------
+
+FORBIDDEN_AT_RULES = frozenset({"import", "layer"})
+_STYLE_CLOSE = re.compile(r"</style", re.IGNORECASE)
+_HEXDIGITS = frozenset("0123456789abcdefABCDEF")
+_WS = frozenset(" \t\n")
+
+
+def _ascii_lower(s: str) -> str:
+    return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
+
+
+def _name_start(c: str) -> bool:
+    return c.isascii() and (c.isalpha() or c == "_") or (c != "" and not c.isascii())
+
+
+def _name_char(c: str) -> bool:
+    return _name_start(c) or c.isdigit() and c.isascii() or c == "-"
+
+
+def _non_printable(c: str) -> bool:
+    o = ord(c)
+    return o <= 0x08 or o == 0x0B or 0x0E <= o <= 0x1F or o == 0x7F
+
+
+class _Scanner:
+    """Walks the token stream and records every at-keyword's decoded name."""
+
+    def __init__(self, css: str) -> None:
+        # Input preprocessing: newlines normalised, NUL replaced.
+        self.s = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
+        self.s = self.s.replace("\0", "�")
+        self.i = 0
+        self.at_keywords: list[str] = []
+
+    def peek(self, k: int = 0) -> str:
+        j = self.i + k
+        return self.s[j] if j < len(self.s) else ""
+
+    def valid_escape(self, k: int = 0) -> bool:
+        return self.peek(k) == "\\" and self.peek(k + 1) not in ("", "\n")
+
+    def starts_ident(self, k: int = 0) -> bool:
+        c1, c2 = self.peek(k), self.peek(k + 1)
+        if c1 == "-":
+            return _name_start(c2) or c2 == "-" or self.valid_escape(k + 1)
+        if c1 == "\\":
+            return self.valid_escape(k)
+        return _name_start(c1)
+
+    def starts_number(self, k: int = 0) -> bool:
+        c1, c2, c3 = self.peek(k), self.peek(k + 1), self.peek(k + 2)
+        if c1 in "+-" and c1:
+            return c2.isdigit() and c2.isascii() or (c2 == "." and c3.isdigit() and c3.isascii())
+        if c1 == ".":
+            return c2.isdigit() and c2.isascii()
+        return c1.isdigit() and c1.isascii()
+
+    def escape(self) -> str:
+        """Consume an escape (the backslash already consumed) and return its code point."""
+        c = self.peek()
+        if c == "":
+            return "�"
+        if c in _HEXDIGITS:
+            digits = ""
+            while len(digits) < 6 and self.peek() in _HEXDIGITS and self.peek():
+                digits += self.peek()
+                self.i += 1
+            if self.peek() in _WS and self.peek():
+                self.i += 1
+            cp = int(digits, 16)
+            if cp == 0 or 0xD800 <= cp <= 0xDFFF or cp > 0x10FFFF:
+                return "�"
+            return chr(cp)
+        self.i += 1
+        return c
+
+    def name(self) -> str:
+        out = []
+        while True:
+            c = self.peek()
+            if _name_char(c):
+                out.append(c)
+                self.i += 1
+            elif self.valid_escape():
+                self.i += 1
+                out.append(self.escape())
+            else:
+                return "".join(out)
+
+    def string(self, quote: str) -> None:
+        while True:
+            c = self.peek()
+            if c == "":
+                return
+            self.i += 1
+            if c == quote:
+                return
+            if c == "\n":  # bad string: the newline is reconsumed as whitespace
+                self.i -= 1
+                return
+            if c == "\\":
+                if self.peek() == "":
+                    return
+                if self.peek() == "\n":
+                    self.i += 1
+                else:
+                    self.escape()
+
+    def bad_url_remnants(self) -> None:
+        while True:
+            c = self.peek()
+            if c == "" or c == ")":
+                self.i += 1 if c else 0
+                return
+            if self.valid_escape():
+                self.i += 1
+                self.escape()
+            else:
+                self.i += 1
+
+    def url(self) -> None:
+        while self.peek() in _WS and self.peek():
+            self.i += 1
+        while True:
+            c = self.peek()
+            if c == "" or c == ")":
+                self.i += 1 if c else 0
+                return
+            if c in _WS:
+                while self.peek() in _WS and self.peek():
+                    self.i += 1
+                if self.peek() in ("", ")"):
+                    self.i += 1 if self.peek() else 0
+                    return
+                self.bad_url_remnants()
+                return
+            if c in "\"'(" or _non_printable(c):
+                self.bad_url_remnants()
+                return
+            if c == "\\":
+                if self.valid_escape():
+                    self.i += 1
+                    self.escape()
+                    continue
+                self.bad_url_remnants()
+                return
+            self.i += 1
+
+    def ident_like(self) -> None:
+        name = self.name()
+        if _ascii_lower(name) == "url" and self.peek() == "(":
+            self.i += 1
+            j = self.i
+            while self.s[j : j + 1] in _WS and j < len(self.s):
+                j += 1
+            if self.s[j : j + 1] in ("'", '"'):
+                return  # a function token; the string is tokenized normally
+            self.url()
+        elif self.peek() == "(":
+            self.i += 1
+
+    def numeric(self) -> None:
+        if self.peek() in "+-" and self.peek():
+            self.i += 1
+        while self.peek().isdigit() and self.peek().isascii():
+            self.i += 1
+        if self.peek() == "." and self.peek(1).isdigit() and self.peek(1).isascii():
+            self.i += 1
+            while self.peek().isdigit() and self.peek().isascii():
+                self.i += 1
+        if self.peek() in ("e", "E") and self.peek():
+            k = 2 if self.peek(1) in ("+", "-") and self.peek(1) else 1
+            if self.peek(k).isdigit() and self.peek(k).isascii():
+                self.i += k
+                while self.peek().isdigit() and self.peek().isascii():
+                    self.i += 1
+        if self.starts_ident():
+            self.name()
+        elif self.peek() == "%":
+            self.i += 1
+
+    def run(self) -> list[str]:
+        while self.i < len(self.s):
+            c = self.peek()
+            if c == "/" and self.peek(1) == "*":
+                end = self.s.find("*/", self.i + 2)
+                self.i = len(self.s) if end < 0 else end + 2
+            elif c in ('"', "'"):
+                self.i += 1
+                self.string(c)
+            elif c == "@":
+                self.i += 1
+                if self.starts_ident():
+                    self.at_keywords.append(_ascii_lower(self.name()))
+            elif c == "#":
+                self.i += 1
+                if _name_char(self.peek()) or self.valid_escape():
+                    self.name()
+            elif self.starts_number():
+                self.numeric()
+            elif c == "-" and self.peek(1) == "-" and self.peek(2) == ">":
+                self.i += 3  # CDC
+            elif c == "<" and self.s.startswith("!--", self.i + 1):
+                self.i += 4  # CDO (else "<!--url(" would read as the ident "--url")
+            elif self.starts_ident():
+                self.ident_like()
+            else:
+                # whitespace, punctuation, CDO, a lone backslash and other delimiters
+                self.i += 1
+        return self.at_keywords
+
+
+def at_keywords(css: str) -> list[str]:
+    """The decoded, ASCII-lowercased names of every at-keyword token in ``css``."""
+    return _Scanner(css).run()
+
+
+def forbidden_css(css: str) -> bool:
+    """True when user CSS contains ``</style`` or an ``@import`` or ``@layer`` at-rule."""
+    if _STYLE_CLOSE.search(css):
+        return True
+    return any(name in FORBIDDEN_AT_RULES for name in at_keywords(css))
+
+
+# ---------- validation ----------
+
+
+def _clean(raw: dict[str, Any]) -> dict[str, Any]:
+    """Null and empty-string values mean "unset". Lone surrogates are not valid UTF-8."""
+    out = {}
+    for k, v in raw.items():
+        if v is None or v == "":
+            continue
+        if isinstance(v, str):
+            try:
+                v.encode("utf-8")
+            except UnicodeEncodeError:
+                raise PrefsError("invalid") from None
+        out[k] = v
+    return out
+
+
+def validate_prefs(raw: dict, settings: Settings) -> Prefs:
+    """Check a PUT body against the schema and the current settings.
+
+    Raises ``PrefsError`` (a ``ValueError``) whose message is one of:
+    ``prefs_disabled``, ``theme_not_allowed``, ``invalid`` (unknown key, wrong type or enum),
+    ``accent_locked``, ``accent_invalid``, ``css_forbidden`` (``</style``, ``@import``,
+    ``@layer``, or any CSS while ``allow_user_css`` is off) and ``css_too_large``.
+    An empty body is always valid: it clears the prefs (Reset).
+    """
+    if not isinstance(raw, dict):
+        raise PrefsError("invalid")
+    data = _clean(raw)
+    if data and not settings.allow_user_prefs:
+        raise PrefsError("prefs_disabled")
+    theme = data.get("theme")
+    if theme is not None and (theme != "system" and theme not in settings.themes):
+        raise PrefsError("theme_not_allowed")
+    try:
+        prefs = Prefs.model_validate(data, strict=True)
+    except ValidationError:
+        raise PrefsError("invalid") from None
+    if prefs.accent is not None:
+        if "accent" in settings.lock_tokens:
+            raise PrefsError("accent_locked")
+        if not is_css_color(prefs.accent):
+            raise PrefsError("accent_invalid")
+        prefs.accent = prefs.accent.strip()
+    if prefs.css is not None:
+        if not settings.allow_user_css:
+            raise PrefsError("css_forbidden")
+        if len(prefs.css.encode("utf-8")) > settings.max_user_css_kb * 1024:
+            raise PrefsError("css_too_large")
+        if forbidden_css(prefs.css):
+            raise PrefsError("css_forbidden")
+    return prefs
+
+
+def filter_prefs(stored: dict, settings: Settings) -> dict:
+    """The stored prefs the current settings still allow, key by key.
+
+    A theme no longer in ``themes``, ``css`` while ``allow_user_css`` is off, ``accent`` while
+    it is locked, and anything that fails today's validation are dropped silently (Review
+    Focus 2). With ``allow_user_prefs`` off the result is ``{}``.
+    """
+    if not settings.allow_user_prefs or not isinstance(stored, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key, value in stored.items():
+        try:
+            one = validate_prefs({key: value}, settings).model_dump(exclude_none=True)
+        except ValueError:
+            continue
+        out.update(one)
+    return out

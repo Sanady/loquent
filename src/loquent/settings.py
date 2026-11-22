@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Copies of THEMES and COLOR_TOKENS in frontend/src/themes.ts (tests/test_settings.py keeps
 # them in sync).
 THEME_IDS = ("graphite", "graphite-dark", "editorial", "midnight")
+# A theme choice: one of THEME_IDS, or "system" (the light/dark pair among the allowed themes).
+ThemeName = Literal["system", "graphite", "graphite-dark", "editorial", "midnight"]
 COLOR_TOKENS = (
     "bg",
     "bg-subtle",
@@ -81,9 +83,7 @@ class Settings(BaseSettings):
     hide: list[Literal["thread_list"]] = []
 
     # themes and user appearance
-    default_theme: Literal["system", "graphite", "graphite-dark", "editorial", "midnight"] = (
-        "system"
-    )
+    default_theme: ThemeName = "system"
     themes: list[str] = list(THEME_IDS)
     allow_user_css: bool = True
     allow_user_prefs: bool = True

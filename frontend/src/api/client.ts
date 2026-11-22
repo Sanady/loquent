@@ -1,4 +1,5 @@
 import type { AgUiEvent, Attachment } from "../state/reducer";
+import type { Density, TextSize, ThemePref } from "../theme";
 import type { ColorToken, ThemeId } from "../themes";
 import { parseSSE } from "./sse";
 
@@ -6,8 +7,10 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     public code: string,
+    /** The detail some errors carry, e.g. `invalid_prefs` -> `css_too_large`. */
+    public reason?: string,
   ) {
-    super(`${status} ${code}`);
+    super(reason ? `${status} ${code} (${reason})` : `${status} ${code}`);
     this.name = "ApiError";
   }
 }
@@ -31,6 +34,14 @@ export interface AppConfig {
   /** Color tokens users may not change (a locked token also locks its derived tokens). */
   lock_tokens: ColorToken[];
   max_user_css_kb: number;
+}
+/** A user's appearance prefs (GET/PUT api/prefs). Every key is optional: unset is the default. */
+export interface Prefs {
+  theme?: ThemePref;
+  accent?: string;
+  text?: TextSize;
+  density?: Density;
+  css?: string;
 }
 export interface User {
   id?: string;
@@ -86,13 +97,15 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 async function toError(res: Response): Promise<ApiError> {
   let code = "http_error";
+  let reason: string | undefined;
   try {
     const j = await res.json();
     if (j && typeof j.error === "string") code = j.error;
+    if (j && typeof j.reason === "string") reason = j.reason;
   } catch {
     /* non-JSON error body */
   }
-  return new ApiError(res.status, code);
+  return new ApiError(res.status, code, reason);
 }
 
 const enc = encodeURIComponent;
@@ -126,6 +139,10 @@ export const api = {
     return (await res.json()) as Attachment;
   },
   fileUrl: (id: string) => request<{ url: string }>("GET", `api/files/${enc(id)}/url`),
+  /** The signed-in user's prefs, filtered by the current settings. */
+  getPrefs: () => request<Prefs>("GET", "api/prefs"),
+  /** Replace the prefs (`{}` clears them). A 400 has code `invalid_prefs` and a `reason`. */
+  putPrefs: (prefs: Prefs) => request<Prefs>("PUT", "api/prefs", prefs),
 
   /** Start a run; yields live SSE events. Throws ApiError on non-2xx. */
   async *startRun(body: RunBody, signal?: AbortSignal): AsyncIterable<StreamedEvent> {

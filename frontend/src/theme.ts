@@ -40,12 +40,13 @@ export const LOCK_DERIVED: Partial<Record<ColorToken, readonly ColorToken[]>> = 
 /**
  * The cascade layer order (styles/layers.css states the same). Earliest is weakest for normal
  * declarations and strongest for !important ones, which is why lq.lock comes first. lq.prefs is
- * reserved for user prefs (Phase 2). Unlayered CSS beats every layer's normal declarations.
+ * holds the user's prefs (the accent family). Unlayered CSS beats every layer's normal declarations.
  */
 export const LAYER_ORDER = "@layer lq.lock, lq.reset, lq.base, lq.components, lq.themes, lq.brand, lq.prefs, lq.utilities;";
 
 /** Ids of the managed <style> elements applyAppearance writes into <head>. */
 export const BRAND_SHEET_ID = "lq-brand";
+export const PREFS_SHEET_ID = "lq-prefs";
 export const LOCK_SHEET_ID = "lq-lock";
 
 export type ColorMode = "light" | "dark";
@@ -492,11 +493,15 @@ const declarationsOf = (vars: Record<string, string>, important: boolean) =>
 
 /**
  * Apply the appearance to `el` (default <html>):
- * 1. root attributes data-lq-theme, data-lq-scheme, data-lq-density and data-lq-text;
- * 2. the legacy brand layer (`config.theme`, see resolveTheme) and the user's accent pref,
- *    written as `:root` rules into the managed `<style id="lq-brand">` inside
- *    `@layer lq.brand`: above the theme, below unlayered developer and user CSS;
- * 3. `lock_tokens`, written into `<style id="lq-lock">` as `!important` rules for `:root` and
+ * 1. root attributes data-lq-theme, data-lq-scheme, data-lq-density and data-lq-text (the
+ *    user's text size and density prefs live here);
+ * 2. the legacy brand layer (`config.theme`, see resolveTheme), written as `:root` rules into
+ *    the managed `<style id="lq-brand">` inside `@layer lq.brand`: above the theme, below
+ *    unlayered developer and user CSS;
+ * 3. the user's accent pref and the tokens derived from it (with the same contrast floors as a
+ *    brand accent, on the same surfaces), written into `<style id="lq-prefs">` inside
+ *    `@layer lq.prefs`: above the brand, below unlayered CSS. Locked tokens are left out;
+ * 4. `lock_tokens`, written into `<style id="lq-lock">` as `!important` rules for `:root` and
  *    every descendant inside `@layer lq.lock`. Layered !important in the earliest layer beats
  *    all later-layer and unlayered declarations, !important or not, and matching every element
  *    stops a descendant rule from re-setting the token for its subtree. A locked token (and the
@@ -521,10 +526,6 @@ export function applyAppearance(
   if (resolved.monoCode) el.setAttribute(SYNTAX_ATTR, "mono");
   else el.removeAttribute(SYNTAX_ATTR);
 
-  const out: Record<string, string> = { ...resolved.vars };
-  const userAccent = a.accent?.trim();
-  if (userAccent && resolveColor(userAccent)) Object.assign(out, accentFamily(userAccent, resolved.floorOn));
-
   const locked: Record<string, string> = {};
   for (const token of lock) {
     if (!isColorToken(token)) continue;
@@ -534,10 +535,18 @@ export function applyAppearance(
     }
   }
 
+  const prefs: Record<string, string> = {};
+  const userAccent = a.accent?.trim();
+  if (userAccent && resolveColor(userAccent)) {
+    for (const [name, v] of Object.entries(accentFamily(userAccent, resolved.floorOn))) if (!(name in locked)) prefs[name] = v;
+  }
+
   const doc = el.ownerDocument;
-  const brandCss = declarationsOf(out, false);
+  const brandCss = declarationsOf(resolved.vars, false);
+  const prefsCss = declarationsOf(prefs, false);
   const lockCss = declarationsOf(locked, true);
   writeSheet(doc, BRAND_SHEET_ID, brandCss && `${LAYER_ORDER}\n@layer lq.brand {\n  :root {\n${brandCss}\n  }\n}\n`);
+  writeSheet(doc, PREFS_SHEET_ID, prefsCss && `${LAYER_ORDER}\n@layer lq.prefs {\n  :root {\n${prefsCss}\n  }\n}\n`);
   writeSheet(doc, LOCK_SHEET_ID, lockCss && `${LAYER_ORDER}\n@layer lq.lock {\n  :root,\n  :root * {\n${lockCss}\n  }\n}\n`);
 
   loadThemeFonts(theme).catch(() => {

@@ -27,9 +27,22 @@ import "./styles/components/attachment.css";
 // KaTeX's CSS is functional (math layout and fonts), so it stays as shipped.
 import "katex/dist/katex.min.css";
 import { App } from "./App";
+import { api } from "./api/client";
+import { applyPrefs, isSafeMode, loadCachedPrefs, setPrefs, watchPrefs } from "./state/appearance";
+
+// First paint: the cached prefs and user CSS, before React renders (skipped with ?safe=1). The
+// config isn't loaded yet, so the brand and locks follow once it is; the server prefs then
+// win (watchPrefs reconciles now and whenever the page is shown again).
+if (!isSafeMode()) {
+  const cached = loadCachedPrefs();
+  setPrefs(cached);
+  applyPrefs(cached, null, null);
+}
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />
   </StrictMode>,
 );
+
+watchPrefs(api);

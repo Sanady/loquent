@@ -1,0 +1,226 @@
+"""User appearance prefs: schema, validation codes, user CSS scanning and GET filtering."""
+
+import json
+from pathlib import Path
+
+import pytest
+
+from loquent.prefs import Prefs, filter_prefs, forbidden_css, is_css_color, validate_prefs
+from loquent.settings import Settings
+
+# Shared with frontend/src/state/appearance.test.ts, so both sides refuse the same CSS.
+CASES = (
+    Path(__file__).resolve().parent.parent / "frontend" / "src" / "state" / "user-css-cases.json"
+)
+
+
+def code_of(raw: dict, settings: Settings | None = None) -> str:
+    with pytest.raises(ValueError) as info:
+        validate_prefs(raw, settings or Settings())
+    return str(info.value)
+
+
+def test_validate_accepts_a_full_valid_set():
+    p = validate_prefs(
+        {
+            "theme": "midnight",
+            "accent": "#e11d48",
+            "text": "l",
+            "density": "compact",
+            "css": "body { letter-spacing: .01em }",
+        },
+        Settings(),
+    )
+    assert isinstance(p, Prefs)
+    assert p.model_dump(exclude_none=True) == {
+        "theme": "midnight",
+        "accent": "#e11d48",
+        "text": "l",
+        "density": "compact",
+        "css": "body { letter-spacing: .01em }",
+    }
+
+
+def test_validate_rejects_style_close_tag():
+    assert code_of({"css": "a{color:red}</style><script>alert(1)</script>"}) == "css_forbidden"
+    assert code_of({"css": "a{content:'</STYLE'}"}) == "css_forbidden"
+
+
+def test_validate_rejects_oversized_css():
+    limit = 64 * 1024
+    assert code_of({"css": "a" * (limit + 1)}) == "css_too_large"
+    assert validate_prefs({"css": "a" * limit}, Settings()).css == "a" * limit
+
+
+def test_css_limit_counts_utf8_bytes():
+    # 3-byte characters: under the limit in characters, over it in bytes.
+    css = "/*" + "\u20ac" * 22000 + "*/"
+    assert len(css) < 64 * 1024 < len(css.encode("utf-8"))
+    assert code_of({"css": css}) == "css_too_large"
+    assert code_of({"css": "a" * 1025}, Settings(max_user_css_kb=1)) == "css_too_large"
+
+
+def test_validate_rejects_disallowed_theme():
+    settings = Settings(themes=["graphite", "midnight"])
+    assert code_of({"theme": "editorial"}, settings) == "theme_not_allowed"
+    assert code_of({"theme": "neon"}, settings) == "theme_not_allowed"
+    assert code_of({"theme": 3}, settings) == "theme_not_allowed"
+    assert validate_prefs({"theme": "midnight"}, settings).theme == "midnight"
+    assert validate_prefs({"theme": "system"}, settings).theme == "system"
+
+
+def test_validate_rejects_user_css_when_disabled():
+    settings = Settings(allow_user_css=False)
+    assert code_of({"css": "a{color:red}"}, settings) == "css_forbidden"
+    # Empty css is "no css", which is fine either way.
+    assert validate_prefs({"css": "", "text": "s"}, settings).css is None
+
+
+def test_validate_rejects_everything_when_prefs_disabled():
+    settings = Settings(allow_user_prefs=False)
+    assert code_of({"text": "s"}, settings) == "prefs_disabled"
+    # Clearing (Reset) still works.
+    assert validate_prefs({}, settings).model_dump(exclude_none=True) == {}
+
+
+def test_validate_rejects_unknown_keys_and_bad_enums():
+    assert code_of({"colour": "red"}) == "invalid"
+    assert code_of({"text": "xl"}) == "invalid"
+    assert code_of({"density": "cozy"}) == "invalid"
+    assert code_of({"css": 5}) == "invalid"
+    assert code_of([]) == "invalid"  # type: ignore[arg-type]
+
+
+def test_validate_accent_rejected_when_locked():
+    assert code_of({"accent": "#e11d48"}, Settings(lock_tokens=["accent"])) == "accent_locked"
+    # Locking a derived token alone leaves the accent pref open.
+    assert validate_prefs({"accent": "red"}, Settings(lock_tokens=["accent-text"])).accent == "red"
+
+
+@pytest.mark.parametrize(
+    "color",
+    [
+        "#fff",
+        "#E11D48",
+        "#e11d4880",
+        "rgb(225, 29, 72)",
+        "rgb(225 29 72)",
+        "rgba(225, 29, 72, 0.5)",
+        "rgb(225 29 72 / 50%)",
+        "rgb(88% 11% 28%)",
+        "hsl(347, 77%, 50%)",
+        "hsl(347deg 77% 50% / .5)",
+        "HSLA(347, 77%, 50%, 1)",
+        "rebeccapurple",
+        "Crimson",
+        "  #e11d48  ",
+    ],
+)
+def test_accent_allowlist_accepts(color):
+    assert is_css_color(color)
+    assert validate_prefs({"accent": color}, Settings()).accent == color.strip()
+
+
+@pytest.mark.parametrize(
+    "color",
+    [
+        "#ffff",  # #rgba is not in the allowlist
+        "#12345",
+        "#gggggg",
+        "red;}</style>",
+        "red; --lq-bg: black",
+        "red !important",
+        "var(--lq-text)",
+        "color-mix(in srgb, red 50%, blue)",
+        "rgb(1, 2)",
+        "rgb(1, 2, 3, 4, 5)",
+        "rgb(calc(1), 2, 3)",
+        "rgb(1,2,3",
+        "url(x)",
+        "expression(alert(1))",
+        "transparent",
+        "currentcolor",
+        "notacolor",
+        "r\\65 d",
+        "",
+        "x" * 200,
+    ],
+)
+def test_accent_allowlist_rejects(color):
+    assert not is_css_color(color)
+    if color.strip():
+        assert code_of({"accent": color}) == "accent_invalid"
+
+
+# ---------- Q22: @import / @layer in user CSS ----------
+
+
+def _cases() -> dict:
+    return json.loads(CASES.read_text(encoding="utf-8"))
+
+
+@pytest.mark.parametrize("css", _cases()["forbidden"])
+def test_forbidden_at_rules_are_rejected(css):
+    assert forbidden_css(css)
+    assert code_of({"css": css}) == "css_forbidden"
+
+
+@pytest.mark.parametrize("css", _cases()["allowed"])
+def test_harmless_css_is_allowed(css):
+    assert not forbidden_css(css)
+    assert validate_prefs({"css": css}, Settings()).css == (css or None)
+
+
+def test_escaped_import_is_rejected():
+    assert code_of({"css": "@\\69mport url(x.css);"}) == "css_forbidden"
+    assert code_of({"css": "@\\4c AYER lq.lock { :root { --lq-accent: red !important } }"}) == (
+        "css_forbidden"
+    )
+
+
+def test_commented_out_import_is_allowed():
+    """Comments are stripped first, so a commented-out @import is not an at-rule."""
+    css = "/* @import url(x.css); */ a { color: red }"
+    assert validate_prefs({"css": css}, Settings()).css == css
+
+
+def test_comment_opener_inside_a_string_or_url_does_not_hide_an_at_rule():
+    # A naive comment stripper would remove from the first /* to the last */ and miss @layer.
+    assert forbidden_css('a{content:"/*"} @layer lq.lock {} b{content:"*/"}')
+    assert forbidden_css("a{b:url(/*)} @layer lq.lock {} c{d:url(*/)}")
+    assert forbidden_css("a{b:\\75 rl(/*)} @layer lq.lock {} c{d:url(*/)}")
+
+
+# ---------- GET filtering ----------
+
+
+def test_filter_drops_what_current_settings_disallow():
+    stored = {"theme": "editorial", "accent": "#e11d48", "text": "l", "css": "a{}"}
+    assert filter_prefs(stored, Settings()) == stored
+    assert filter_prefs(stored, Settings(themes=["graphite"])) == {
+        "accent": "#e11d48",
+        "text": "l",
+        "css": "a{}",
+    }
+    assert "css" not in filter_prefs(stored, Settings(allow_user_css=False))
+    assert "accent" not in filter_prefs(stored, Settings(lock_tokens=["accent"]))
+    assert filter_prefs(stored, Settings(allow_user_prefs=False)) == {}
+    # Junk from an older or tampered row is dropped key by key.
+    assert filter_prefs({"theme": "neon", "text": "s", "junk": 1}, Settings()) == {"text": "s"}
+    assert filter_prefs({"css": "@import 'x';"}, Settings()) == {}
+
+
+def test_theme_name_is_system_plus_the_theme_ids():
+    from typing import get_args
+
+    from loquent.settings import THEME_IDS, ThemeName
+
+    assert get_args(ThemeName) == ("system", *THEME_IDS)
+
+
+def test_cdo_before_url_still_reads_as_a_url_token():
+    assert forbidden_css("<!--url(/*)} @layer lq.lock {} a{b:url(*/)}")
+
+
+def test_lone_surrogates_are_invalid():
+    assert code_of({"css": "a{}\ud800"}) == "invalid"

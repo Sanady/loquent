@@ -8,7 +8,8 @@ import { ThreadList } from "./components/ThreadList";
 import { part } from "./parts";
 import { appStore, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
-import { allowedThemes, applyAppearance, effectiveThemeId, previewTheme, useSystemDark, type ThemePref } from "./theme";
+import { applyPrefs, forgetPrefs, prefsThemeId, refreshPrefs, usePrefs } from "./state/appearance";
+import { allowedThemes, previewTheme, useSystemDark, type ThemePref } from "./theme";
 import type { ThemeId } from "./themes";
 
 const NAV_ID = "lq-nav";
@@ -187,9 +188,22 @@ function Shell() {
   const config = useApp((s) => s.config);
   const needsLogin = useApp((s) => s.config?.auth === "password" && s.user === null);
   const [loaded, setLoaded] = useState(false);
-  // The theme choice lasts for this page only until Task 9/10 add stored prefs.
-  const [pref, setPref] = useState<ThemePref | undefined>(undefined);
+  // The header cycle button's choice lasts for this page only (Task 10 replaces it with the
+  // Appearance panel). It beats the stored pref; a ?theme= preview beats both.
+  const [sessionTheme, setSessionTheme] = useState<ThemePref | undefined>(undefined);
   const dark = useSystemDark();
+  const prefs = usePrefs();
+
+  // Prefs follow the signed-in user: fetch them on sign-in, drop them (cache included) on
+  // sign-out so the next person on this browser doesn't get them.
+  const userId = useApp((s) => (s.user ? String(s.user.id ?? s.user.username ?? "") : null));
+  const lastUser = useRef<string | null>(null);
+  useEffect(() => {
+    const prev = lastUser.current;
+    lastUser.current = userId;
+    if (userId !== null && userId !== prev) void refreshPrefs();
+    else if (userId === null && prev !== null) forgetPrefs();
+  }, [userId]);
 
   const load = useCallback(() => {
     setLoaded(false);
@@ -202,15 +216,15 @@ function Shell() {
   useEffect(load, [load]);
 
   const themes = allowedThemes(config?.themes);
-  // `?theme=<id>` previews an allowed theme and wins over any pref (preview > pref > default).
-  // It is never stored. Tasks 9/10: keep this precedence when prefs become persistent.
+  // `?theme=<id>` previews an allowed theme and wins over any pref (preview > session > pref >
+  // default). It is never stored.
   const preview = previewTheme(window.location.search, themes);
   const brand = config?.theme ?? null;
   // A brand background fixes what "system" means (its scheme, not the OS's).
-  const theme = effectiveThemeId(preview, pref, { default_theme: config?.default_theme, themes, brand }, dark);
-  const locks = config?.lock_tokens;
-  useLayoutEffect(() => applyAppearance({ theme }, brand, document.documentElement, locks ?? []), [theme, brand, locks]);
-  const cycleTheme = useCallback(() => setPref(themes[(themes.indexOf(theme) + 1) % themes.length]), [themes, theme]);
+  const theme = prefsThemeId(prefs, config, brand, { theme: sessionTheme, dark });
+  // Prefs, user CSS, brand and locks (safe mode drops the prefs and user CSS; applyPrefs knows).
+  useLayoutEffect(() => applyPrefs(prefs, config, brand, { theme: sessionTheme, dark }), [prefs, config, brand, sessionTheme, dark]);
+  const cycleTheme = useCallback(() => setSessionTheme(themes[(themes.indexOf(theme) + 1) % themes.length]), [themes, theme]);
   useEffect(() => {
     if (config?.app_name) document.title = config.app_name;
   }, [config?.app_name]);

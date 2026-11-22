@@ -2,6 +2,7 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { loadThemeFonts } from "./fonts";
+import { forgetPrefs, setPrefs, USER_CSS_ID } from "./state/appearance";
 import { createAppStore } from "./state/store";
 import { botMsg, defaultConfig, fakeApi, readyStore, userMsg, view } from "./test/helpers";
 
@@ -210,6 +211,53 @@ describe("App", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  describe("stored prefs", () => {
+    afterEach(() => forgetPrefs());
+
+    it("apply with the config, and the session cycle overrides the theme without saving", async () => {
+      setPrefs({ theme: "editorial", text: "l", css: "a { color: red }" });
+      const { api } = await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite", "midnight", "editorial"] }));
+      const html = document.documentElement;
+      expect(html.getAttribute("data-lq-theme")).toBe("editorial");
+      expect(html.getAttribute("data-lq-text")).toBe("l");
+      expect(document.getElementById(USER_CSS_ID)?.textContent).toBe("a { color: red }");
+      fireEvent.click(screen.getByRole("button", { name: "Theme: Editorial" }));
+      expect(html.getAttribute("data-lq-theme")).toBe("graphite");
+      expect(html.getAttribute("data-lq-text")).toBe("l"); // other prefs stay
+      expect(api.putPrefs).not.toHaveBeenCalled();
+    });
+
+    it("settings that disallow a pref win over it", async () => {
+      setPrefs({ theme: "editorial", css: "a{}" });
+      await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite"], allow_user_css: false }));
+      expect(document.documentElement.getAttribute("data-lq-theme")).toBe("graphite");
+      expect(document.getElementById(USER_CSS_ID)).toBeNull();
+    });
+
+    it("a ?theme= preview beats the pref and nothing is saved", async () => {
+      setPrefs({ theme: "editorial" });
+      window.history.replaceState(null, "", "/?theme=midnight");
+      try {
+        const { api } = await renderApp();
+        expect(document.documentElement.getAttribute("data-lq-theme")).toBe("midnight");
+        expect(api.putPrefs).not.toHaveBeenCalled();
+        expect(localStorage.length).toBe(0);
+      } finally {
+        window.history.replaceState(null, "", "/");
+      }
+    });
+
+    it("signing out drops the prefs and the cache", async () => {
+      localStorage.setItem("lq-prefs", JSON.stringify({ css: "a{}" }));
+      setPrefs({ css: "a{}" });
+      await renderApp(defaultConfig({ auth: "password" }));
+      expect(document.getElementById(USER_CSS_ID)).not.toBeNull();
+      fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
+      await vi.waitFor(() => expect(document.getElementById(USER_CSS_ID)).toBeNull());
+      expect(localStorage.getItem("lq-prefs")).toBeNull();
+    });
   });
 
   it("?theme= previews an allowed theme, ignores others, and is not persisted", async () => {
