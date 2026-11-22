@@ -214,6 +214,27 @@ describe("store", () => {
     expect((it as { message: string }).message).not.toContain("rate_limited");
   });
 
+  it("the user is unknown (undefined) until init has asked, then known", async () => {
+    let me!: (v: unknown) => void;
+    const s = createAppStore(fakeApi({ me: vi.fn(() => new Promise((res) => (me = res))) }));
+    expect(s.getState().user).toBeUndefined();
+    const done = s.getState().init();
+    await vi.waitFor(() => expect(s.getState().config).not.toBeNull());
+    expect(s.getState().user).toBeUndefined(); // config known, user not yet: not "signed out"
+    me({ user: { id: "u" }, csrf: "" });
+    await done;
+    expect(s.getState().user).toMatchObject({ id: "u" });
+  });
+
+  it("a failed me() leaves nobody signed in (null); a failed config leaves the user unknown", async () => {
+    const s = createAppStore(fakeApi({ me: vi.fn(async () => Promise.reject(new TypeError("offline"))) }));
+    await s.getState().init();
+    expect(s.getState().user).toBeNull();
+    const t = createAppStore(fakeApi({ config: vi.fn(async () => Promise.reject(new TypeError("offline"))) }));
+    await t.getState().init();
+    expect(t.getState().user).toBeUndefined();
+  });
+
   it("401 clears the user", async () => {
     const api = fakeApi({
       startRun: vi.fn(() => {

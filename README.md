@@ -534,6 +534,48 @@ Because of the CSP, fonts, images and stylesheets must come from the app's own o
 `font` naming a web font works only if `custom_css_path` loads it with `@font-face` from a
 local file.
 
+### Users' own appearance
+
+Chat users can make the UI their own with the **Appearance** button in the header (a
+palette icon). The panel offers:
+
+- **Theme:** "System" (the light/dark pair among `themes`) and each allowed theme, shown as a
+  small live preview.
+- **Accent:** six swatches or any custom color. Hidden when `accent` is in `lock_tokens`.
+- **Text size** (small, medium, large) and **density** (comfortable, compact).
+- **Custom CSS:** a stylesheet for their own screen only, up to `max_user_css_kb`, with a
+  live byte count. Hidden when `allow_user_css` is off. It may not contain `@import`,
+  `@layer` or `@property` (any of them could beat `lock_tokens`), `</style` or a NUL; the
+  panel says so before saving, and the server refuses it too.
+- **Reset appearance**, behind a confirm.
+
+Changes preview live (custom CSS 300 ms after typing stops) and are kept only on **Save**;
+closing the panel without saving goes back to the saved look. Prefs are stored per user on
+the server, so they follow the user to other devices (in `auth=none` they belong to the one
+local user). With `allow_user_prefs=False` the button and panel are gone.
+
+If personal CSS ever breaks the page:
+
+- **Ctrl+Shift+.** (**Cmd+Shift+.** on a Mac) opens the panel at Reset from anywhere, even
+  when the CSS hides the header. It uses the key's position, so it works on any keyboard
+  layout.
+- **`/?safe=1`** loads the page without the user's prefs and CSS (your brand, locks and
+  `custom_css_path` still apply) and shows a banner with **Reset appearance**. Nothing is
+  cleared until the user resets.
+
+The prefs API, used by the panel:
+
+| Method | Path | Does |
+|---|---|---|
+| `GET` | `/api/prefs` | The signed-in user's prefs, minus anything today's settings no longer allow. |
+| `PUT` | `/api/prefs` | Replace them: `{"theme", "accent", "text", "density", "css"}`, every key optional. Goes through `rate_limiter`, like runs and uploads. |
+| `DELETE` | `/api/prefs` | Clear them (Reset). Never rate-limited, so recovery always works. |
+
+`PUT` and `DELETE` need the `X-Loquent-CSRF` header, as every other write does. A refused
+`PUT` is a `400 {"error": "invalid_prefs", "reason": ...}` with `reason` one of
+`css_too_large`, `css_forbidden`, `theme_not_allowed`, `prefs_disabled`, `accent_invalid`,
+`accent_locked` or `invalid`. Every answer names its owner in the `X-Loquent-User` header.
+
 ### Upgrading from 0.1
 
 The UI was redesigned around themes and a styling contract, so CSS written for 0.1 needs a
@@ -548,7 +590,7 @@ look:
 - **Markup changed.** Target the `data-lq-part` parts and `data-lq-state` states, not
   `lq-*` class names, which are internal and may change.
 - **The light/dark toggle is gone**, and with it the `lq-color-mode` browser setting:
-  users pick a theme instead. `system` follows the device, or your `theme.background`.
+  users pick a theme in the Appearance panel instead. `system` follows the device, or your `theme.background`.
 - **A brand `background` no longer hides the toggle**: it keeps your palette in every theme.
 - **`custom_css_path`** set to a missing file is a 404 (with a startup warning); unset, the
   stylesheet is empty.
@@ -582,10 +624,10 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `hide` | `LOQUENT_HIDE` |  | `[]` | UI parts to hide. Supported: `thread_list`. |
 | `default_theme` | `LOQUENT_DEFAULT_THEME` |  | `system` | Starting theme: `graphite`, `graphite-dark`, `editorial`, `midnight`, or `system` (follows the device's light/dark setting). Must be in `themes` unless `system`. |
 | `themes` | `LOQUENT_THEMES` |  | all four | Themes users may pick, in display order. At least one. |
-| `allow_user_css` | `LOQUENT_ALLOW_USER_CSS` |  | `true` | Let chat users add their own CSS. Takes effect with the Appearance panel (coming). |
-| `allow_user_prefs` | `LOQUENT_ALLOW_USER_PREFS` |  | `true` | Let chat users change their appearance (theme, density, text size, accent). Takes effect with the Appearance panel (coming). |
+| `allow_user_css` | `LOQUENT_ALLOW_USER_CSS` |  | `true` | Let chat users add their own CSS in the Appearance panel. |
+| `allow_user_prefs` | `LOQUENT_ALLOW_USER_PREFS` |  | `true` | Let chat users change their appearance (theme, accent, text size, density and, with `allow_user_css`, their own CSS). `false` hides the Appearance panel. |
 | `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]`. |
-| `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). Takes effect with the Appearance panel (coming). |
+| `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
 | `widgets` | `LOQUENT_WIDGETS` | `--no-widgets` | `true` | Offer the widget tools to the agent. Turn off for backends that reject tools. |
 | `model` | `LOQUENT_MODEL` | `--model` | unset | With a URL target: the model name, which selects the OpenAI-compatible adapter. |

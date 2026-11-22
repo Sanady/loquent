@@ -19,9 +19,15 @@ const threads = [
 async function renderApp(config = defaultConfig(), over = {}) {
   const api = fakeApi(config, { threads: vi.fn(async () => threads), ...over });
   const store = createAppStore(api, { pageQuery: () => ({}) });
-  const utils = render(<App store={store} />);
+  const utils = render(<App store={store} api={api} />);
   await screen.findByRole("form", { name: /message/i });
   return { ...utils, store, api };
+}
+
+/** Pick a theme card in the Appearance panel (a live preview; nothing is saved). */
+async function pickTheme(name: string) {
+  if (!screen.queryByRole("dialog")) fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+  fireEvent.click(await screen.findByRole("radio", { name }));
 }
 
 describe("App", () => {
@@ -183,7 +189,7 @@ describe("App", () => {
     expect(openThread).toHaveBeenCalledWith("t2");
   });
 
-  it("theme button cycles the allowed themes without persisting a color mode", async () => {
+  it("picking a theme in the Appearance panel switches theme and fonts, with no color mode", async () => {
     vi.mocked(loadThemeFonts).mockClear();
     const { container } = await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite", "midnight", "editorial"] }));
     const html = document.documentElement;
@@ -192,14 +198,14 @@ describe("App", () => {
     expect(html.getAttribute("data-lq-scheme")).toBe("light");
     expect(loadThemeFonts).toHaveBeenLastCalledWith("graphite");
 
-    fireEvent.click(screen.getByRole("button", { name: "Theme: Graphite" }));
+    await pickTheme("Midnight");
     expect(html.getAttribute("data-lq-theme")).toBe("midnight");
     expect(html.getAttribute("data-lq-scheme")).toBe("dark");
     expect(loadThemeFonts).toHaveBeenLastCalledWith("midnight");
 
-    fireEvent.click(screen.getByRole("button", { name: "Theme: Midnight" }));
+    await pickTheme("Editorial");
     expect(html.getAttribute("data-lq-theme")).toBe("editorial");
-    fireEvent.click(screen.getByRole("button", { name: "Theme: Editorial" }));
+    await pickTheme("Graphite");
     expect(html.getAttribute("data-lq-theme")).toBe("graphite");
     expect(localStorage.getItem("lq-color-mode")).toBeNull();
   });
@@ -219,14 +225,14 @@ describe("App", () => {
   describe("stored prefs", () => {
     afterEach(() => forgetPrefs());
 
-    it("apply with the config, and the session cycle overrides the theme without saving", async () => {
+    it("apply with the config, and the panel previews another theme without saving", async () => {
       setPrefs({ theme: "editorial", text: "l", css: "a { color: red }" }, "u");
       const { api } = await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite", "midnight", "editorial"] }));
       const html = document.documentElement;
       expect(html.getAttribute("data-lq-theme")).toBe("editorial");
       expect(html.getAttribute("data-lq-text")).toBe("l");
       expect(document.getElementById(USER_CSS_ID)?.textContent).toBe("a { color: red }");
-      fireEvent.click(screen.getByRole("button", { name: "Theme: Editorial" }));
+      await pickTheme("Graphite");
       expect(html.getAttribute("data-lq-theme")).toBe("graphite");
       expect(html.getAttribute("data-lq-text")).toBe("l"); // other prefs stay
       expect(api.putPrefs).not.toHaveBeenCalled();
@@ -390,17 +396,6 @@ describe("App", () => {
     }
   });
 
-  it("the theme button is hidden while a ?theme= preview is active", async () => {
-    window.history.replaceState(null, "", "/?theme=midnight");
-    try {
-      await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite", "midnight"] }));
-      expect(document.documentElement.getAttribute("data-lq-theme")).toBe("midnight");
-      expect(screen.queryByRole("button", { name: /^theme:/i })).toBeNull();
-    } finally {
-      window.history.replaceState(null, "", "/");
-    }
-  });
-
   it("system follows a brand background's scheme, not the OS (Q14a)", async () => {
     vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("dark"), addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
     try {
@@ -412,19 +407,13 @@ describe("App", () => {
     }
   });
 
-  it("the theme button is hidden when only one theme is allowed", async () => {
-    await renderApp(defaultConfig({ default_theme: "editorial", themes: ["editorial"] }));
-    expect(document.documentElement.getAttribute("data-lq-theme")).toBe("editorial");
-    expect(screen.queryByRole("button", { name: /^theme:/i })).toBeNull();
-  });
-
   it("a brand background fixes the scheme in every theme (R25)", async () => {
     await renderApp(defaultConfig({ default_theme: "graphite", theme: { background: "#111111", text: "#eeeeee" } }));
     const html = document.documentElement;
     expect(html.getAttribute("data-lq-theme")).toBe("graphite");
     expect(html.getAttribute("data-lq-scheme")).toBe("dark");
     expect(document.documentElement.getAttribute("data-lq-custom-colors")).toBe("background surface text muted");
-    fireEvent.click(screen.getByRole("button", { name: /^theme:/i }));
+    await pickTheme("Graphite Dark");
     expect(document.documentElement.getAttribute("data-lq-theme")).toBe("graphite-dark");
     expect(html.getAttribute("data-lq-scheme")).toBe("dark");
     expect(getComputedStyle(document.documentElement).getPropertyValue("--lq-bg").trim()).toBe("#111111");

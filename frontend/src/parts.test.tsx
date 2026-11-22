@@ -1,7 +1,6 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
-import { AppearancePanel } from "./components/AppearancePanel";
 import { PARTS, PART_TARGETS, ROLES, STATES, part } from "./parts";
 import { createAppStore } from "./state/store";
 import type { Item } from "./state/reducer";
@@ -37,7 +36,7 @@ function partsIn(root: ParentNode): Set<string> {
 async function mount(config = defaultConfig({ attachments: true }), prime?: (s: ReturnType<typeof createAppStore>) => void, over: Record<string, unknown> = {}) {
   const api = fakeApi(config, { threads: vi.fn(async () => threads), ...over });
   const store = createAppStore(api, { pageQuery: () => ({}) });
-  const utils = render(<App store={store} />);
+  const utils = render(<App store={store} api={api} />);
   await vi.waitFor(() => expect(store.getState().config).not.toBeNull());
   prime?.(store);
   return { ...utils, store };
@@ -78,9 +77,12 @@ describe("named parts", () => {
     add(partsIn(document.body));
     login.unmount();
 
-    // The appearance panel placeholder, rendered directly (Task 10 mounts it in the app).
-    const panel = render(<AppearancePanel />);
-    add(partsIn(panel.container));
+    // The appearance panel, opened from the header.
+    const withPanel = await mount();
+    fireEvent.click(await screen.findByRole("button", { name: "Appearance" }));
+    await screen.findByRole("dialog", { name: "Appearance" });
+    add(partsIn(document.body));
+    withPanel.unmount();
 
     expect([...seen].sort()).toEqual([...PARTS].sort());
   });

@@ -24,6 +24,7 @@ import "./styles/components/activity.css";
 import "./styles/components/widget.css";
 import "./styles/components/error.css";
 import "./styles/components/attachment.css";
+import "./styles/components/appearance.css";
 // KaTeX's CSS is functional (math layout and fonts), so it stays as shipped.
 import "katex/dist/katex.min.css";
 import { App } from "./App";

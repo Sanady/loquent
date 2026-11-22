@@ -186,6 +186,13 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   from `surface-raised` into `surface`.
 - **Composer.** A single `surface` card holding pending files, the textarea and the attach and
   send buttons. It gains an accent focus halo while the textarea is focused.
+- **Appearance panel.** A modal sheet from the right edge (full width on narrow screens) on
+  `surface` with `--lq-shadow-3`, over the `scrim`. Each theme card holds a tiny chat window
+  (sidebar, user bubble, reply lines, composer and send button) drawn with that theme's own
+  tokens, so the cards stay true whatever theme the page is in; "System" shows its light and
+  dark pair split on a diagonal. The chosen card takes the `accent` border and `accent-soft`
+  wash; accent swatches are rings in `text` colour; text size and density are segmented
+  controls; custom CSS is a `code-bg` monospace editor with a byte counter.
 - **Motion.** `--lq-duration-fast` 120ms and `--lq-duration-normal` 200ms on
   `cubic-bezier(0.2, 0, 0, 1)`; both drop to 0 under `prefers-reduced-motion: reduce`.
 
@@ -363,6 +370,35 @@ directly, for example `[data-lq-part~="composer"] button { background: hotpink }
 to keep brand tokens consistent, not as a way to stop users changing how their own page
 looks.
 
+### The Appearance panel and recovery
+
+Chat users change their own look from the **Appearance** button in `header-actions`, which
+opens the `appearance-panel` part: theme (System first, then the allowed `themes`), accent
+(hidden when `accent` is locked), text size (`data-lq-text`), density (`data-lq-density`),
+custom CSS (hidden when `allow_user_css` is off) and Reset. With `allow_user_prefs` off the
+button and the panel are not rendered.
+
+- **Draft, preview, Save.** Every change previews on the page at once (custom CSS 300 ms after
+  typing stops) and is stored only on Save. Closing the panel without saving returns to the
+  saved prefs.
+- **Where prefs land.** Theme, text size and density are the root attributes above; the
+  accent family is written into `<style id="lq-prefs">` (`@layer lq.prefs`); user CSS is the
+  text of `<style id="lq-user-css">`, the last element of `<body>`.
+- **The theme cards** put `data-lq-theme` on each thumbnail. Every theme's tokens are scoped
+  to `[data-lq-theme="<id>"]`, not `:root`, so any element can carry one; that is also how
+  your CSS can render a themed island.
+- **A `?theme=` preview** disables the theme cards ("Previewing *Theme* from the link"); the
+  other sections still work.
+- **Recovery.** **Ctrl+Shift+.** (**Cmd+Shift+.** on a Mac, matched by key position so any
+  layout works) opens the panel scrolled to Reset from anywhere, even when user CSS hides the
+  header. `?safe=1` skips the user's prefs and CSS for one page load and shows a banner, "Safe
+  mode: your custom appearance is off for this page", with **Reset appearance**.
+- **API.** `GET /api/prefs`, `PUT /api/prefs` (replace) and `DELETE /api/prefs` (Reset,
+  never rate-limited). The panel maps the server's refusal reasons (`css_too_large`,
+  `css_forbidden`, `theme_not_allowed`, `prefs_disabled`, `accent_invalid`, `accent_locked`,
+  `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
+  before sending.
+
 ### Internal variables are not API
 
 Variables that start with `--lqi-` (for example `--lqi-glow` or `--lqi-new-chat-bg`) are
@@ -430,7 +466,7 @@ a future major release. Setting an old name changes nothing: set the new token.
 - **Markup.** Elements carry `data-lq-part` and `data-lq-state`; target those. The `lq-*`
   class names are internal and changed throughout. `.lq-root[data-mode]` is gone: scope dark
   rules with `[data-lq-scheme="dark"]` on `<html>`.
-- **Light/dark toggle.** Replaced by theme selection. The `lq-color-mode` localStorage key is
+- **Light/dark toggle.** Replaced by theme selection in the Appearance panel. The `lq-color-mode` localStorage key is
   no longer read. `system` follows the device, or the brand background's scheme when
   `theme.background` is set.
 - **Brand background.** It used to hide the toggle and force its scheme. Now it keeps the

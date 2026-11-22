@@ -35,7 +35,13 @@ export function errorMessage(code: string): string {
 
 export interface AppState {
   config: AppConfig | null;
-  user: User | null;
+  /**
+   * The signed-in user: undefined while unknown (before init has asked the server), null when
+   * nobody is signed in. Show the login screen only for null: an unknown user is not a
+   * signed-out one, and treating it so would flash the login screen (and drop the user's own
+   * appearance) on every load.
+   */
+  user: User | null | undefined;
   authError: string | null;
   threads: ThreadSummary[];
   currentThreadId: string | null;
@@ -371,7 +377,7 @@ export function createAppStore(
 
     return {
       config: null,
-      user: null,
+      user: undefined,
       authError: null,
       threads: [],
       currentThreadId: null,
@@ -389,7 +395,9 @@ export function createAppStore(
           await get().refreshThreads();
           await restoreThread();
         } catch (e) {
-          if (e instanceof ApiError && e.status === 401) set({ user: null });
+          // A 401, or any failure before the user was known: nobody is signed in as far as
+          // this page can tell (password mode shows the login screen).
+          if ((e instanceof ApiError && e.status === 401) || (get().config && get().user === undefined)) set({ user: null });
         }
       },
 

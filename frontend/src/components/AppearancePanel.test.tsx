@@ -1,0 +1,352 @@
+import { act, fireEvent, render, screen, within } from "@testing-library/react";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { ApiError, type AppConfig } from "../api/client";
+import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, setPrefs, USER_CSS_ID } from "../state/appearance";
+import { createAppStore } from "../state/store";
+import { defaultConfig, fakeApi, owned } from "../test/helpers";
+
+vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
+
+beforeAll(() => {
+  // jsdom has no layout: scrolling is a no-op we can observe.
+  if (!Element.prototype.scrollIntoView) Element.prototype.scrollIntoView = () => {};
+});
+
+afterEach(() => {
+  forgetPrefs();
+  vi.useRealTimers();
+  window.history.replaceState(null, "", "/");
+});
+
+async function renderApp(config: AppConfig = defaultConfig(), over: Record<string, unknown> = {}) {
+  const api = fakeApi(config, over);
+  const store = createAppStore(api, { pageQuery: () => ({}) });
+  const utils = render(<App store={store} api={api} />);
+  await screen.findByRole("form", { name: /message/i });
+  return { ...utils, api, store };
+}
+
+const appearanceButton = () => screen.getByRole("button", { name: "Appearance" });
+
+async function openPanel() {
+  fireEvent.click(appearanceButton());
+  return screen.findByRole("dialog", { name: "Appearance" });
+}
+
+const html = () => document.documentElement;
+const userCss = () => document.getElementById(USER_CSS_ID)?.textContent ?? null;
+const shortcut = (over: KeyboardEventInit = {}) =>
+  fireEvent.keyDown(window, { code: "Period", key: ">", ctrlKey: true, shiftKey: true, ...over });
+
+describe("AppearancePanel", () => {
+  it("only allowed themes are offered", async () => {
+    await renderApp(defaultConfig({ default_theme: "system", themes: ["midnight", "graphite"] }));
+    const dialog = await openPanel();
+    const themes = within(within(dialog).getByRole("group", { name: "Theme" })).getAllByRole("radio");
+    // System first, then the allowed themes in configured order.
+    expect(themes.map((r) => r.getAttribute("aria-label"))).toEqual(["System", "Midnight", "Graphite"]);
+    // Each card is a live preview: its own theme tokens scope to it.
+    const cards = dialog.querySelectorAll(".lq-theme-card [data-lq-theme]");
+    expect([...cards].map((c) => c.getAttribute("data-lq-theme"))).toEqual(["graphite", "midnight", "midnight", "graphite"]);
+    expect(within(dialog).queryByRole("radio", { name: "Editorial" })).toBeNull();
+  });
+
+  it("the theme section is left out when only one theme is allowed", async () => {
+    await renderApp(defaultConfig({ default_theme: "editorial", themes: ["editorial"] }));
+    const dialog = await openPanel();
+    expect(within(dialog).queryByRole("group", { name: "Theme" })).toBeNull();
+    expect(within(dialog).getByRole("group", { name: "Text size" })).toBeTruthy();
+  });
+
+  it("accent hidden when locked", async () => {
+    await renderApp(defaultConfig({ lock_tokens: ["accent"] }));
+    const dialog = await openPanel();
+    expect(within(dialog).queryByRole("group", { name: "Accent" })).toBeNull();
+    expect(within(dialog).queryByLabelText("Custom accent color")).toBeNull();
+  });
+
+  it("accent swatches are named radios, plus a custom color", async () => {
+    await renderApp();
+    const dialog = await openPanel();
+    const group = within(dialog).getByRole("group", { name: "Accent" });
+    const names = within(group)
+      .getAllByRole("radio")
+      .map((r) => r.getAttribute("aria-label"));
+    expect(names).toEqual(["Theme default", "Blue", "Violet", "Rose", "Orange", "Green", "Teal"]);
+    expect(within(group).getByRole("radio", { name: "Theme default" })).toHaveProperty("checked", true);
+    fireEvent.click(within(group).getByRole("radio", { name: "Rose" }));
+    await vi.waitFor(() => expect(document.getElementById("lq-prefs")?.textContent).toContain("--lq-accent: #e11d48"));
+    fireEvent.change(within(group).getByLabelText("Custom accent color"), { target: { value: "#123456" } });
+    await vi.waitFor(() => expect(document.getElementById("lq-prefs")?.textContent).toContain("#123456"));
+    expect(within(group).getByRole("radio", { name: "Rose" })).toHaveProperty("checked", false);
+  });
+
+  it("css editor hidden when user css disabled", async () => {
+    await renderApp(defaultConfig({ allow_user_css: false }));
+    const dialog = await openPanel();
+    expect(within(dialog).queryByRole("textbox", { name: "Custom CSS" })).toBeNull();
+  });
+
+  it("the whole panel is hidden when user prefs are off", async () => {
+    await renderApp(defaultConfig({ allow_user_prefs: false }));
+    expect(screen.queryByRole("button", { name: "Appearance" })).toBeNull();
+    shortcut();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("live preview applies after 300ms without saving", async () => {
+    const { api } = await renderApp();
+    const dialog = await openPanel();
+    vi.useFakeTimers();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Custom CSS" }), { target: { value: "body { color: red }" } });
+    act(() => void vi.advanceTimersByTime(299));
+    expect(userCss()).toBeNull();
+    act(() => void vi.advanceTimersByTime(1));
+    expect(userCss()).toBe("body { color: red }");
+    expect(api.putPrefs).not.toHaveBeenCalled();
+    expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+    vi.useRealTimers();
+    // Closing without saving goes back to the saved prefs.
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(userCss()).toBeNull();
+    expect(api.putPrefs).not.toHaveBeenCalled();
+  });
+
+  it("choices preview at once and Cancel reverts them", async () => {
+    setPrefs({ theme: "graphite", text: "l" }, "u");
+    await renderApp(defaultConfig({ default_theme: "graphite" }), { getPrefs: vi.fn(async () => owned({ theme: "graphite", text: "l" })) });
+    const dialog = await openPanel();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Midnight" }));
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Small" }));
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Compact" }));
+    expect(html().getAttribute("data-lq-theme")).toBe("midnight");
+    expect(html().getAttribute("data-lq-text")).toBe("s");
+    expect(html().getAttribute("data-lq-density")).toBe("compact");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+    expect(html().getAttribute("data-lq-theme")).toBe("graphite");
+    expect(html().getAttribute("data-lq-text")).toBe("l");
+    expect(html().getAttribute("data-lq-density")).toBe("comfortable");
+  });
+
+  it("save puts prefs", async () => {
+    const { api } = await renderApp(defaultConfig({ default_theme: "graphite" }));
+    const dialog = await openPanel();
+    const save = within(dialog).getByRole("button", { name: "Save" });
+    expect(save).toHaveProperty("disabled", true); // nothing changed yet
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Midnight" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Custom CSS" }), { target: { value: "a { color: red }" } });
+    fireEvent.click(save);
+    await vi.waitFor(() => expect(api.putPrefs).toHaveBeenCalledWith({ theme: "midnight", css: "a { color: red }" }));
+    await within(dialog).findByText("Saved.");
+    // The saved set is what the page shows and caches, and it stays after the panel closes.
+    expect(getPrefs()).toEqual({ theme: "midnight", css: "a { color: red }" });
+    expect(JSON.parse(localStorage.getItem(PREFS_KEY)!).prefs).toEqual({ theme: "midnight", css: "a { color: red }" });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    expect(html().getAttribute("data-lq-theme")).toBe("midnight");
+    expect(userCss()).toBe("a { color: red }");
+  });
+
+  it("defaults are not stored: Medium, Comfortable and an empty editor save nothing", async () => {
+    setPrefs({ text: "l", css: "a{}" }, "u");
+    const { api } = await renderApp(defaultConfig(), { getPrefs: vi.fn(async () => owned({ text: "l", css: "a{}" })) });
+    const dialog = await openPanel();
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Medium" }));
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Custom CSS" }), { target: { value: "" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+    await vi.waitFor(() => expect(api.putPrefs).toHaveBeenCalledWith({}));
+  });
+
+  it("shortcut opens panel at reset", async () => {
+    await renderApp();
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    shortcut();
+    const dialog = await screen.findByRole("dialog", { name: "Appearance" });
+    const reset = within(dialog).getByRole("button", { name: "Reset appearance" });
+    expect(document.activeElement).toBe(reset);
+    expect(scroll.mock.contexts).toContain(reset.closest("section"));
+    scroll.mockRestore();
+  });
+
+  it("the shortcut uses the key code (any layout), with Cmd as well as Ctrl", async () => {
+    await renderApp();
+    fireEvent.keyDown(window, { code: "Period", key: "ю", metaKey: true, shiftKey: true });
+    expect(await screen.findByRole("dialog", { name: "Appearance" })).toBeTruthy();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    // Without Shift, or a different key with the same character, nothing opens.
+    fireEvent.keyDown(window, { code: "Period", key: ".", ctrlKey: true });
+    fireEvent.keyDown(window, { code: "Comma", key: ".", ctrlKey: true, shiftKey: true });
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("is a modal dialog: focus moves in, Tab is trapped, Escape closes and focus returns", async () => {
+    await renderApp();
+    appearanceButton().focus();
+    const dialog = await openPanel();
+    expect(dialog.getAttribute("aria-modal")).toBe("true");
+    expect(dialog.hasAttribute("data-lq-part")).toBe(true);
+    expect(dialog.getAttribute("data-lq-part")).toContain("appearance-panel");
+    expect(dialog.contains(document.activeElement)).toBe(true);
+    // The rest of the page is inert meanwhile.
+    expect(screen.getByRole("banner", { hidden: true }).closest("[inert]")).not.toBeNull();
+
+    const focusable = [...dialog.querySelectorAll<HTMLElement>("button:not(:disabled), input:not(:disabled), textarea")];
+    const first = focusable[0];
+    const last = focusable[focusable.length - 1];
+    last.focus();
+    fireEvent.keyDown(dialog, { key: "Tab" });
+    expect(document.activeElement).toBe(first);
+    first.focus();
+    fireEvent.keyDown(dialog, { key: "Tab", shiftKey: true });
+    expect(document.activeElement).toBe(last);
+
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.activeElement).toBe(appearanceButton());
+    expect(appearanceButton().getAttribute("aria-expanded")).toBe("false");
+  });
+
+  it("theme cards are disabled while a ?theme= preview is active; other sections work", async () => {
+    window.history.replaceState(null, "", "/?theme=midnight");
+    await renderApp(defaultConfig({ default_theme: "graphite" }));
+    const dialog = await openPanel();
+    const group = within(dialog).getByRole("group", { name: "Theme" });
+    expect(within(group).getByText("Previewing Midnight from the link")).toBeTruthy();
+    for (const r of within(group).getAllByRole("radio")) expect(r).toHaveProperty("disabled", true);
+    fireEvent.click(within(dialog).getByRole("radio", { name: "Large" }));
+    expect(html().getAttribute("data-lq-text")).toBe("l");
+    expect(html().getAttribute("data-lq-theme")).toBe("midnight");
+  });
+
+  it("reset sits behind a confirm and clears everything", async () => {
+    setPrefs({ theme: "editorial", css: "a{}" }, "u");
+    const { api } = await renderApp(defaultConfig({ default_theme: "graphite" }), { getPrefs: vi.fn(async () => owned({ theme: "editorial", css: "a{}" })) });
+    await vi.waitFor(() => expect(html().getAttribute("data-lq-theme")).toBe("editorial"));
+    const dialog = await openPanel();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
+    expect(api.deletePrefs).not.toHaveBeenCalled();
+    const keep = within(dialog).getByRole("button", { name: "Keep my appearance" });
+    expect(document.activeElement).toBe(keep);
+    fireEvent.click(keep);
+    expect(api.deletePrefs).not.toHaveBeenCalled();
+    fireEvent.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Yes, reset" }));
+    await vi.waitFor(() => expect(api.deletePrefs).toHaveBeenCalled());
+    expect(html().getAttribute("data-lq-theme")).toBe("graphite");
+    expect(userCss()).toBeNull();
+    expect(getPrefs()).toEqual({});
+    await within(dialog).findByText("Appearance reset.");
+  });
+
+  describe("errors", () => {
+    const save = async (over: Record<string, unknown>, css = "a { color: red }", config = defaultConfig()) => {
+      const { api } = await renderApp(config, over);
+      const dialog = await openPanel();
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Custom CSS" }), { target: { value: css } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      return { api, dialog };
+    };
+    const refuse = (status: number, code: string, reason?: string) => vi.fn(async () => Promise.reject(new ApiError(status, code, reason)));
+
+    it.each([
+      ["css_too_large", "Custom CSS is over the 32 KB limit."],
+      ["css_forbidden", "Custom CSS can't use @import, @layer or @property."],
+      ["theme_not_allowed", "That theme isn't available any more. Pick another one."],
+      ["prefs_disabled", "Personal appearance settings are turned off for this app."],
+      ["accent_invalid", "That accent isn't a color the app can use. Pick another one."],
+      ["accent_locked", "This app sets the accent color, so it can't be changed."],
+      ["invalid", "Some of these settings weren't accepted. Reload the page and try again."],
+    ])("the server's %s is shown in plain words", async (reason, message) => {
+      const { dialog } = await save({ putPrefs: refuse(400, "invalid_prefs", reason) }, "a { color: red }", defaultConfig({ max_user_css_kb: 32 }));
+      expect((await within(dialog).findByRole("alert")).textContent).toBe(message);
+    });
+
+    it("429 asks to wait", async () => {
+      const { dialog } = await save({ putPrefs: refuse(429, "rate_limited") });
+      expect((await within(dialog).findByRole("alert")).textContent).toBe("Too many changes — try again in a moment.");
+    });
+
+    it("an answer for another user asks to reload and caches nothing", async () => {
+      const { dialog } = await save({ putPrefs: vi.fn(async (p: object) => owned(p, "someone-else")) });
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert.textContent).toContain("You were signed out or switched accounts in another tab. Reload to continue.");
+      expect(within(alert).getByRole("button", { name: "Reload" })).toBeTruthy();
+      expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+      expect(getPrefs()).not.toEqual(expect.objectContaining({ css: "a { color: red }" }));
+    });
+
+    it("forbidden css is caught before Save, with nothing sent", async () => {
+      const { api, dialog } = await save({}, "@import url(x.css);");
+      const textbox = within(dialog).getByRole("textbox", { name: "Custom CSS" });
+      expect((await within(dialog).findByRole("alert")).textContent).toBe("Custom CSS can't use @import, @layer or @property.");
+      expect(textbox.getAttribute("aria-invalid")).toBe("true");
+      expect(api.putPrefs).not.toHaveBeenCalled();
+    });
+
+    it("css over the limit is caught before Save; a live byte counter shows the limit", async () => {
+      const { api } = await renderApp(defaultConfig({ max_user_css_kb: 1 }));
+      const dialog = await openPanel();
+      const textbox = within(dialog).getByRole("textbox", { name: "Custom CSS" });
+      const counter = document.getElementById(textbox.getAttribute("aria-describedby")!.split(" ")[0])!;
+      expect(counter.textContent).toBe("0 B of 1 KB");
+      fireEvent.change(textbox, { target: { value: "é".repeat(300) } }); // 600 bytes
+      expect(counter.textContent).toBe("600 B of 1 KB");
+      fireEvent.change(textbox, { target: { value: "a".repeat(1025) } });
+      expect(counter.textContent).toBe("1.0 KB of 1 KB");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      expect((await within(dialog).findByRole("alert")).textContent).toBe("Custom CSS is over the 1 KB limit.");
+      expect(api.putPrefs).not.toHaveBeenCalled();
+    });
+  });
+
+  describe("safe mode", () => {
+    it("shows the banner, and its Reset clears the stored appearance", async () => {
+      window.history.replaceState(null, "", "/?safe=1");
+      const { api } = await renderApp();
+      const banner = screen.getByRole("region", { name: "Safe mode" });
+      expect(banner.textContent).toContain("Safe mode: your custom appearance is off for this page");
+      fireEvent.click(within(banner).getByRole("button", { name: "Reset appearance" }));
+      await vi.waitFor(() => expect(api.deletePrefs).toHaveBeenCalled());
+      await within(banner).findByText(/Appearance reset/);
+      expect(within(banner).getByRole("link", { name: "Leave safe mode" }).getAttribute("href")).toBe("/");
+    });
+
+    it("the panel offers only Reset (nothing it showed could be saved over the real prefs)", async () => {
+      window.history.replaceState(null, "", "/?safe=1");
+      await renderApp();
+      const dialog = await openPanel();
+      expect(within(dialog).queryByRole("group", { name: "Theme" })).toBeNull();
+      expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
+      expect(within(dialog).getByRole("button", { name: "Reset appearance" })).toBeTruthy();
+    });
+
+    it("no banner outside safe mode", async () => {
+      await renderApp();
+      expect(screen.queryByRole("region", { name: "Safe mode" })).toBeNull();
+    });
+  });
+
+  it("boot: while the user is unknown the login screen is not shown and the cached css stays", async () => {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "u", prefs: { css: "a { color: red }" }, gates: { allow_user_prefs: true, allow_user_css: true, lock_tokens: [] } }));
+    bootPrefs();
+    let me!: (v: unknown) => void;
+    const api = fakeApi(defaultConfig({ auth: "password" }), { me: vi.fn(() => new Promise((res) => (me = res))) });
+    const seen: (string | null)[] = [];
+    const watch = new MutationObserver(() => seen.push(userCss()));
+    watch.observe(document, { subtree: true, childList: true, characterData: true });
+    try {
+      render(<App store={createAppStore(api, { pageQuery: () => ({}) })} api={api} />);
+      await vi.waitFor(() => expect(api.me).toHaveBeenCalled());
+      await act(async () => {});
+      expect(screen.queryByRole("button", { name: /sign in/i })).toBeNull();
+      expect(userCss()).toBe("a { color: red }");
+      me({ user: { id: "u" }, csrf: "c" });
+      await screen.findByRole("form", { name: /message/i });
+      expect(userCss()).toBe("a { color: red }");
+      expect(seen).not.toContain(null); // never stripped on the way
+    } finally {
+      watch.disconnect();
+    }
+  });
+});

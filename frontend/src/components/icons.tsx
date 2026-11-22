@@ -80,17 +80,6 @@ export const IconTrash = () => (
     <path d="M4 7h16M10 11v6M14 11v6M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12M9 7V4h6v3" />
   </Svg>
 );
-export const IconSun = () => (
-  <Svg>
-    <circle cx="12" cy="12" r="4" />
-    <path d="M12 2.5v2M12 19.5v2M4.6 4.6L6 6M18 18l1.4 1.4M2.5 12h2M19.5 12h2M4.6 19.4L6 18M18 6l1.4-1.4" />
-  </Svg>
-);
-export const IconMoon = () => (
-  <Svg>
-    <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z" />
-  </Svg>
-);
 export const IconFile = () => (
   <Svg size={16}>
     <path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8z" />
@@ -116,5 +105,20 @@ export const IconAlert = () => (
   <Svg size={16}>
     <circle cx="12" cy="12" r="9" />
     <path d="M12 7.5v5.5M12 16.5v.01" />
+  </Svg>
+);
+/** Appearance: a palette. */
+export const IconPalette = () => (
+  <Svg>
+    <path d="M12 3a9 9 0 1 0 0 18c1.1 0 1.8-.8 1.8-1.8 0-.5-.2-.9-.5-1.2-.3-.3-.5-.7-.5-1.2 0-1 .8-1.8 1.8-1.8H17a4 4 0 0 0 4-4c0-4.4-4-8-9-8z" />
+    <circle cx="7.5" cy="11" r="1.1" fill="currentColor" stroke="none" />
+    <circle cx="10" cy="7.2" r="1.1" fill="currentColor" stroke="none" />
+    <circle cx="14.5" cy="7.2" r="1.1" fill="currentColor" stroke="none" />
+  </Svg>
+);
+/** Safe mode: a shield. */
+export const IconShield = () => (
+  <Svg size={16}>
+    <path d="M12 3l7 3v5.5c0 4.3-3 8-7 9.5-4-1.5-7-5.2-7-9.5V6l7-3z" />
   </Svg>
 );
