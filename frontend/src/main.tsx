@@ -28,16 +28,13 @@ import "./styles/components/attachment.css";
 import "katex/dist/katex.min.css";
 import { App } from "./App";
 import { api } from "./api/client";
-import { applyPrefs, isSafeMode, loadCachedPrefs, setPrefs, watchPrefs } from "./state/appearance";
+import { bootPrefs, watchPrefs } from "./state/appearance";
 
-// First paint: the cached prefs and user CSS, before React renders (skipped with ?safe=1). The
-// config isn't loaded yet, so the brand and locks follow once it is; the server prefs then
-// win (watchPrefs reconciles now and whenever the page is shown again).
-if (!isSafeMode()) {
-  const cached = loadCachedPrefs();
-  setPrefs(cached);
-  applyPrefs(cached, null, null);
-}
+// First paint: the cached prefs and user CSS, before React renders, when the cache names its
+// user (skipped with ?safe=1). The config and user aren't known yet: the cached gates stand in,
+// and once the user is known (App) prefs owned by anyone else are dropped and the server's
+// win. watchPrefs refetches whenever the page is shown again.
+bootPrefs();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>

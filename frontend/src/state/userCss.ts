@@ -4,30 +4,71 @@
  * anywhere else), as defence in depth. Both sides read src/state/user-css-cases.json in tests.
  *
  * `@import` and `@layer` are refused because either can put rules into the `lq.lock` cascade
- * layer and beat `lock_tokens`; `</style` is refused as defence in depth. The scan follows the
- * CSS Syntax 3 tokenizer far enough to find at-keywords as a browser reads them: escapes are
- * decoded (`@\69mport` is `@import`), and comments, strings and url() contents are skipped, so a
- * commented-out `@import` is allowed and a `/*` inside a string can't hide a real `@layer`.
+ * layer, and `@property` because it can register a locked token with a syntax the locked value
+ * fails (it then falls back to the user's initial-value): each would beat `lock_tokens`
+ * (Rulings Q22, Q27). `</style` and a literal NUL are refused as defence in depth. The scan
+ * follows the CSS Syntax 3 tokenizer far enough to find at-keywords as a browser reads them:
+ * escapes are decoded (`@\69mport` is `@import`), and comments, strings and url() contents are
+ * skipped, so a commented-out `@import` is allowed and a `/*` inside a string can't hide a real
+ * `@layer`. Browsers have tokenized slightly differently, so it runs once per variant (Ruling
+ * Q26) and refuses CSS that ANY variant reads as a forbidden at-rule: as specified, with
+ * `u+<hex>` as a unicode-range token, with the narrow non-ASCII ident set, and with both.
  */
 
-export const FORBIDDEN_AT_RULES: readonly string[] = ["import", "layer"];
+export const FORBIDDEN_AT_RULES: readonly string[] = ["import", "layer", "property"];
+
+export interface ScanVariant {
+  /** Read `u+<hex>` as a unicode-range token (older spec, possibly WebKit). */
+  unicodeRange?: boolean;
+  /** Only the narrow non-ASCII ident code points are name characters (newer spec drafts). */
+  narrow?: boolean;
+}
+
+export const SCAN_VARIANTS: readonly ScanVariant[] = [{}, { unicodeRange: true }, { narrow: true }, { unicodeRange: true, narrow: true }];
+
+const NARROW_RANGES: readonly [number, number][] = [
+  [0xb7, 0xb7],
+  [0xc0, 0xd6],
+  [0xd8, 0xf6],
+  [0xf8, 0x37d],
+  [0x37f, 0x1fff],
+  [0x200c, 0x200d],
+  [0x203f, 0x2040],
+  [0x2070, 0x218f],
+  [0x2c00, 0x2fef],
+  [0x3001, 0xd7ff],
+  [0xf900, 0xfdcf],
+  [0xfdf0, 0xfffd],
+  [0x10000, 0x10ffff],
+];
+const narrowNonAscii = (c: string) => {
+  const o = c.codePointAt(0)!;
+  return NARROW_RANGES.some(([lo, hi]) => lo <= o && o <= hi);
+};
 
 const STYLE_CLOSE = /<\/style/i;
 const isHex = (c: string) => /^[0-9a-fA-F]$/.test(c);
 const isDigit = (c: string) => c >= "0" && c <= "9" && c.length === 1;
 const isWs = (c: string) => c === " " || c === "\t" || c === "\n";
-const isNameStart = (c: string) => c !== "" && (/^[A-Za-z_]$/.test(c) || c.charCodeAt(0) >= 0x80);
-const isNameChar = (c: string) => isNameStart(c) || isDigit(c) || c === "-";
 const isNonPrintable = (c: string) => {
   const o = c.charCodeAt(0);
   return o <= 0x08 || o === 0x0b || (o >= 0x0e && o <= 0x1f) || o === 0x7f;
 };
 const asciiLower = (s: string) => s.replace(/[A-Z]/g, (c) => c.toLowerCase());
 
-/** The decoded, ASCII-lowercased names of every at-keyword token in `css`. */
-export function atKeywords(css: string): string[] {
-  const s = css.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�");
+/**
+ * The decoded, ASCII-lowercased names of every at-keyword token in `css`, as one tokenizer
+ * variant reads it (default: CSS Syntax 3 as specified). Indexed by code point, like Python.
+ */
+export function atKeywords(css: string, variant: ScanVariant = {}): string[] {
+  const s = Array.from(css.replace(/\r\n?|\f/g, "\n").replace(/\0/g, "�"));
   const n = s.length;
+  const isNameStart = (c: string) => {
+    if (c === "") return false;
+    if (c.codePointAt(0)! < 0x80) return /^[A-Za-z_]$/.test(c);
+    return variant.narrow ? narrowNonAscii(c) : true;
+  };
+  const isNameChar = (c: string) => isNameStart(c) || isDigit(c) || c === "-";
   let i = 0;
   const out: string[] = [];
   const peek = (k = 0) => (i + k < n ? s[i + k] : "");
@@ -156,11 +197,28 @@ export function atKeywords(css: string): string[] {
     else if (peek() === "%") i++;
   };
 
+  const startsUrange = () => peek(1) === "+" && (isHex(peek(2)) || peek(2) === "?");
+  /** A unicode-range token (u+0-7f, u+4??), the u at `i`. */
+  const urange = () => {
+    i += 2;
+    let k = 0;
+    while (k < 6 && isHex(peek())) (i++, k++);
+    let q = 0;
+    while (k + q < 6 && peek() === "?") (i++, q++);
+    if (q) return;
+    if (peek() === "-" && isHex(peek(1))) {
+      i++;
+      k = 0;
+      while (k < 6 && isHex(peek())) (i++, k++);
+    }
+  };
+
   while (i < n) {
     const c = peek();
     if (c === "/" && peek(1) === "*") {
-      const end = s.indexOf("*/", i + 2);
-      i = end < 0 ? n : end + 2;
+      let j = i + 2;
+      while (j < n && !(s[j] === "*" && s[j + 1] === "/")) j++;
+      i = j >= n ? n : j + 2;
     } else if (c === '"' || c === "'") {
       i++;
       string(c);
@@ -172,14 +230,19 @@ export function atKeywords(css: string): string[] {
       if (isNameChar(peek()) || validEscape()) name();
     } else if (startsNumber()) numeric();
     else if (c === "-" && peek(1) === "-" && peek(2) === ">") i += 3; // CDC
-    else if (c === "<" && s.startsWith("!--", i + 1)) i += 4; // CDO
+    else if (c === "<" && peek(1) === "!" && peek(2) === "-" && peek(3) === "-") i += 4; // CDO
+    else if (variant.unicodeRange && (c === "u" || c === "U") && startsUrange()) urange();
     else if (startsIdent()) identLike();
     else i++; // whitespace, punctuation, a lone backslash and other delimiters
   }
   return out;
 }
 
-/** True when user CSS contains `</style` or an `@import` or `@layer` at-rule. */
+/**
+ * True when user CSS contains `</style`, a NUL, or an `@import`, `@layer` or `@property`
+ * at-rule as any tokenizer variant reads it.
+ */
 export function forbiddenCss(css: string): boolean {
-  return STYLE_CLOSE.test(css) || atKeywords(css).some((k) => FORBIDDEN_AT_RULES.includes(k));
+  if (css.includes("\0") || STYLE_CLOSE.test(css)) return true;
+  return SCAN_VARIANTS.some((v) => atKeywords(css, v).some((k) => FORBIDDEN_AT_RULES.includes(k)));
 }

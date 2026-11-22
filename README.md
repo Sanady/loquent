@@ -506,7 +506,8 @@ export LOQUENT_HIDE='["thread_list"]'
   colors adjust light themes only, and dark themes keep their own palette.
 - **`lock_tokens`**: color tokens users may not change, such as `["accent"]` to keep the
   brand color. Locking `accent` also locks `accent-hover`, `accent-soft`, `accent-text` and
-  `focus-ring`. A locked token holds against any user CSS.
+  `focus-ring`. A locked token holds against any user CSS, though user CSS can still restyle
+  parts directly (locks bind the token, not the visuals; see DESIGN.md).
 - **`logo_path`**: an image file shown with the app name at the top of the chat list
   sidebar, or in the header when the chat list is hidden (served at `branding/logo`).
 - **`custom_css_path`**: a stylesheet served at `branding/custom.css` and loaded after the
@@ -584,7 +585,7 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `allow_user_css` | `LOQUENT_ALLOW_USER_CSS` |  | `true` | Let chat users add their own CSS. Takes effect with the Appearance panel (coming). |
 | `allow_user_prefs` | `LOQUENT_ALLOW_USER_PREFS` |  | `true` | Let chat users change their appearance (theme, density, text size, accent). Takes effect with the Appearance panel (coming). |
 | `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]`. |
-| `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB. Takes effect with the Appearance panel (coming). |
+| `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). Takes effect with the Appearance panel (coming). |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
 | `widgets` | `LOQUENT_WIDGETS` | `--no-widgets` | `true` | Offer the widget tools to the agent. Turn off for backends that reject tools. |
 | `model` | `LOQUENT_MODEL` | `--model` | unset | With a URL target: the model name, which selects the OpenAI-compatible adapter. |

@@ -2,8 +2,14 @@
  * The user's appearance prefs on the client: the localStorage cache, applying prefs and user
  * CSS to the page, reconciling with the server, Reset, and safe mode.
  *
- * - First paint: main.tsx applies the cached prefs before React renders, then reconciles with
- *   GET api/prefs. The server wins and the cache follows it.
+ * - The cache is per user: `{userId, prefs, gates}` under one key (one browser, one cached user).
+ *   Prefs apply only for the user they belong to (Ruling Q25): never on the login screen, and
+ *   once the signed-in user is known (setPrefsUser), a cache or in-memory set owned by anyone
+ *   else is dropped before anything of theirs could show. `gates` are the settings last seen
+ *   (allow_user_prefs, allow_user_css, lock_tokens), applied to the cache at first paint.
+ * - First paint: main.tsx applies the cached prefs before React renders (bootPrefs), only when
+ *   the cache names its user; then, once the user is known, GET api/prefs. The server wins and
+ *   the cache follows it.
  * - Another tab's save is picked up when this tab becomes visible or focused again. This
  *   module never PUTs on its own: only an explicit save (savePrefs) or Reset writes.
  * - `?safe=1` skips the cached and the server prefs and user CSS for that page load. It keeps
@@ -62,19 +68,56 @@ function sanitize(raw: unknown): Prefs | null {
   return out;
 }
 
-/** The cached prefs, or null when there are none or storage is unavailable. */
-export function loadCachedPrefs(): Prefs | null {
+/** The settings that limit prefs, as last seen (cached with the prefs for first paint). */
+export interface Gates {
+  allow_user_prefs: boolean;
+  allow_user_css: boolean;
+  lock_tokens: string[];
+}
+
+/** The cache entry: whose prefs, the prefs, and the gates seen when they were written. */
+export interface CachedPrefs {
+  userId: string;
+  prefs: Prefs;
+  gates: Gates;
+}
+
+/** Until a config says otherwise: nothing allowed beyond what the prefs themselves carry. */
+const CLOSED: Gates = { allow_user_prefs: false, allow_user_css: false, lock_tokens: [] };
+
+function sanitizeGates(raw: unknown): Gates {
+  if (!raw || typeof raw !== "object") return CLOSED;
+  const g = raw as Record<string, unknown>;
+  return {
+    allow_user_prefs: g.allow_user_prefs === true,
+    allow_user_css: g.allow_user_css === true,
+    lock_tokens: Array.isArray(g.lock_tokens) ? g.lock_tokens.filter((t): t is string => typeof t === "string") : [],
+  };
+}
+
+/** The cache entry, or null when there is none, it names no user, or storage is unavailable. */
+export function loadCache(): CachedPrefs | null {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
-    return raw ? sanitize(JSON.parse(raw)) : null;
+    if (!raw) return null;
+    const c = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!c || typeof c !== "object" || typeof c.userId !== "string" || !c.userId) return null;
+    const prefs = sanitize(c.prefs);
+    return prefs ? { userId: c.userId, prefs, gates: sanitizeGates(c.gates) } : null;
   } catch {
     return null;
   }
 }
 
-function writeCache(p: Prefs | null): void {
+/** The cached prefs, limited by the cached gates; null without a cache entry that names its user. */
+export function loadCachedPrefs(): Prefs | null {
+  const c = loadCache();
+  return c ? allowed(c.prefs, c.gates) : null;
+}
+
+function writeCache(userId: string | null, p: Prefs | null): void {
   try {
-    if (p && Object.keys(p).length) localStorage.setItem(PREFS_KEY, JSON.stringify(p));
+    if (userId && p && Object.keys(p).length) localStorage.setItem(PREFS_KEY, JSON.stringify({ userId, prefs: p, gates: gates ?? CLOSED }));
     else localStorage.removeItem(PREFS_KEY);
   } catch {
     /* storage unavailable: the server copy still holds */
@@ -84,14 +127,22 @@ function writeCache(p: Prefs | null): void {
 // ---------- current prefs (for React) ----------
 
 let current: Prefs | null = null;
+/** Whose prefs `current` (and the cache) are; null when nobody's. */
+let owner: string | null = null;
+/** The signed-in user: undefined while unknown, null when nobody is signed in. */
+let user: string | null | undefined = undefined;
+/** The settings last seen in a config. */
+let gates: Gates | null = null;
 const listeners = new Set<() => void>();
 
 export function getPrefs(): Prefs | null {
   return current;
 }
 
-export function setPrefs(p: Prefs | null): void {
+/** Set the in-memory prefs (and, when given, whose they are). Nothing is cached or applied. */
+export function setPrefs(p: Prefs | null, ownerId: string | null = owner): void {
   current = p;
+  owner = p ? ownerId : null;
   for (const fn of [...listeners]) fn();
 }
 
@@ -108,7 +159,7 @@ export function usePrefs(): Prefs | null {
 // ---------- applying ----------
 
 /** What the current settings allow of `p` (the client copy of the server's GET filter). */
-function allowed(p: Prefs | null, cfg: PrefsConfig | null): Prefs | null {
+function allowed(p: Prefs | null, cfg: PrefsConfig | Gates | null): Prefs | null {
   if (!p || !cfg) return p;
   if (cfg.allow_user_prefs === false) return null;
   const out = { ...p };
@@ -137,7 +188,7 @@ function writeUserCss(doc: Document, css: string): void {
   if (css && forbiddenCss(css)) {
     if (!warned.has(css)) {
       warned.add(css);
-      console.warn("loquent appearance: user CSS with @import, @layer or </style was not applied.");
+      console.warn("loquent appearance: user CSS with @import, @layer, @property, a NUL or </style was not applied.");
     }
     css = "";
   }
@@ -157,6 +208,10 @@ function writeUserCss(doc: Document, css: string): void {
   if (style.textContent !== css) style.textContent = css;
 }
 
+function noteGates(cfg: PrefsConfig): void {
+  gates = { allow_user_prefs: cfg.allow_user_prefs !== false, allow_user_css: cfg.allow_user_css !== false, lock_tokens: [...(cfg.lock_tokens ?? [])] };
+}
+
 function removeUserSheets(doc: Document): void {
   doc.getElementById(USER_CSS_ID)?.remove();
   doc.getElementById(PREFS_SHEET_ID)?.remove();
@@ -170,6 +225,7 @@ function removeUserSheets(doc: Document): void {
  * here persists anything.
  */
 export function applyPrefs(p: Prefs | null, cfg: PrefsConfig | null, brand: Record<string, string> | null, opts: ApplyOptions = {}): void {
+  if (cfg) noteGates(cfg);
   const el = opts.el ?? document.documentElement;
   const prefs = effective(p, cfg, opts.search ?? search());
   const theme = prefsThemeId(p, cfg, brand, opts);
@@ -184,9 +240,37 @@ let seq = 0;
 let inflight: Promise<Prefs> | null = null;
 let pendingWrite: Promise<unknown> | null = null;
 
+/** Store the server's answer for the signed-in user: memory and cache. */
 function commit(p: Prefs): void {
-  writeCache(p);
-  setPrefs(p);
+  const who = typeof user === "string" ? user : null;
+  writeCache(who, p);
+  setPrefs(p, who);
+}
+
+/** Drop the prefs from memory and page (anything in flight is ignored when it lands). */
+function clearMemory(): void {
+  ++seq;
+  inflight = null;
+  setPrefs(null, null);
+  if (typeof document !== "undefined") removeUserSheets(document);
+}
+
+/** ...and from the cache. */
+function clearPrefs(): void {
+  clearMemory();
+  writeCache(null, null);
+}
+
+/** The user a cache entry names: a string, null for an entry naming nobody, undefined for none. */
+function cachedOwner(): string | null | undefined {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (!raw) return undefined;
+    const c = JSON.parse(raw) as { userId?: unknown } | null;
+    return c && typeof c.userId === "string" && c.userId ? c.userId : null;
+  } catch {
+    return null;
+  }
 }
 
 /**
@@ -196,7 +280,8 @@ function commit(p: Prefs): void {
  * changes). In safe mode nothing is fetched.
  */
 export function reconcilePrefs(api: PrefsApi): Promise<Prefs> {
-  if (isSafeMode()) return Promise.resolve(current ?? {});
+  // Safe mode fetches nothing; nor does anything run before the signed-in user is known.
+  if (isSafeMode() || typeof user !== "string") return Promise.resolve(current ?? {});
   if (inflight) return inflight;
   const mine = ++seq;
   const run: Promise<Prefs> = (async () => {
@@ -231,10 +316,8 @@ export async function savePrefs(api: PrefsApi, p: Prefs): Promise<Prefs> {
  * even when the request fails), then PUT `{}` to clear the server copy. Works in safe mode.
  */
 export async function resetAppearance(api: PrefsApi): Promise<void> {
-  ++seq;
-  inflight = null;
-  commit({});
-  if (typeof document !== "undefined") removeUserSheets(document);
+  clearPrefs();
+  setPrefs({}, typeof user === "string" ? user : null);
   const write = api.putPrefs({});
   pendingWrite = write;
   try {
@@ -244,13 +327,40 @@ export async function resetAppearance(api: PrefsApi): Promise<void> {
   }
 }
 
-/** Sign-out: drop the cached and applied prefs so the next person doesn't get them. */
+/** Drop the cached and applied prefs and forget who is signed in (tests, and a full reset). */
 export function forgetPrefs(): void {
-  ++seq;
-  inflight = null;
-  writeCache(null);
-  setPrefs(null);
-  if (typeof document !== "undefined") removeUserSheets(document);
+  clearPrefs();
+  user = undefined;
+  gates = null;
+}
+
+/**
+ * The signed-in user is now known (`null`: nobody, e.g. the login screen after an expired
+ * session). Prefs and a cache owned by anyone else are dropped at once, so they never show for
+ * this user (or on the login screen); then, for a user, the server prefs are fetched.
+ */
+export function setPrefsUser(id: string | null): void {
+  user = id;
+  if (id === null || owner !== id) clearMemory();
+  // The cache goes too unless it is this user's (in safe mode as well: safe mode keeps only
+  // the user's own cache).
+  const cachedFor = cachedOwner();
+  if (cachedFor !== undefined && (id === null || cachedFor !== id)) writeCache(null, null);
+  if (id !== null && watchedApi) void reconcilePrefs(watchedApi).catch(() => {});
+}
+
+/**
+ * First paint, before React renders and before the config or user are known: apply the cached
+ * prefs, limited by the cached gates, when the cache names its user. Skipped in safe mode.
+ */
+export function bootPrefs(): void {
+  if (isSafeMode()) return;
+  const c = loadCache();
+  if (!c) return;
+  const prefs = allowed(c.prefs, c.gates);
+  setPrefs(prefs, c.userId);
+  // The cached gates stand in for the config until it loads (the locks included).
+  applyPrefs(prefs, { ...c.gates, lock_tokens: c.gates.lock_tokens as PrefsConfig["lock_tokens"] }, null);
 }
 
 let watchedApi: PrefsApi | null = null;
@@ -278,8 +388,4 @@ export function watchPrefs(api: PrefsApi, doc: Document = document): () => void 
   };
 }
 
-/** Reconcile with the watched API (after sign-in); a no-op when nothing is watched. */
-export async function refreshPrefs(): Promise<void> {
-  if (!watchedApi) return;
-  await reconcilePrefs(watchedApi).catch(() => {});
-}
+

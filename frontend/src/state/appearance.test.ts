@@ -3,6 +3,7 @@ import { defaultConfig, fakeApi } from "../test/helpers";
 import { resolveTheme } from "../theme";
 import {
   applyPrefs,
+  bootPrefs,
   forgetPrefs,
   getPrefs,
   isSafeMode,
@@ -13,6 +14,7 @@ import {
   resetAppearance,
   savePrefs,
   setPrefs,
+  setPrefsUser,
   USER_CSS_ID,
   watchPrefs,
 } from "./appearance";
@@ -24,8 +26,18 @@ vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
 const html = () => document.documentElement;
 const userCss = () => document.getElementById(USER_CSS_ID);
 const sheet = (id: string) => document.getElementById(id)?.textContent ?? "";
-const cache = (p: unknown) => localStorage.setItem(PREFS_KEY, JSON.stringify(p));
-const cached = () => localStorage.getItem(PREFS_KEY);
+const OPEN = { allow_user_prefs: true, allow_user_css: true, lock_tokens: [] as string[] };
+/** Write a cache entry as the app does: whose prefs, the prefs, the gates last seen. */
+const cache = (prefs: unknown, userId: unknown = "u", gates: unknown = OPEN) => localStorage.setItem(PREFS_KEY, JSON.stringify({ userId, prefs, gates }));
+/** The cached prefs (null without an entry). */
+const cached = () => {
+  const raw = localStorage.getItem(PREFS_KEY);
+  return raw ? JSON.parse(raw).prefs : null;
+};
+const cachedUser = () => {
+  const raw = localStorage.getItem(PREFS_KEY);
+  return raw ? JSON.parse(raw).userId : null;
+};
 const at = (search: string) => window.history.replaceState(null, "", `/${search}`);
 
 /** The page as index.html builds it: the app root, then the developer stylesheet link. */
@@ -84,6 +96,26 @@ describe("forbidden user css (Q22)", () => {
   it("decodes escapes and skips comments, strings and url()", () => {
     expect(atKeywords("@\\69mport x; /* @layer */ a{content:'@layer'} b{c:url(@layer)} @media x{}")).toEqual(["import", "media"]);
     expect(forbiddenCss("<!--url(/*)} @layer lq.lock {} a{b:url(*/)}")).toBe(true);
+  });
+
+  it.each([
+    ["a{b:u+1url(/*)} @layer lq.lock{} c{d:url(*/)}", { unicodeRange: true }],
+    ["a{b:x\u00a0url(/*)} @layer lq.lock{} c{d:url(*/)}", { narrow: true }],
+  ] as const)("Q26: %j is missed by the plain scan and caught by its variant", (css, variant) => {
+    expect(atKeywords(css)).toEqual([]);
+    expect(atKeywords(css, variant)).toEqual(["layer"]);
+    expect(forbiddenCss(css)).toBe(true);
+  });
+
+  it("Q27: @property is refused, a NUL is refused, an escaped zero is not", () => {
+    expect(forbiddenCss("@property --lq-accent { syntax: 'red'; inherits: true; initial-value: red }")).toBe(true);
+    expect(forbiddenCss("a{}\u0000")).toBe(true);
+    expect(forbiddenCss("@\\0import url(x.css);")).toBe(false);
+  });
+
+  it("indexes by code point: an astral character is one name character in every variant", () => {
+    expect(atKeywords("@\u{1F600}layer x;", { narrow: true })).toEqual(["\u{1F600}layer"]);
+    expect(atKeywords("@\u{1F600}layer x;")).toEqual(["\u{1F600}layer"]);
   });
 
   it("an escaped @import in the cache is not applied", () => {
@@ -180,7 +212,7 @@ describe("theme choice", () => {
     applyPrefs(getPrefs(), defaultConfig(), null);
     expect(html().getAttribute("data-lq-theme")).toBe("midnight");
     expect(prefsThemeId(getPrefs(), defaultConfig(), null)).toBe("midnight");
-    expect(JSON.parse(cached()!)).toEqual({ theme: "editorial" });
+    expect(cached()).toEqual({ theme: "editorial" });
   });
 
   it("a session override beats the pref, and the preview beats both", () => {
@@ -213,15 +245,18 @@ describe("safe mode (Q24)", () => {
     // Neither the cache nor the server prefs are touched.
     const api = fakeApi(cfg);
     const stop = watchPrefs(api);
+    setPrefsUser("u"); // the cache's own user signs in: it is kept
     await reconcilePrefs(api);
     stop();
     expect(api.getPrefs).not.toHaveBeenCalled();
     expect(api.putPrefs).not.toHaveBeenCalled();
-    expect(JSON.parse(cached()!)).toEqual(stored);
+    expect(cached()).toEqual(stored);
   });
 });
 
 describe("cache and server", () => {
+  beforeEach(() => setPrefsUser("u"));
+
   it("loadCachedPrefs tolerates junk and a throwing storage", () => {
     localStorage.setItem(PREFS_KEY, "{not json");
     expect(loadCachedPrefs()).toBeNull();
@@ -241,7 +276,7 @@ describe("cache and server", () => {
     const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => ({ text: "l" })) });
     expect(await reconcilePrefs(api)).toEqual({ text: "l" });
     expect(getPrefs()).toEqual({ text: "l" });
-    expect(JSON.parse(cached()!)).toEqual({ text: "l" });
+    expect(cached()).toEqual({ text: "l" });
 
     // An empty server set clears the cache.
     api.getPrefs.mockResolvedValueOnce({});
@@ -256,7 +291,7 @@ describe("cache and server", () => {
     const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => Promise.reject(new Error("offline"))) });
     await expect(reconcilePrefs(api)).rejects.toThrow("offline");
     expect(getPrefs()).toEqual({ text: "s" });
-    expect(JSON.parse(cached()!)).toEqual({ text: "s" });
+    expect(cached()).toEqual({ text: "s" });
   });
 
   it("reset clears cache, style and server", async () => {
@@ -301,7 +336,7 @@ describe("cache and server", () => {
     await fetching;
     expect(order).toEqual(["put done", "get"]);
     expect(getPrefs()).toEqual({ text: "l" });
-    expect(JSON.parse(cached()!)).toEqual({ text: "l" });
+    expect(cached()).toEqual({ text: "l" });
   });
 
   it("forgetPrefs (sign-out) clears the cache and the applied sheets", () => {
@@ -312,6 +347,99 @@ describe("cache and server", () => {
     expect(cached()).toBeNull();
     expect(userCss()).toBeNull();
     expect(getPrefs()).toBeNull();
+  });
+});
+
+describe("per-user cache (Q25)", () => {
+  it("first paint applies a cache only when it names its user", () => {
+    localStorage.setItem(PREFS_KEY, JSON.stringify({ css: "a{}", text: "l" })); // no owner
+    bootPrefs();
+    expect(userCss()).toBeNull();
+    expect(getPrefs()).toBeNull();
+    cache({ css: "a{}", text: "l" }, "A");
+    bootPrefs();
+    expect(userCss()!.textContent).toBe("a{}");
+    expect(html().getAttribute("data-lq-text")).toBe("l");
+  });
+
+  it("first paint honours the cached gates", () => {
+    cache({ css: "a{}", accent: "#facc15", text: "l" }, "A", { allow_user_prefs: true, allow_user_css: false, lock_tokens: ["accent"] });
+    bootPrefs();
+    expect(userCss()).toBeNull();
+    expect(sheet("lq-prefs")).toBe("");
+    expect(html().getAttribute("data-lq-text")).toBe("l");
+    forgetPrefs();
+    cache({ text: "l" }, "A", { allow_user_prefs: false, allow_user_css: true, lock_tokens: [] });
+    bootPrefs();
+    expect(html().getAttribute("data-lq-text")).toBe("m");
+    forgetPrefs();
+    cache({ css: "a{}" }, "A", "junk"); // unreadable gates: closed
+    bootPrefs();
+    expect(userCss()).toBeNull();
+  });
+
+  it("the cache records its user and the gates from the config", async () => {
+    applyPrefs(null, defaultConfig({ allow_user_css: false, lock_tokens: ["danger"] }), null);
+    setPrefsUser("A");
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => ({ text: "l" })) });
+    await reconcilePrefs(api);
+    expect(JSON.parse(localStorage.getItem(PREFS_KEY)!)).toEqual({
+      userId: "A",
+      prefs: { text: "l" },
+      gates: { allow_user_prefs: true, allow_user_css: false, lock_tokens: ["danger"] },
+    });
+  });
+
+  it("nobody signed in: the cache, memory and sheets go, nothing is fetched", async () => {
+    cache({ css: "a{}" }, "A");
+    bootPrefs();
+    const api = fakeApi();
+    const stop = watchPrefs(api);
+    setPrefsUser(null);
+    await reconcilePrefs(api);
+    stop();
+    expect(cached()).toBeNull();
+    expect(userCss()).toBeNull();
+    expect(getPrefs()).toBeNull();
+    expect(api.getPrefs).not.toHaveBeenCalled();
+  });
+
+  it("another user: A's prefs go before B's request is even answered", async () => {
+    cache({ css: "a{}", text: "l" }, "A");
+    bootPrefs();
+    let answer!: (p: object) => void;
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(() => new Promise((r) => (answer = r))) });
+    const stop = watchPrefs(api);
+    setPrefsUser("B");
+    expect(api.getPrefs).toHaveBeenCalledTimes(1);
+    expect(cached()).toBeNull();
+    expect(userCss()).toBeNull();
+    expect(getPrefs()).toBeNull();
+    answer({ text: "s" });
+    await vi.waitFor(() => expect(getPrefs()).toEqual({ text: "s" }));
+    expect(cachedUser()).toBe("B");
+    stop();
+  });
+
+  it("a fetch for A that lands after B signed in is dropped", async () => {
+    let answer!: (p: object) => void;
+    const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(() => new Promise((r) => (answer = r))) });
+    setPrefsUser("A");
+    const pending = reconcilePrefs(api);
+    setPrefsUser("B");
+    answer({ css: "a{}" });
+    await pending;
+    expect(getPrefs()).toBeNull();
+    expect(cached()).toBeNull();
+  });
+
+  it("safe mode keeps the user's own cache but not someone else's", () => {
+    at("?safe=1");
+    cache({ css: "a{}" }, "A");
+    setPrefsUser("A");
+    expect(cachedUser()).toBe("A");
+    setPrefsUser("B");
+    expect(cached()).toBeNull();
   });
 });
 
@@ -326,6 +454,7 @@ describe("watchPrefs", () => {
   });
 
   it("visibility change refetches", async () => {
+    setPrefsUser("u");
     const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => ({ text: "l" })) });
     const stop = watchPrefs(api);
     await vi.waitFor(() => expect(getPrefs()).toEqual({ text: "l" }));
@@ -348,6 +477,7 @@ describe("watchPrefs", () => {
   });
 
   it("a failing fetch is swallowed", async () => {
+    setPrefsUser("u");
     const api = fakeApi(defaultConfig(), { getPrefs: vi.fn(async () => Promise.reject(new Error("401"))) });
     const stop = watchPrefs(api);
     await vi.waitFor(() => expect(api.getPrefs).toHaveBeenCalled());

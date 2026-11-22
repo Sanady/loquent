@@ -88,7 +88,9 @@ class Settings(BaseSettings):
     allow_user_css: bool = True
     allow_user_prefs: bool = True
     lock_tokens: list[str] = []
-    max_user_css_kb: int = Field(default=64, gt=0)
+    # Capped well below the 1 MiB JSON body limit, so an oversized stylesheet gets the
+    # css_too_large reason rather than a bare invalid_input.
+    max_user_css_kb: int = Field(default=64, gt=0, le=512)
 
     # agent
     widgets: bool = True  # advertise the widget tools to the agent

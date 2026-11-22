@@ -43,14 +43,18 @@ test("stored prefs and user css apply, after the developer stylesheet", async ({
   expect(order.afterLink).toBe(true);
   expect(order.accent).toBe("#0a7d5a");
   expect(order.prefsSheet).toContain("@layer lq.prefs");
-  expect(JSON.parse(order.cache!)).toEqual(PREFS);
+  // Cached per user: the local user's id, the prefs, and the gates seen in the config.
+  const entry = JSON.parse(order.cache!);
+  expect(entry.prefs).toEqual(PREFS);
+  expect(typeof entry.userId).toBe("string");
+  expect(entry.gates).toEqual({ allow_user_prefs: true, allow_user_css: true, lock_tokens: [] });
 
   // Another device changed the prefs: on the next load the server wins over the cache.
   await put(request, { text: "s" });
   await page.reload();
   await expect(html).toHaveAttribute("data-lq-text", "s");
   await expect(page.locator("#lq-user-css")).toHaveCount(0);
-  await expect.poll(() => page.evaluate(() => localStorage.getItem("lq-prefs"))).toBe('{"text":"s"}');
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("lq-prefs") ?? "{}").prefs)).toEqual({ text: "s" });
 });
 
 test("?safe=1 skips user prefs and css and keeps the cache", async ({ page, request }) => {
@@ -65,13 +69,34 @@ test("?safe=1 skips user prefs and css and keeps the cache", async ({ page, requ
   await expect(page.locator("#lq-user-css")).toHaveCount(0);
   await expect(page.locator("#lq-prefs")).toHaveCount(0);
   const cache = await page.evaluate(() => localStorage.getItem("lq-prefs"));
-  expect(JSON.parse(cache!)).toEqual(PREFS);
+  expect(JSON.parse(cache!).prefs).toEqual(PREFS);
   // The developer stylesheet still loads.
   await expect(page.locator('link[href="branding/custom.css"]')).toHaveCount(1);
 });
 
+test("a cache owned by someone else is dropped once the user is known", async ({ page, request }) => {
+  await put(request, { text: "s" });
+  await page.goto("/");
+  await expect(page.locator("html")).toHaveAttribute("data-lq-text", "s");
+  await page.evaluate(() =>
+    localStorage.setItem(
+      "lq-prefs",
+      JSON.stringify({ userId: "someone-else", prefs: { css: "html { outline: 9px solid red }", text: "l" }, gates: { allow_user_prefs: true, allow_user_css: true, lock_tokens: [] } }),
+    ),
+  );
+  await page.reload();
+  await expect(page.locator("html")).toHaveAttribute("data-lq-text", "s");
+  await expect(page.locator("#lq-user-css")).toHaveCount(0);
+  await expect.poll(() => page.evaluate(() => JSON.parse(localStorage.getItem("lq-prefs") ?? "{}").prefs)).toEqual({ text: "s" });
+});
+
 test("the server refuses user css that could beat the locks", async ({ request }) => {
-  for (const css of ["@import url(x.css);", "@\\69mport url(x.css);", "@layer lq.lock { :root { --lq-accent: red !important } }"]) {
+  for (const css of [
+    "@import url(x.css);",
+    "@\\69mport url(x.css);",
+    "@layer lq.lock { :root { --lq-accent: red !important } }",
+    "@property --lq-accent { syntax: 'red'; inherits: true; initial-value: red }",
+  ]) {
     const r = await put(request, { css });
     expect(r.status()).toBe(400);
     expect(await r.json()).toEqual({ error: "invalid_prefs", reason: "css_forbidden" });

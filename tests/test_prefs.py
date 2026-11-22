@@ -5,7 +5,14 @@ from pathlib import Path
 
 import pytest
 
-from loquent.prefs import Prefs, filter_prefs, forbidden_css, is_css_color, validate_prefs
+from loquent.prefs import (
+    Prefs,
+    at_keywords,
+    filter_prefs,
+    forbidden_css,
+    is_css_color,
+    validate_prefs,
+)
 from loquent.settings import Settings
 
 # Shared with frontend/src/state/appearance.test.ts, so both sides refuse the same CSS.
@@ -64,7 +71,8 @@ def test_validate_rejects_disallowed_theme():
     settings = Settings(themes=["graphite", "midnight"])
     assert code_of({"theme": "editorial"}, settings) == "theme_not_allowed"
     assert code_of({"theme": "neon"}, settings) == "theme_not_allowed"
-    assert code_of({"theme": 3}, settings) == "theme_not_allowed"
+    assert code_of({"theme": 3}, settings) == "invalid"
+    assert code_of({"theme": ["midnight"]}, settings) == "invalid"
     assert validate_prefs({"theme": "midnight"}, settings).theme == "midnight"
     assert validate_prefs({"theme": "system"}, settings).theme == "system"
 
@@ -224,3 +232,36 @@ def test_cdo_before_url_still_reads_as_a_url_token():
 
 def test_lone_surrogates_are_invalid():
     assert code_of({"css": "a{}\ud800"}) == "invalid"
+
+
+def test_property_at_rule_is_rejected():
+    """@property can make a locked token's value invalid, so it falls back (Q27)."""
+    css = "@property --lq-accent { syntax: 'red'; inherits: true; initial-value: red }"
+    assert code_of({"css": css}) == "css_forbidden"
+
+
+@pytest.mark.parametrize(
+    ("css", "variant"),
+    [
+        ("a{b:u+1url(/*)} @layer lq.lock{} c{d:url(*/)}", {"unicode_range": True}),
+        ("a{b:x\u00a0url(/*)} @layer lq.lock{} c{d:url(*/)}", {"narrow": True}),
+    ],
+)
+def test_each_tokenizer_variant_is_needed(css, variant):
+    """Q26: the plain CSS Syntax 3 scan misses these; one variant sees the @layer."""
+    assert at_keywords(css) == []
+    assert at_keywords(css, **variant) == ["layer"]
+    assert forbidden_css(css)
+
+
+def test_nul_is_rejected_but_an_escaped_zero_is_not():
+    assert forbidden_css("a{}\x00")
+    assert not forbidden_css("@\\0import url(x.css);")
+
+
+def test_max_user_css_kb_is_capped():
+    from pydantic import ValidationError
+
+    assert Settings(max_user_css_kb=512).max_user_css_kb == 512
+    with pytest.raises(ValidationError):
+        Settings(max_user_css_kb=513)

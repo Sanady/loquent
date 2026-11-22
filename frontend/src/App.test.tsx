@@ -2,11 +2,14 @@ import { act, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { loadThemeFonts } from "./fonts";
-import { forgetPrefs, setPrefs, USER_CSS_ID } from "./state/appearance";
+import { ApiError } from "./api/client";
+import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, setPrefs, USER_CSS_ID, watchPrefs } from "./state/appearance";
 import { createAppStore } from "./state/store";
 import { botMsg, defaultConfig, fakeApi, readyStore, userMsg, view } from "./test/helpers";
 
 vi.mock("./fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
+
+const OPEN = { allow_user_prefs: true, allow_user_css: true, lock_tokens: [] };
 
 const threads = [
   { id: "t1", title: "First chat", updated_at: new Date().toISOString() },
@@ -217,7 +220,7 @@ describe("App", () => {
     afterEach(() => forgetPrefs());
 
     it("apply with the config, and the session cycle overrides the theme without saving", async () => {
-      setPrefs({ theme: "editorial", text: "l", css: "a { color: red }" });
+      setPrefs({ theme: "editorial", text: "l", css: "a { color: red }" }, "u");
       const { api } = await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite", "midnight", "editorial"] }));
       const html = document.documentElement;
       expect(html.getAttribute("data-lq-theme")).toBe("editorial");
@@ -230,14 +233,14 @@ describe("App", () => {
     });
 
     it("settings that disallow a pref win over it", async () => {
-      setPrefs({ theme: "editorial", css: "a{}" });
+      setPrefs({ theme: "editorial", css: "a{}" }, "u");
       await renderApp(defaultConfig({ default_theme: "graphite", themes: ["graphite"], allow_user_css: false }));
       expect(document.documentElement.getAttribute("data-lq-theme")).toBe("graphite");
       expect(document.getElementById(USER_CSS_ID)).toBeNull();
     });
 
     it("a ?theme= preview beats the pref and nothing is saved", async () => {
-      setPrefs({ theme: "editorial" });
+      setPrefs({ theme: "editorial" }, "u");
       window.history.replaceState(null, "", "/?theme=midnight");
       try {
         const { api } = await renderApp();
@@ -250,13 +253,103 @@ describe("App", () => {
     });
 
     it("signing out drops the prefs and the cache", async () => {
-      localStorage.setItem("lq-prefs", JSON.stringify({ css: "a{}" }));
-      setPrefs({ css: "a{}" });
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "u", prefs: { css: "a{}" }, gates: OPEN }));
+      setPrefs({ css: "a{}" }, "u");
       await renderApp(defaultConfig({ auth: "password" }));
       expect(document.getElementById(USER_CSS_ID)).not.toBeNull();
       fireEvent.click(screen.getByRole("button", { name: "Sign out" }));
       await vi.waitFor(() => expect(document.getElementById(USER_CSS_ID)).toBeNull());
-      expect(localStorage.getItem("lq-prefs")).toBeNull();
+      expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+    });
+
+    // Ruling Q25: one browser, two people.
+    const A_PREFS = { theme: "editorial", text: "l", accent: "#facc15", css: "a { color: red }" };
+    const userSheets = () => [document.getElementById(USER_CSS_ID), document.getElementById("lq-prefs")];
+    const passwordApi = (over = {}) =>
+      fakeApi(defaultConfig({ auth: "password", default_theme: "graphite" }), {
+        threads: vi.fn(async () => threads),
+        me: vi.fn(async () => Promise.reject(new ApiError(401, "unauthorized"))),
+        ...over,
+      });
+
+    it("an expired session goes to login with A's cache present, and nothing of A's is applied", async () => {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "A", prefs: A_PREFS, gates: OPEN }));
+      bootPrefs(); // first paint, before the config and user are known
+      expect(document.getElementById(USER_CSS_ID)).not.toBeNull();
+      const api = passwordApi();
+      const stop = watchPrefs(api);
+      try {
+        render(<App store={createAppStore(api, { pageQuery: () => ({}) })} />);
+        await screen.findByRole("button", { name: /sign in/i });
+        expect(userSheets()).toEqual([null, null]);
+        expect(document.documentElement.getAttribute("data-lq-theme")).toBe("graphite");
+        expect(document.documentElement.getAttribute("data-lq-text")).toBe("m");
+        // Nobody is signed in: A's cache is forgotten, and nothing was fetched for anyone.
+        await vi.waitFor(() => expect(localStorage.getItem(PREFS_KEY)).toBeNull());
+        expect(getPrefs()).toBeNull();
+        expect(api.getPrefs).not.toHaveBeenCalled();
+      } finally {
+        stop();
+      }
+    });
+
+    it("A's cache, then B signs in: A's prefs are never applied for B", async () => {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "A", prefs: A_PREFS, gates: OPEN }));
+      bootPrefs();
+      let answer!: (p: object) => void;
+      let fail!: (e: Error) => void;
+      const api = passwordApi({
+        login: vi.fn(async () => ({ user: { id: "B" }, csrf: "c" })),
+        getPrefs: vi.fn(() => new Promise((res, rej) => ((answer = res), (fail = rej)))),
+      });
+      const stop = watchPrefs(api);
+      const seen: (string | null)[] = [];
+      const watch = new MutationObserver(() => seen.push(document.getElementById(USER_CSS_ID)?.textContent ?? null));
+      try {
+        render(<App store={createAppStore(api, { pageQuery: () => ({}) })} />);
+        await screen.findByRole("button", { name: /sign in/i });
+        watch.observe(document, { subtree: true, childList: true, characterData: true });
+        fireEvent.change(screen.getByLabelText(/username/i), { target: { value: "bea" } });
+        fireEvent.change(screen.getByLabelText(/password/i), { target: { value: "pw" } });
+        fireEvent.click(screen.getByRole("button", { name: /sign in/i }));
+        await screen.findByRole("form", { name: /message/i });
+        // B is signed in and B's GET is still in flight: nothing of A's shows.
+        await vi.waitFor(() => expect(api.getPrefs).toHaveBeenCalled());
+        expect(userSheets()).toEqual([null, null]);
+        expect(document.documentElement.getAttribute("data-lq-text")).toBe("m");
+        expect(localStorage.getItem(PREFS_KEY)).toBeNull();
+        // B's GET fails: still nothing of A's.
+        fail(new Error("offline"));
+        await act(async () => {});
+        expect(userSheets()).toEqual([null, null]);
+        expect(getPrefs()).toBeNull();
+        // The next fetch (the tab is shown again) brings B's own prefs.
+        api.getPrefs.mockResolvedValueOnce({ css: "b { color: blue }" });
+        await act(async () => void window.dispatchEvent(new Event("focus")));
+        await vi.waitFor(() => expect(document.getElementById(USER_CSS_ID)?.textContent).toBe("b { color: blue }"));
+        expect(JSON.parse(localStorage.getItem(PREFS_KEY)!).userId).toBe("B");
+        expect(seen).not.toContain("a { color: red }");
+        void answer;
+      } finally {
+        watch.disconnect();
+        stop();
+      }
+    });
+
+    it("no-auth: the cache of the same local user stays; another user's is dropped", async () => {
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "someone-else", prefs: A_PREFS, gates: OPEN }));
+      bootPrefs();
+      const api = fakeApi(defaultConfig(), { threads: vi.fn(async () => threads), getPrefs: vi.fn(async () => ({ text: "s" })) });
+      const stop = watchPrefs(api);
+      try {
+        render(<App store={createAppStore(api, { pageQuery: () => ({}) })} />);
+        await screen.findByRole("form", { name: /message/i });
+        await vi.waitFor(() => expect(document.documentElement.getAttribute("data-lq-text")).toBe("s"));
+        expect(document.getElementById(USER_CSS_ID)).toBeNull();
+        expect(JSON.parse(localStorage.getItem(PREFS_KEY)!)).toMatchObject({ userId: "u", prefs: { text: "s" } });
+      } finally {
+        stop();
+      }
     });
   });
 

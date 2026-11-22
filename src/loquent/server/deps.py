@@ -159,7 +159,7 @@ async def json_body(request: Request, model: type[M]) -> M:
     try:
         data = json.loads(raw, parse_constant=_reject_constant)
         return model.model_validate(data)
-    except (ValueError, ValidationError):
+    except (ValueError, ValidationError, RecursionError):  # RecursionError: deep nesting
         raise invalid_input() from None
 
 

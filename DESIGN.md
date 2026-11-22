@@ -332,11 +332,36 @@ enough, and so is `:root { --lq-accent: ... }`. The full precedence, strongest f
    not. A locked token (and the tokens derived from it) keeps its brand or theme value.
 2. Unlayered developer and user CSS.
 3. `lq.utilities`.
-4. `lq.prefs`: the user's appearance prefs (reserved; the Appearance panel is coming).
+4. `lq.prefs`: the user's appearance prefs (the accent family), written at runtime into
+   `<style id="lq-prefs">`.
 5. `lq.brand`: the `theme` brand keys, written at runtime into `<style id="lq-brand">` as
    `:root` rules.
 6. `lq.themes`: the four theme palettes.
 7. `lq.components`, `lq.base` (scale tokens), `lq.reset`.
+
+### User CSS and what locks hold
+
+A chat user's own stylesheet (`allow_user_css`, at most `max_user_css_kb`) only ever affects
+their own page. It is applied as the text of `<style id="lq-user-css">`, the last element of
+`<body>`, after your `branding/custom.css`, so on equal specificity the user's rule wins on
+their screen. `?safe=1` skips the user's prefs and CSS for that page load (your brand, locks
+and `custom.css` still apply).
+
+The server refuses, and the UI never applies, user CSS that contains:
+
+- `@import` or `@layer`, which could put rules into the `lq.lock` layer;
+- `@property`, which could register a locked token with a syntax its locked value fails, so
+  the token falls back to the user's `initial-value`;
+- `</style`, or a NUL character.
+
+The check reads the CSS as a browser does (escapes such as `@\69mport` count, comments and
+strings don't), so a commented-out `@import` is fine.
+
+**Locks bind the token, not the visuals.** `lock_tokens` guarantees that `--lq-accent` (and
+the tokens derived from it) keeps your value everywhere, but user CSS can still restyle a part
+directly, for example `[data-lq-part~="composer"] button { background: hotpink }`. Use locks
+to keep brand tokens consistent, not as a way to stop users changing how their own page
+looks.
 
 ### Internal variables are not API
 

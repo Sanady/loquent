@@ -8,11 +8,25 @@ User CSS is the sensitive part. It only ever reaches the user's own page, as the
 extra rules keep it from defeating developer settings:
 
 * ``</style`` is refused (defence in depth; ``textContent`` can't close the element anyway).
-* ``@import`` and ``@layer`` are refused (Ruling Q22). Either could put rules into the
-  ``lq.lock`` cascade layer and beat ``lock_tokens``. The check runs on CSS tokens, as a
-  browser reads them: escapes are decoded (``@\\69mport`` is ``@import``), and comments,
-  strings and ``url()`` contents are skipped, so a commented-out ``@import`` is allowed and a
-  ``/*`` inside a string can't hide a real ``@layer`` from the scan.
+* ``@import``, ``@layer`` and ``@property`` are refused (Rulings Q22, Q27). ``@import`` and
+  ``@layer`` could put rules into the ``lq.lock`` cascade layer; ``@property`` can register a
+  locked token with a syntax its locked value fails, so the value falls back to the user's
+  ``initial-value``. Each would beat ``lock_tokens``.
+
+The check runs on CSS tokens, as a browser reads them: escapes are decoded (``@\\69mport``
+is ``@import``), and comments, strings and ``url()`` contents are skipped, so a commented-out
+``@import`` is allowed and a ``/*`` inside a string can't hide a real ``@layer``. Because
+browsers have tokenized slightly differently (Ruling Q26), the scan runs once per variant and
+refuses CSS that ANY variant reads as a forbidden at-rule:
+
+* CSS Syntax 3 as specified today;
+* with ``u+<hex>`` read as a unicode-range token (older spec, possibly WebKit);
+* with the narrow non-ASCII ident set (newer spec drafts);
+* both of the last two together.
+
+A literal NUL is refused outright: no stylesheet needs one, and engines have differed on it.
+The TS copy (frontend/src/state/userCss.ts) must give the same verdicts; both sides run
+frontend/src/state/user-css-cases.json.
 """
 
 from __future__ import annotations
@@ -34,6 +48,18 @@ class Prefs(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     theme: ThemeName | None = None
+    accent: str | None = None
+    text: TextSize | None = None
+    density: Density | None = None
+    css: str | None = None
+
+
+class _Shape(BaseModel):
+    """The PUT body's shape and types, with any theme string (its value is checked after)."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    theme: str | None = None
     accent: str | None = None
     text: TextSize | None = None
     density: Density | None = None
@@ -101,7 +127,7 @@ def is_css_color(value: str) -> bool:
 
 # ---------- user CSS: a CSS Syntax 3 tokenizer, just enough to find at-keywords ----------
 
-FORBIDDEN_AT_RULES = frozenset({"import", "layer"})
+FORBIDDEN_AT_RULES = frozenset({"import", "layer", "property"})
 _STYLE_CLOSE = re.compile(r"</style", re.IGNORECASE)
 _HEXDIGITS = frozenset("0123456789abcdefABCDEF")
 _WS = frozenset(" \t\n")
@@ -111,12 +137,27 @@ def _ascii_lower(s: str) -> str:
     return "".join(chr(ord(c) + 32) if "A" <= c <= "Z" else c for c in s)
 
 
-def _name_start(c: str) -> bool:
-    return c.isascii() and (c.isalpha() or c == "_") or (c != "" and not c.isascii())
+# The narrow non-ASCII ident code points (CSS Syntax 3, newer drafts).
+_NARROW_RANGES = (
+    (0xB7, 0xB7),
+    (0xC0, 0xD6),
+    (0xD8, 0xF6),
+    (0xF8, 0x37D),
+    (0x37F, 0x1FFF),
+    (0x200C, 0x200D),
+    (0x203F, 0x2040),
+    (0x2070, 0x218F),
+    (0x2C00, 0x2FEF),
+    (0x3001, 0xD7FF),
+    (0xF900, 0xFDCF),
+    (0xFDF0, 0xFFFD),
+    (0x10000, 0x10FFFF),
+)
 
 
-def _name_char(c: str) -> bool:
-    return _name_start(c) or c.isdigit() and c.isascii() or c == "-"
+def _narrow_non_ascii(c: str) -> bool:
+    o = ord(c)
+    return any(lo <= o <= hi for lo, hi in _NARROW_RANGES)
 
 
 def _non_printable(c: str) -> bool:
@@ -127,12 +168,24 @@ def _non_printable(c: str) -> bool:
 class _Scanner:
     """Walks the token stream and records every at-keyword's decoded name."""
 
-    def __init__(self, css: str) -> None:
+    def __init__(self, css: str, *, unicode_range: bool = False, narrow: bool = False) -> None:
+        self.unicode_range = unicode_range
+        self.narrow = narrow
         # Input preprocessing: newlines normalised, NUL replaced.
         self.s = css.replace("\r\n", "\n").replace("\r", "\n").replace("\f", "\n")
         self.s = self.s.replace("\0", "�")
         self.i = 0
         self.at_keywords: list[str] = []
+
+    def name_start(self, c: str) -> bool:
+        if c == "":
+            return False
+        if c.isascii():
+            return c.isalpha() or c == "_"
+        return _narrow_non_ascii(c) if self.narrow else True
+
+    def name_char(self, c: str) -> bool:
+        return self.name_start(c) or c.isdigit() and c.isascii() or c == "-"
 
     def peek(self, k: int = 0) -> str:
         j = self.i + k
@@ -144,10 +197,10 @@ class _Scanner:
     def starts_ident(self, k: int = 0) -> bool:
         c1, c2 = self.peek(k), self.peek(k + 1)
         if c1 == "-":
-            return _name_start(c2) or c2 == "-" or self.valid_escape(k + 1)
+            return self.name_start(c2) or c2 == "-" or self.valid_escape(k + 1)
         if c1 == "\\":
             return self.valid_escape(k)
-        return _name_start(c1)
+        return self.name_start(c1)
 
     def starts_number(self, k: int = 0) -> bool:
         c1, c2, c3 = self.peek(k), self.peek(k + 1), self.peek(k + 2)
@@ -180,7 +233,7 @@ class _Scanner:
         out = []
         while True:
             c = self.peek()
-            if _name_char(c):
+            if self.name_char(c):
                 out.append(c)
                 self.i += 1
             elif self.valid_escape():
@@ -281,6 +334,30 @@ class _Scanner:
         elif self.peek() == "%":
             self.i += 1
 
+    def starts_urange(self) -> bool:
+        c2, c3 = self.peek(1), self.peek(2)
+        return c2 == "+" and c3 != "" and (c3 in _HEXDIGITS or c3 == "?")
+
+    def urange(self) -> None:
+        """A unicode-range token (u+0-7f, u+4??), the u already peeked."""
+        self.i += 2
+        n = 0
+        while n < 6 and self.peek() != "" and self.peek() in _HEXDIGITS:
+            self.i += 1
+            n += 1
+        q = 0
+        while n + q < 6 and self.peek() == "?":
+            self.i += 1
+            q += 1
+        if q:
+            return
+        if self.peek() == "-" and self.peek(1) != "" and self.peek(1) in _HEXDIGITS:
+            self.i += 1
+            n = 0
+            while n < 6 and self.peek() != "" and self.peek() in _HEXDIGITS:
+                self.i += 1
+                n += 1
+
     def run(self) -> list[str]:
         while self.i < len(self.s):
             c = self.peek()
@@ -296,7 +373,7 @@ class _Scanner:
                     self.at_keywords.append(_ascii_lower(self.name()))
             elif c == "#":
                 self.i += 1
-                if _name_char(self.peek()) or self.valid_escape():
+                if self.name_char(self.peek()) or self.valid_escape():
                     self.name()
             elif self.starts_number():
                 self.numeric()
@@ -304,6 +381,8 @@ class _Scanner:
                 self.i += 3  # CDC
             elif c == "<" and self.s.startswith("!--", self.i + 1):
                 self.i += 4  # CDO (else "<!--url(" would read as the ident "--url")
+            elif self.unicode_range and c in ("u", "U") and self.starts_urange():
+                self.urange()
             elif self.starts_ident():
                 self.ident_like()
             else:
@@ -312,16 +391,26 @@ class _Scanner:
         return self.at_keywords
 
 
-def at_keywords(css: str) -> list[str]:
-    """The decoded, ASCII-lowercased names of every at-keyword token in ``css``."""
-    return _Scanner(css).run()
+def at_keywords(css: str, *, unicode_range: bool = False, narrow: bool = False) -> list[str]:
+    """The decoded, ASCII-lowercased names of every at-keyword token in ``css``, as one
+    tokenizer variant reads it (default: CSS Syntax 3 as specified)."""
+    return _Scanner(css, unicode_range=unicode_range, narrow=narrow).run()
+
+
+# (unicode_range, narrow): CSS Syntax 3, unicode-range, narrow idents, both.
+SCAN_VARIANTS = ((False, False), (True, False), (False, True), (True, True))
 
 
 def forbidden_css(css: str) -> bool:
-    """True when user CSS contains ``</style`` or an ``@import`` or ``@layer`` at-rule."""
-    if _STYLE_CLOSE.search(css):
+    """True when user CSS contains ``</style``, a NUL, or an ``@import``, ``@layer`` or
+    ``@property`` at-rule as any tokenizer variant reads it."""
+    if "\0" in css or _STYLE_CLOSE.search(css):
         return True
-    return any(name in FORBIDDEN_AT_RULES for name in at_keywords(css))
+    return any(
+        name in FORBIDDEN_AT_RULES
+        for u, n in SCAN_VARIANTS
+        for name in at_keywords(css, unicode_range=u, narrow=n)
+    )
 
 
 # ---------- validation ----------
@@ -347,8 +436,9 @@ def validate_prefs(raw: dict, settings: Settings) -> Prefs:
 
     Raises ``PrefsError`` (a ``ValueError``) whose message is one of:
     ``prefs_disabled``, ``theme_not_allowed``, ``invalid`` (unknown key, wrong type or enum),
-    ``accent_locked``, ``accent_invalid``, ``css_forbidden`` (``</style``, ``@import``,
-    ``@layer``, or any CSS while ``allow_user_css`` is off) and ``css_too_large``.
+    ``accent_locked``, ``accent_invalid``, ``css_forbidden`` (``</style``, a NUL, ``@import``,
+    ``@layer``, ``@property``, or any CSS while ``allow_user_css`` is off) and
+    ``css_too_large``.
     An empty body is always valid: it clears the prefs (Reset).
     """
     if not isinstance(raw, dict):
@@ -356,13 +446,14 @@ def validate_prefs(raw: dict, settings: Settings) -> Prefs:
     data = _clean(raw)
     if data and not settings.allow_user_prefs:
         raise PrefsError("prefs_disabled")
-    theme = data.get("theme")
-    if theme is not None and (theme != "system" and theme not in settings.themes):
-        raise PrefsError("theme_not_allowed")
+    # Shape and types first: a non-string theme is `invalid`, an unknown name not allowed.
     try:
-        prefs = Prefs.model_validate(data, strict=True)
+        shape = _Shape.model_validate(data, strict=True)
     except ValidationError:
         raise PrefsError("invalid") from None
+    if shape.theme is not None and shape.theme != "system" and shape.theme not in settings.themes:
+        raise PrefsError("theme_not_allowed")
+    prefs = Prefs.model_validate(shape.model_dump(exclude_none=True), strict=True)
     if prefs.accent is not None:
         if "accent" in settings.lock_tokens:
             raise PrefsError("accent_locked")

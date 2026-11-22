@@ -159,3 +159,22 @@ async def test_cors_allows_put_for_prefs():
         r = await c.options("/api/prefs", headers=preflight)
         assert r.status_code == 200
         assert "PUT" in r.headers["access-control-allow-methods"]
+
+
+async def test_deeply_nested_json_is_invalid_input():
+    async with make_client() as c:
+        body = b"[" * 200_000 + b"]" * 200_000
+        r = await c.put("/api/prefs", content=body, headers={"content-type": "application/json"})
+        assert r.status_code == 400
+        assert r.json() == {"error": "invalid_input"}
+        r = await c.patch(
+            "/api/threads/x", content=body, headers={"content-type": "application/json"}
+        )
+        assert r.status_code in (400, 404)
+
+
+async def test_property_css_is_refused():
+    async with make_client() as c:
+        css = "@property --lq-accent { syntax: 'red'; inherits: true; initial-value: red }"
+        r = await c.put("/api/prefs", json={"css": css})
+        assert r.json() == {"error": "invalid_prefs", "reason": "css_forbidden"}
