@@ -231,3 +231,26 @@ async def test_sqlite_init_migrates_threads_without_ord(tmp_path):
         assert (await store.get_thread("t")).title == "new"
     finally:
         await store.close()
+
+
+async def test_user_prefs_default_empty(store: Store):
+    assert await store.get_user_prefs("nobody") == {}
+
+
+async def test_user_prefs_roundtrip(store: Store):
+    prefs = {"theme": "dark", "brand": "#112233", "nested": {"a": [1, 2]}}
+    await store.set_user_prefs("u1", prefs)
+    assert await store.get_user_prefs("u1") == prefs
+
+
+async def test_user_prefs_replace_not_merge(store: Store):
+    await store.set_user_prefs("u1", {"theme": "dark", "density": "compact"})
+    await store.set_user_prefs("u1", {"theme": "light"})
+    assert await store.get_user_prefs("u1") == {"theme": "light"}
+
+
+async def test_user_prefs_isolated_between_users(store: Store):
+    await store.set_user_prefs("u1", {"theme": "dark"})
+    await store.set_user_prefs("u2", {"theme": "light"})
+    assert await store.get_user_prefs("u1") == {"theme": "dark"}
+    assert await store.get_user_prefs("u2") == {"theme": "light"}

@@ -110,6 +110,16 @@ class MongoStore:
         d = await self._db.users.find_one({"username": username})
         return _user(d) if d else None
 
+    # user prefs
+    async def get_user_prefs(self, user_id: str) -> dict:
+        d = await self._db.user_prefs.find_one({"_id": user_id})
+        return d["prefs"] if d else {}
+
+    async def set_user_prefs(self, user_id: str, prefs: dict) -> None:
+        await self._db.user_prefs.replace_one(
+            {"_id": user_id}, {"_id": user_id, "prefs": prefs, "updated_at": _now()}, upsert=True
+        )
+
     # threads
     async def create_thread(self, owner_id: str, title: str) -> Thread:
         now = _now()

@@ -34,6 +34,8 @@ CREATE TABLE IF NOT EXISTS events (
 CREATE TABLE IF NOT EXISTS files (
     id TEXT PRIMARY KEY, owner_id TEXT NOT NULL, name TEXT NOT NULL,
     content_type TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS user_prefs (
+    user_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL);
 """
 
 
@@ -140,6 +142,19 @@ class SqliteStore:
     async def get_user_by_username(self, username: str) -> User | None:
         r = await self._one("SELECT * FROM users WHERE username=?", (username,))
         return _user(r) if r else None
+
+    # user prefs
+    async def get_user_prefs(self, user_id: str) -> dict:
+        r = await self._one("SELECT json FROM user_prefs WHERE user_id=?", (user_id,))
+        return json.loads(r["json"]) if r else {}
+
+    async def set_user_prefs(self, user_id: str, prefs: dict) -> None:
+        await self._write(
+            "INSERT INTO user_prefs (user_id, json, updated_at) VALUES (?,?,?) "
+            "ON CONFLICT(user_id) DO UPDATE SET json=excluded.json, "
+            "updated_at=excluded.updated_at",
+            (user_id, json.dumps(prefs), _iso(_now())),
+        )
 
     # threads
     async def create_thread(self, owner_id: str, title: str) -> Thread:
