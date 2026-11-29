@@ -113,3 +113,46 @@ test("forbidden css is refused inline before anything is sent", async ({ page })
   await panel(page).getByRole("button", { name: "Save" }).click();
   await expect(panel(page).getByRole("alert")).toHaveText("Custom CSS can't use @import, @layer, @property or a closing </style> tag.");
 });
+
+/** Store personal CSS (through the API: CSS like this would hide the panel that saves it). */
+async function saveCss(page: Page, css: string) {
+  const r = await page.request.put("/api/prefs", { data: { css }, headers: CSRF });
+  expect(r.ok()).toBe(true);
+  await page.goto("/");
+}
+
+const PAUSED = "Your custom CSS is paused while this panel is open from the shortcut.";
+
+test("css that hides everything: the shortcut still shows a working panel, and Reset recovers (Ruling Q32)", async ({ page, request }) => {
+  await saveCss(page, "* { visibility: hidden }");
+  await expect(page.getByRole("textbox", { name: "Message" })).toBeHidden();
+  await page.keyboard.press("Control+Shift+Period");
+  await expect(panel(page)).toBeVisible();
+  await expect(panel(page).getByText(PAUSED)).toBeVisible();
+  const reset = panel(page).getByRole("button", { name: "Reset appearance" });
+  await expect(reset).toBeVisible();
+  await expect(reset).toBeFocused();
+  // Paused, not changed: the stored CSS is still there until Reset.
+  expect((await (await request.get("/api/prefs")).json()).css).toBe("* { visibility: hidden }");
+  await reset.click();
+  await panel(page).getByRole("button", { name: "Yes, reset" }).click();
+  await expect(panel(page).getByText("Appearance reset.")).toBeVisible();
+  await panel(page).getByRole("button", { name: "Close" }).click();
+  await expect(panel(page)).toHaveCount(0);
+  await ready(page);
+  await expect(page.locator("#lq-user-css")).toHaveCount(0);
+  expect(await (await request.get("/api/prefs")).json()).toEqual({});
+});
+
+test("css that hides the panel itself: the shortcut shows it anyway; closing resumes the css", async ({ page }) => {
+  await saveCss(page, '[data-lq-part~="appearance-panel"] { display: none }');
+  await ready(page);
+  await page.keyboard.press("Control+Shift+Period");
+  await expect(panel(page)).toBeVisible();
+  await expect(panel(page).getByText(PAUSED)).toBeVisible();
+  await panel(page).getByRole("button", { name: "Close" }).click();
+  await expect(page.locator("#lq-user-css")).toHaveCount(1);
+  // From the Appearance button nothing is paused, so this CSS hides the panel again.
+  await page.getByRole("button", { name: "Appearance" }).click();
+  await expect(panel(page)).toBeHidden();
+});

@@ -1,8 +1,9 @@
 import { act, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { CSS_PREVIEW_MS } from "./AppearancePanel";
 import { ApiError, type AppConfig } from "../api/client";
-import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, setPrefs, USER_CSS_ID } from "../state/appearance";
+import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, savePrefs, setPrefs, USER_CSS_ID } from "../state/appearance";
 import { createAppStore } from "../state/store";
 import appearanceCss from "../styles/components/appearance.css?raw";
 import { contrast, parseColor } from "../theme";
@@ -314,6 +315,145 @@ describe("AppearancePanel", () => {
     await within(dialog).findByText("Appearance reset.");
   });
 
+  describe("the shortcut pauses the user's CSS (Ruling Q32)", () => {
+    const CSS = '[data-lq-part~="appearance-panel"] { display: none }';
+    const PAUSED = "Your custom CSS is paused while this panel is open from the shortcut.";
+    const withCss = async (css = CSS) => {
+      setPrefs({ css }, "u");
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ userId: "u", prefs: { css }, gates: { allow_user_prefs: true, allow_user_css: true, lock_tokens: [] } }));
+      const r = await renderApp(defaultConfig(), { getPrefs: vi.fn(async () => owned({ css })) });
+      await vi.waitFor(() => expect(userCss()).toBe(css));
+      return r;
+    };
+
+    it("opened by the shortcut, the panel shows without the user's CSS; stored prefs and cache are untouched; closing resumes it", async () => {
+      const { api } = await withCss();
+      const cache = localStorage.getItem(PREFS_KEY);
+      shortcut();
+      const dialog = await screen.findByRole("dialog", { name: "Appearance" });
+      expect(userCss()).toBeNull();
+      expect(within(dialog).getByText(PAUSED)).toBeTruthy();
+      // Pausing is a view of this page only: nothing is written or forgotten.
+      expect(getPrefs()).toEqual({ css: CSS });
+      expect(localStorage.getItem(PREFS_KEY)).toBe(cache);
+      expect(api.putPrefs).not.toHaveBeenCalled();
+      // Other choices still preview while paused, without the CSS.
+      fireEvent.click(within(dialog).getByRole("radio", { name: "Large" }));
+      expect(html().getAttribute("data-lq-text")).toBe("l");
+      expect(userCss()).toBeNull();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(userCss()).toBe(CSS);
+    });
+
+    it("editing the CSS resumes it: the draft previews as usual", async () => {
+      await withCss();
+      shortcut();
+      const dialog = await screen.findByRole("dialog", { name: "Appearance" });
+      vi.useFakeTimers();
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Custom CSS" }), { target: { value: "a { color: red }" } });
+      // Not before the preview: the saved CSS never comes back in between.
+      act(() => void vi.advanceTimersByTime(CSS_PREVIEW_MS - 1));
+      expect(userCss()).toBeNull();
+      act(() => void vi.advanceTimersByTime(1));
+      expect(userCss()).toBe("a { color: red }");
+      expect(within(dialog).queryByText(PAUSED)).toBeNull();
+    });
+
+    it("after Reset the page is normal, and stays so on close", async () => {
+      const { api } = await withCss();
+      shortcut();
+      const dialog = await screen.findByRole("dialog", { name: "Appearance" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Yes, reset" }));
+      await vi.waitFor(() => expect(api.deletePrefs).toHaveBeenCalled());
+      expect(within(dialog).queryByText(PAUSED)).toBeNull();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+      expect(userCss()).toBeNull();
+    });
+
+    it("opened from the Appearance button, nothing is paused", async () => {
+      await withCss("a { color: red }");
+      const dialog = await openPanel();
+      expect(userCss()).toBe("a { color: red }");
+      expect(within(dialog).queryByText(PAUSED)).toBeNull();
+    });
+
+    it("no note without custom CSS", async () => {
+      await renderApp();
+      shortcut();
+      const dialog = await screen.findByRole("dialog", { name: "Appearance" });
+      expect(within(dialog).queryByText(PAUSED)).toBeNull();
+    });
+  });
+
+  describe("a save and a reset never race", () => {
+    const deferred = () => {
+      let resolve!: (v: unknown) => void;
+      const promise = new Promise((r) => (resolve = r));
+      return { promise, resolve };
+    };
+
+    it("Reset (and its confirm) is disabled while a save is in flight", async () => {
+      const put = deferred();
+      await renderApp(defaultConfig(), { putPrefs: vi.fn(() => put.promise) });
+      const dialog = await openPanel();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
+      fireEvent.click(within(dialog).getByRole("radio", { name: "Large" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await vi.waitFor(() => expect(within(dialog).getByRole("button", { name: "Yes, reset" })).toHaveProperty("disabled", true));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Keep my appearance" }));
+      expect(within(dialog).getByRole("button", { name: "Reset appearance" })).toHaveProperty("disabled", true);
+      await act(async () => put.resolve(owned({ text: "l" })));
+      expect(within(dialog).getByRole("button", { name: "Reset appearance" })).toHaveProperty("disabled", false);
+    });
+
+    it("Save is disabled while a reset is in flight", async () => {
+      const del = deferred();
+      await renderApp(defaultConfig(), { deletePrefs: vi.fn(() => del.promise) });
+      const dialog = await openPanel();
+      fireEvent.click(within(dialog).getByRole("button", { name: "Reset appearance" }));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Yes, reset" }));
+      fireEvent.click(within(dialog).getByRole("radio", { name: "Large" }));
+      expect(within(dialog).getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
+      await act(async () => del.resolve(owned({})));
+      expect(within(dialog).getByRole("button", { name: "Save" })).toHaveProperty("disabled", false);
+    });
+  });
+
+  describe("when the appearance can't be loaded", () => {
+    it("auth none and no user: an inline error with Try again, never loading forever", async () => {
+      const me = vi.fn(async (): Promise<unknown> => Promise.reject(new ApiError(500, "server_error")));
+      const api = fakeApi(defaultConfig(), { me });
+      render(<App store={createAppStore(api, { pageQuery: () => ({}) })} api={api} />);
+      await screen.findByRole("form", { name: /message/i });
+      const dialog = await openPanel();
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert.textContent).toContain("Couldn't load your appearance.");
+      expect(within(dialog).getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
+      // Try again finds out who is signed in, then loads their prefs.
+      me.mockImplementation(async () => ({ user: { id: "u" }, csrf: "" }));
+      api.getPrefs.mockImplementation(async () => owned({ text: "l" }));
+      fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+      await vi.waitFor(() => expect(within(dialog).getByRole("radio", { name: "Large" })).toHaveProperty("checked", true));
+      expect(within(dialog).queryByRole("alert")).toBeNull();
+      fireEvent.click(within(dialog).getByRole("radio", { name: "Small" }));
+      expect(within(dialog).getByRole("button", { name: "Save" })).toHaveProperty("disabled", false);
+    });
+
+    it("a failed fetch: an inline error, and Try again fetches again", async () => {
+      const getPrefsApi = vi.fn(async () => Promise.reject(new ApiError(503, "unavailable")));
+      const { api } = await renderApp(defaultConfig(), { getPrefs: getPrefsApi });
+      const dialog = await openPanel();
+      const alert = await within(dialog).findByRole("alert");
+      expect(alert.textContent).toContain("Couldn't load your appearance.");
+      api.getPrefs.mockImplementation(async () => owned({ density: "compact" }));
+      fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
+      await vi.waitFor(() => expect(within(dialog).getByRole("radio", { name: "Compact" })).toHaveProperty("checked", true));
+      expect(within(dialog).queryByRole("alert")).toBeNull();
+    });
+  });
+
   describe("errors", () => {
     const save = async (over: Record<string, unknown>, css = "a { color: red }", config = defaultConfig()) => {
       const { api } = await renderApp(config, over);
@@ -403,6 +543,41 @@ describe("AppearancePanel", () => {
       expect(within(dialog).queryByRole("group", { name: "Theme" })).toBeNull();
       expect(within(dialog).queryByRole("button", { name: "Save" })).toBeNull();
       expect(within(dialog).getByRole("button", { name: "Reset appearance" })).toBeTruthy();
+    });
+
+    it("Leave safe mode follows the current address", async () => {
+      window.history.replaceState(null, "", "/?safe=1");
+      await renderApp();
+      const banner = screen.getByRole("region", { name: "Safe mode" });
+      // The address changed after the banner rendered (a thread opened, a hash): the link
+      // is built from where the page is now.
+      window.history.replaceState(null, "", "/t/abc?theme=midnight&safe=1#latest");
+      const leave = within(banner).getByRole("link", { name: "Leave safe mode" });
+      const stop = (e: Event) => e.preventDefault(); // jsdom can't navigate
+      window.addEventListener("click", stop);
+      try {
+        fireEvent.click(leave);
+      } finally {
+        window.removeEventListener("click", stop);
+      }
+      expect(leave.getAttribute("href")).toBe("/t/abc?theme=midnight#latest");
+    });
+
+    it("the banner's Reset is disabled while a save is in flight", async () => {
+      window.history.replaceState(null, "", "/?safe=1");
+      let resolve!: (v: unknown) => void;
+      const { api } = await renderApp();
+      api.putPrefs.mockImplementation(() => new Promise((r) => (resolve = r)));
+      const banner = screen.getByRole("region", { name: "Safe mode" });
+      // Another part of this page saving (the panel can't in safe mode; savePrefs can).
+      let saving!: Promise<unknown>;
+      act(() => void (saving = savePrefs(api, { text: "l" }).catch(() => {})));
+      expect(within(banner).getByRole("button", { name: "Reset appearance" })).toHaveProperty("disabled", true);
+      await act(async () => {
+        resolve(owned({ text: "l" }));
+        await saving;
+      });
+      expect(within(banner).getByRole("button", { name: "Reset appearance" })).toHaveProperty("disabled", false);
     });
 
     it("no banner outside safe mode", async () => {

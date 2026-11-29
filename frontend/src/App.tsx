@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import { api as defaultApi } from "./api/client";
 import { AppearancePanel, SafeModeBanner, type PanelSection } from "./components/AppearancePanel";
 import { Composer } from "./components/Composer";
@@ -10,7 +10,7 @@ import { ThreadList } from "./components/ThreadList";
 import { part } from "./parts";
 import { appStore, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
-import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
+import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
 import { allowedThemes, previewTheme, useSystemDark } from "./theme";
 
 const NAV_ID = "lq-nav";
@@ -230,11 +230,13 @@ function Shell({ api }: { api: PrefsApi }) {
   // A prefs answer for someone else means the session changed under this page (another tab
   // signed in as someone else): find out who is signed in now, which re-runs setPrefsUser.
   useEffect(() => {
-    onPrefsUserMismatch(() => void store.getState().init());
+    onPrefsUserMismatch(() => store.getState().init());
     return () => onPrefsUserMismatch(null);
   }, [store]);
 
-  useEffect(() => {
+  // A layout effect, declared before the one that applies prefs: whoever's prefs were in
+  // memory are dropped in the commit that learns the user, never in an effect after paint.
+  useLayoutEffect(() => {
     if (userKnown) setPrefsUser(userId);
   }, [userKnown, userId]);
 
@@ -242,6 +244,10 @@ function Shell({ api }: { api: PrefsApi }) {
   const showChat = !!config && userKnown && !needsLogin;
   const canAppearance = showChat && config.allow_user_prefs !== false;
   const [panel, setPanel] = useState<{ at: PanelSection; nonce: number } | null>(null);
+  // The user CSS is paused (not applied, nothing stored changes) while the panel is open from
+  // the shortcut or in safe mode, so CSS that hides or blanks the panel can't lock the user
+  // out of Reset (Ruling Q32). It resumes on close, or when the user edits the CSS.
+  const [cssPaused, setCssPaused] = useState(false);
   // The panel's unsaved draft, shown live; null shows the saved prefs.
   const [draft, setDraft] = useState<Prefs | null>(null);
   const appearanceRef = useRef<HTMLButtonElement>(null);
@@ -253,11 +259,14 @@ function Shell({ api }: { api: PrefsApi }) {
       returnTo.current = document.activeElement as HTMLElement | null;
     }
     setPanel((p) => ({ at, nonce: (p?.nonce ?? 0) + 1 }));
+    if (at === "reset" || isSafeMode()) setCssPaused(true);
   }, []);
   const closePanel = useCallback(() => {
     setPanel(null);
     setDraft(null);
+    setCssPaused(false);
   }, []);
+  const resumeCss = useCallback(() => setCssPaused(false), []);
 
   // Ctrl/Cmd+Shift+. opens the panel at Reset from anywhere, even when user CSS hides the
   // header (Review Focus 1). Captured on window, so nothing in the page can swallow it.
@@ -297,9 +306,12 @@ function Shell({ api }: { api: PrefsApi }) {
   // It is never stored.
   const preview = previewTheme(window.location.search, themes);
   const brand = config?.theme ?? null;
-  // The login screen never shows anyone's prefs or user CSS; the panel's draft previews over
-  // the saved prefs.
-  const shown = needsLogin ? null : (draft ?? prefs);
+  // The login screen never shows anyone's prefs or user CSS, and once the user is known only
+  // their own prefs show (until then, the first-paint cache); the panel's draft previews over
+  // the saved prefs. A paused user CSS is left out.
+  const mine = !userKnown || prefsOwner() === userId;
+  const visible = needsLogin ? null : (draft ?? (mine ? prefs : null));
+  const shown = useMemo(() => (cssPaused && visible?.css ? { ...visible, css: undefined } : visible), [cssPaused, visible]);
   const theme = prefsThemeId(shown, config, brand, { dark });
   // Prefs, user CSS, brand and locks (safe mode drops the prefs and user CSS; applyPrefs knows).
   useLayoutEffect(() => applyPrefs(shown, config, brand, { dark }), [shown, config, brand, dark]);
@@ -347,6 +359,8 @@ function Shell({ api }: { api: PrefsApi }) {
           safe={safe}
           at={panel.at}
           nonce={panel.nonce}
+          cssPaused={cssPaused && !!visible?.css}
+          onResumeCss={resumeCss}
           onPreview={setDraft}
           onClose={closePanel}
         />

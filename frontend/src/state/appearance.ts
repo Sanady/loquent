@@ -147,6 +147,11 @@ export function getPrefs(): Prefs | null {
   return current;
 }
 
+/** Whose the in-memory prefs are (null with none). */
+export function prefsOwner(): string | null {
+  return owner;
+}
+
 /** Set the in-memory prefs (and, when given, whose they are). Nothing is cached or applied. */
 export function setPrefs(p: Prefs | null, ownerId: string | null = owner): void {
   current = p;
@@ -252,14 +257,43 @@ let seq = 0;
 let inflight: Promise<Prefs> | null = null;
 let pendingWrite: Promise<unknown> | null = null;
 
-let resolveUser: (() => void) | null = null;
+let resolveUser: (() => unknown) | null = null;
+
+/** Saves and Resets in flight: the panel keeps a Save and a Reset from racing (M5). */
+const writing = { save: 0, reset: 0 };
+const writeListeners = new Set<() => void>();
+const subscribeWrites = (fn: () => void) => {
+  writeListeners.add(fn);
+  return () => void writeListeners.delete(fn);
+};
+function track(kind: keyof typeof writing, write: Promise<unknown>): void {
+  const step = (by: number) => {
+    writing[kind] = Math.max(0, writing[kind] + by);
+    for (const fn of [...writeListeners]) fn();
+  };
+  step(1);
+  const done = () => step(-1);
+  write.then(done, done);
+}
+const isSaving = () => writing.save > 0;
+const isResetting = () => writing.reset > 0;
+
+/** True while a save is in flight, re-rendering when that changes. */
+export function useSaving(): boolean {
+  return useSyncExternalStore(subscribeWrites, isSaving, isSaving);
+}
+
+/** True while a Reset is in flight, re-rendering when that changes. */
+export function useResetting(): boolean {
+  return useSyncExternalStore(subscribeWrites, isResetting, isResetting);
+}
 
 /**
  * What to do when a prefs answer belongs to someone other than the user this page holds (the
  * session changed under it, e.g. another tab signed in as someone else): re-resolve who is
  * signed in (App passes the store's init, whose me() then calls setPrefsUser).
  */
-export function onPrefsUserMismatch(fn: (() => void) | null): void {
+export function onPrefsUserMismatch(fn: (() => unknown) | null): void {
   resolveUser = fn;
 }
 
@@ -354,6 +388,7 @@ export async function savePrefs(api: PrefsApi, p: Prefs): Promise<Prefs> {
   inflight = null;
   const write = api.putPrefs(p);
   pendingWrite = write;
+  track("save", write);
   try {
     const answer = await write;
     if (mine !== seq) return sanitize(answer.prefs) ?? {};
@@ -376,10 +411,26 @@ export async function resetAppearance(api: PrefsApi): Promise<void> {
   setPrefs({}, typeof user === "string" ? user : null);
   const write = api.deletePrefs();
   pendingWrite = write;
+  track("reset", write);
   try {
     await write;
   } finally {
     if (pendingWrite === write) pendingWrite = null;
+  }
+}
+
+/**
+ * Load the prefs again after a failed load (the panel's Try again). When nobody is known to be
+ * signed in (the user check failed), it first finds out who is (the function onPrefsUserMismatch
+ * registered), then fetches. Resolves either way: read getPrefs() for the outcome (still null:
+ * still not loaded).
+ */
+export async function retryPrefs(api: PrefsApi): Promise<void> {
+  try {
+    if (user === null && resolveUser) await resolveUser();
+    await reconcilePrefs(api);
+  } catch {
+    /* getPrefs() stays null: the caller says so */
   }
 }
 
@@ -388,6 +439,8 @@ export function forgetPrefs(): void {
   clearPrefs();
   user = undefined;
   gates = null;
+  pendingWrite = null;
+  writing.save = writing.reset = 0;
 }
 
 /**

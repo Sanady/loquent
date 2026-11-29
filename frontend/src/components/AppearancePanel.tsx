@@ -2,7 +2,19 @@ import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSPrope
 import { ApiError, type AppConfig } from "../api/client";
 import { loadThemeFonts } from "../fonts";
 import { part } from "../parts";
-import { getPrefs, PrefsOwnerMismatch, reconcilePrefs, resetAppearance, savePrefs, usePrefs, type Prefs, type PrefsApi } from "../state/appearance";
+import {
+  getPrefs,
+  PrefsOwnerMismatch,
+  reconcilePrefs,
+  resetAppearance,
+  retryPrefs,
+  savePrefs,
+  usePrefs,
+  useResetting,
+  useSaving,
+  type Prefs,
+  type PrefsApi,
+} from "../state/appearance";
 import { forbiddenCss } from "../state/userCss";
 import { allowedThemes, parseColor, resolveThemeId, type Density, type TextSize, type ThemePref } from "../theme";
 import { THEME_LABEL, THEME_TOKENS, type ThemeId } from "../themes";
@@ -19,6 +31,11 @@ import { IconShield, IconX } from "./icons";
  *   of savePrefs or reconcilePrefs (a stale answer is returned but not applied).
  * - In safe mode (`?safe=1`) the saved prefs are not loaded, so the panel offers Reset only:
  *   a Save from an empty draft would overwrite the real prefs.
+ * - Opened from the shortcut, the user's CSS is paused while the panel is open (`cssPaused`,
+ *   Ruling Q32): a note says so, and editing the CSS resumes it (`onResumeCss`) when the edit
+ *   previews.
+ * - A Save and a Reset never race: Reset is disabled while a save is in flight, Save while a
+ *   Reset is.
  */
 
 /** How long custom CSS waits after the last keystroke before it previews. */
@@ -151,12 +168,29 @@ export interface AppearancePanelProps {
   /** Where to open: the top, or scrolled to Reset (the shortcut). `nonce` re-runs it. */
   at: PanelSection;
   nonce?: number;
+  /** The user's CSS is paused while the panel is open (opened from the shortcut). */
+  cssPaused?: boolean;
+  /** The user edited the CSS and the edit now previews: stop pausing it. */
+  onResumeCss?: () => void;
   /** Show the draft on the page (null: back to the saved prefs). Never saves. */
   onPreview: (p: Prefs | null) => void;
   onClose: () => void;
 }
 
-export function AppearancePanel({ api, config, theme, brandAccent, preview, safe, at, nonce = 0, onPreview, onClose }: AppearancePanelProps) {
+export function AppearancePanel({
+  api,
+  config,
+  theme,
+  brandAccent,
+  preview,
+  safe,
+  at,
+  nonce = 0,
+  cssPaused = false,
+  onResumeCss,
+  onPreview,
+  onClose,
+}: AppearancePanelProps) {
   const id = useId();
   const saved = usePrefs();
   const themes = allowedThemes(config.themes);
@@ -168,7 +202,10 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
   const [base, setBase] = useState<Prefs>(() => getPrefs() ?? {});
   const [draft, setDraft] = useState<Prefs>(base);
   const [busy, setBusy] = useState(false);
-  const [status, setStatus] = useState<{ kind: "ok" | "error" | "loading"; text: string; reload?: boolean } | null>(null);
+  const saving = useSaving();
+  const resetting = useResetting();
+  // `retry`: the prefs couldn't be loaded; the message offers Try again.
+  const [status, setStatus] = useState<{ kind: "ok" | "error" | "loading"; text: string; reload?: boolean; retry?: boolean } | null>(null);
   const [cssError, setCssError] = useState<string | null>(null);
   const [confirming, setConfirming] = useState(false);
   const [resetNote, setResetNote] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
@@ -187,18 +224,32 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
   const wasDiscarding = useRef(false);
 
   // Load the saved prefs when they aren't in memory yet (never in safe mode: they are skipped).
+  // When that fails, or nobody is known to be signed in, say so and offer Try again rather
+  // than loading forever (Save stays off meanwhile: an empty draft must not overwrite them).
   const loaded = safe || saved !== null;
+  const load = useCallback(
+    (retry: boolean) => {
+      let live = true;
+      setStatus({ kind: "loading", text: "Loading your appearance…" });
+      void (retry ? retryPrefs(api) : reconcilePrefs(api))
+        .catch(() => {})
+        .then(() => {
+          if (live && getPrefs() === null) setStatus({ kind: "error", text: "Couldn't load your appearance.", retry: true });
+        });
+      return () => void (live = false);
+    },
+    [api],
+  );
   useEffect(() => {
     if (safe || saved !== null) return;
-    setStatus({ kind: "loading", text: "Loading your appearance…" });
-    reconcilePrefs(api).catch(() => setStatus({ kind: "error", text: "Couldn't load your saved appearance. Close the panel and try again." }));
-  }, [api, safe, saved]);
+    return load(false);
+  }, [load, safe, saved]);
 
   // The saved prefs changed under the panel (loaded, another tab, a save): an untouched draft
   // follows them; an edited one keeps the user's edits.
   useEffect(() => {
     if (saved === null) return;
-    setStatus((s) => (s?.kind === "loading" ? null : s));
+    setStatus((s) => (s?.kind === "loading" || s?.retry ? null : s));
     if (samePrefs(base, saved)) return;
     if (samePrefs(normalizePrefs(draft, cfg), normalizePrefs(base, cfg))) setDraft(saved);
     setBase(saved);
@@ -213,12 +264,14 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
     const show = () => {
       previewed.current = true;
       onPreview(same ? null : normalizePrefs(draft, cfg));
+      // An edit to a paused CSS resumes it, with the edit (never the saved CSS in between).
+      if (cssTyped.current) onResumeCss?.();
       if (draft.css && forbiddenCss(draft.css)) setCssError(CSS_FORBIDDEN);
     };
     if (!cssTyped.current) return show();
     const t = setTimeout(show, CSS_PREVIEW_MS);
     return () => clearTimeout(t);
-  }, [draft, base, cfg, safe, onPreview]);
+  }, [draft, base, cfg, safe, onPreview, onResumeCss]);
 
   // Open: fonts for the thumbnails; focus moves in (to Reset when asked) and Reset scrolls into view.
   const themeKey = themes.join(" ");
@@ -290,7 +343,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
   const change = (patch: Prefs, typed = false) => {
     cssTyped.current = typed;
     if (typed) setCssError(null);
-    setStatus((s) => (s?.kind === "loading" ? s : null));
+    setStatus((s) => (s?.kind === "loading" || s?.retry ? s : null));
     setDiscarding(false);
     setDraft((d) => ({ ...d, ...patch }));
   };
@@ -373,7 +426,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
             <button ref={keepRef} type="button" className="lq-btn lq-btn-sm" onClick={() => setConfirming(false)}>
               Keep my appearance
             </button>
-            <button type="button" className="lq-btn lq-btn-sm lq-btn-danger" onClick={() => void reset()}>
+            <button type="button" className="lq-btn lq-btn-sm lq-btn-danger" disabled={saving} onClick={() => void reset()}>
               Yes, reset
             </button>
           </div>
@@ -383,6 +436,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
           ref={resetButtonRef}
           type="button"
           className="lq-btn lq-btn-sm lq-ap-reset-btn"
+          disabled={saving}
           onClick={() => {
             setResetNote(null);
             setConfirming(true);
@@ -429,6 +483,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
         </div>
 
         <div className="lq-ap-body">
+          {cssPaused && !safe && <p className="lq-ap-note">Your custom CSS is paused while this panel is open from the shortcut.</p>}
           {safe ? (
             <p className="lq-ap-note">
               Safe mode is on, so your theme, accent, text size, density and custom CSS are off for this page. Reset clears them, or leave safe
@@ -601,6 +656,11 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                       Reload
                     </button>
                   )}
+                  {status.retry && (
+                    <button type="button" className="lq-btn lq-btn-sm lq-btn-quiet" onClick={() => load(true)}>
+                      Try again
+                    </button>
+                  )}
                 </p>
               )}
             </div>
@@ -621,7 +681,7 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
                 <button type="button" className="lq-btn" onClick={onClose}>
                   Cancel
                 </button>
-                <button type="button" className="lq-btn lq-btn-primary" disabled={!dirty || busy || !loaded} onClick={() => void save()}>
+                <button type="button" className="lq-btn lq-btn-primary" disabled={!dirty || busy || resetting || !loaded} onClick={() => void save()}>
                   {busy ? "Saving…" : "Save"}
                 </button>
               </>
@@ -634,19 +694,22 @@ export function AppearancePanel({ api, config, theme, brandAccent, preview, safe
 }
 
 /** `?safe=1`: a banner with a way out and Reset (Ruling Q24). */
+/** The current address without `safe`: where "Leave safe mode" goes. */
+function leaveSafeHref(): string {
+  const q = new URLSearchParams(window.location.search);
+  q.delete("safe");
+  const rest = q.toString();
+  return `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`;
+}
+
 export function SafeModeBanner({ api }: { api: PrefsApi }) {
   const [note, setNote] = useState<{ kind: "ok" | "error"; text: string } | null>(null);
+  const saving = useSaving();
   const leaveRef = useRef<HTMLAnchorElement>(null);
   // The Reset button goes once it has worked: focus moves on to the way out.
   useEffect(() => {
     if (note?.kind === "ok") leaveRef.current?.focus();
   }, [note]);
-  const leave = useMemo(() => {
-    const q = new URLSearchParams(window.location.search);
-    q.delete("safe");
-    const rest = q.toString();
-    return `${window.location.pathname}${rest ? `?${rest}` : ""}${window.location.hash}`;
-  }, []);
   return (
     <div className="lq-safe-banner" role="region" aria-label="Safe mode">
       <span className="lq-safe-icon">
@@ -669,6 +732,7 @@ export function SafeModeBanner({ api }: { api: PrefsApi }) {
           <button
             type="button"
             className="lq-btn lq-btn-sm"
+            disabled={saving}
             onClick={() =>
               void resetAppearance(api).then(
                 () => setNote({ kind: "ok", text: "Appearance reset." }),
@@ -679,7 +743,8 @@ export function SafeModeBanner({ api }: { api: PrefsApi }) {
             Reset appearance
           </button>
         )}
-        <a ref={leaveRef} className="lq-btn lq-btn-sm lq-btn-quiet" href={leave}>
+        {/* Built from the address at render and again on click: it may have changed since (M6). */}
+        <a ref={leaveRef} className="lq-btn lq-btn-sm lq-btn-quiet" href={leaveSafeHref()} onClick={(e) => (e.currentTarget.href = leaveSafeHref())}>
           Leave safe mode
         </a>
       </div>
