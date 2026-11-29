@@ -560,17 +560,31 @@ If personal CSS ever breaks the page:
 
 - **Ctrl+Shift+.** (**Cmd+Shift+.** on a Mac) opens the panel at Reset from anywhere, even
   when the CSS hides the header. It uses the key's position, so it works on any keyboard
-  layout.
+  layout. Opened this way, the panel pauses the user's CSS while it is open (and says so), so
+  CSS that hides or blanks the page, or the panel itself, can't get in the way; the CSS comes
+  back when the panel closes, or as soon as the user edits it. Pausing changes nothing stored.
 - **`/?safe=1`** loads the page without the user's prefs and CSS (your brand, locks and
   `custom_css_path` still apply) and shows a banner with **Reset appearance**. Nothing is
   cleared until the user resets.
+
+What user CSS can still reach: the page's Content-Security-Policy allows no off-site requests,
+so a `url()` in it can't load or send anything to another origin. It can load same-origin URLs
+(a `GET` that carries the user's own cookies; Loquent's `GET` routes never change anything)
+and `data:` images. It only ever affects the user's own screen.
+
+Stored CSS that later fails the server's checks is not served, but it is not deleted either:
+lowering `max_user_css_kb`, or an upgrade that tightens the CSS rules, stops serving CSS that
+no longer passes. It stays stored (a `PUT` that doesn't send CSS keeps it) until the user
+saves new CSS or resets. CSS stored under older rules is checked again on every `GET` until
+the user's next save rewrites it (a `GET` never writes); the check is bounded by
+`max_user_css_kb` and runs off the event loop.
 
 The prefs API, used by the panel:
 
 | Method | Path | Does |
 |---|---|---|
 | `GET` | `/api/prefs` | The signed-in user's prefs, minus anything today's settings no longer allow. |
-| `PUT` | `/api/prefs` | Replace them: `{"theme", "accent", "text", "density", "css"}`, every key optional, and a key left out is cleared. Stored keys the settings hide (a locked `accent`, `css` while `allow_user_css` is off, a theme no longer in `themes`) are kept. Goes through `rate_limiter`, like runs and uploads. |
+| `PUT` | `/api/prefs` | Replace them: `{"theme", "accent", "text", "density", "css"}`, every key optional, and a key left out is cleared. Stored keys the settings hide (a locked `accent`, a theme no longer in `themes`, `css` while `allow_user_css` is off or that is over today's `max_user_css_kb` or refused by today's rules) are kept until `DELETE`. Goes through `rate_limiter`, like runs and uploads. |
 | `DELETE` | `/api/prefs` | Clear them (Reset). Never rate-limited, so recovery always works. |
 
 `PUT` and `DELETE` need the `X-Loquent-CSRF` header, as every other write does. A refused

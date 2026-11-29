@@ -366,6 +366,21 @@ The server refuses, and the UI never applies, user CSS that contains:
 The check reads the CSS as a browser does (escapes such as `@\69mport` count, comments and
 strings don't), so a commented-out `@import` is fine.
 
+**What the CSP still lets user CSS do.** The page's Content-Security-Policy
+(`default-src 'self'`, `img-src 'self' data: blob:`) blocks every off-site request, so user CSS
+can't load from, or leak anything to, another origin. A `url()` can still make a same-origin
+`GET`, which carries the user's own cookies (Loquent's `GET` routes never change state), and
+show `data:` images.
+
+**Stored CSS that stops passing is hidden, not deleted.** Lowering `max_user_css_kb`, or an
+upgrade that tightens the rules above (it bumps `RULES_VERSION` in `loquent.prefs`), stops
+serving stored CSS that no longer passes. It stays stored, and a `PUT` that can't see it keeps
+it, until the user saves new CSS or resets (`DELETE`). The server records the rules version
+each stylesheet was checked under, so a `GET` skips the scan for CSS already checked under the
+current rules; CSS checked under an older version is scanned on every `GET` until the user's
+next save rewrites it (a `GET` never writes). That scan is bounded by `max_user_css_kb` and
+runs off the event loop.
+
 **Locks bind the token, not the visuals.** `lock_tokens` guarantees that `--lq-accent` (and
 the tokens derived from it) keeps your value on every element and its `::before`, `::after`,
 `::marker` and `::placeholder`. Other pseudo-elements (`::selection`, `::first-line`,
@@ -397,10 +412,19 @@ button and the panel are not rendered.
   other sections still work.
 - **Recovery.** **Ctrl+Shift+.** (**Cmd+Shift+.** on a Mac, matched by key position so any
   layout works) opens the panel scrolled to Reset from anywhere, even when user CSS hides the
-  header. `?safe=1` skips the user's prefs and CSS for one page load and shows a banner, "Safe
+  header. Opened that way (and in safe mode) the user CSS is paused while the panel is open,
+  with the note "Your custom CSS is paused while this panel is open from the shortcut.", so CSS
+  that blanks the page or hides `appearance-panel` can't hide Reset. It resumes on close, or
+  once the user edits the CSS; nothing stored changes. `?safe=1` skips the user's prefs and CSS for one page load and shows a banner, "Safe
   mode: your custom appearance is off for this page", with **Reset appearance**.
+- **First paint.** Before React renders, the last prefs this browser cached (with the
+  settings seen then) are applied, so a returning user doesn't see the stock look flash. That
+  happens before the signed-in user is known: the boot screen, and the "Can't reach the
+  server" screen when the config can't load, show the cached prefs of whoever last used this
+  browser. The chat and the login screen never do: once the user is known, prefs cached for
+  anyone else are dropped in the same render, and the server's copy wins.
 - **API.** `GET /api/prefs`, `PUT /api/prefs` (replaces the keys the user can see, keeps
-  stored ones the settings hide, such as a locked accent) and `DELETE /api/prefs` (Reset,
+  stored ones the settings hide, such as a locked accent or CSS over today's size limit) and `DELETE /api/prefs` (Reset,
   never rate-limited). The panel maps the server's refusal reasons (`css_too_large`,
   `css_forbidden`, `theme_not_allowed`, `prefs_disabled`, `accent_invalid`, `accent_locked`,
   `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
