@@ -644,6 +644,7 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `allow_user_prefs` | `LOQUENT_ALLOW_USER_PREFS` |  | `true` | Let chat users change their appearance (theme, accent, text size, density and, with `allow_user_css`, their own CSS). `false` hides the Appearance panel. |
 | `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]`. |
 | `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). |
+| `plugins_dir` | `LOQUENT_PLUGINS_DIR` |  | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
 | `widgets` | `LOQUENT_WIDGETS` | `--no-widgets` | `true` | Offer the widget tools to the agent. Turn off for backends that reject tools. |
 | `model` | `LOQUENT_MODEL` | `--model` | unset | With a URL target: the model name, which selects the OpenAI-compatible adapter. |

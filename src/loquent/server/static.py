@@ -1,4 +1,4 @@
-"""Serve the prebuilt UI (index.html + assets) and the branding files."""
+"""Serve the prebuilt UI (index.html + assets), the branding files and the plugin files."""
 
 from __future__ import annotations
 
@@ -14,6 +14,7 @@ from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, R
 from starlette.routing import Match, Route
 from starlette.types import Scope
 
+from loquent.plugins import PluginSet
 from loquent.settings import Settings
 
 # Module-level so tests can point it at a temp dir.
@@ -56,7 +57,7 @@ class _Fallback(Route):
         return match, child
 
 
-def routes(settings: Settings) -> list[Route]:
+def routes(settings: Settings, plugins: PluginSet | None = None) -> list[Route]:
     def base_prefix(request: Request) -> str:
         return _normalize(request.scope.get("root_path", "")) or _normalize(settings.root_path)
 
@@ -102,8 +103,33 @@ def routes(settings: Settings) -> list[Route]:
             raise HTTPException(404)
         return FileResponse(p, media_type="text/css")
 
+    served = dict(plugins.paths) if plugins is not None else {}
+    root = plugins.root if plugins is not None else None
+
+    async def plugin_file(request: Request) -> Response:
+        # Only the exact names recorded when the plugins were loaded; the request never
+        # becomes part of a filesystem path. ``{file:path}`` keeps "a/b", "../x" and the
+        # like here (a 404) instead of falling through to the UI.
+        name = request.path_params["file"]
+        target = served.get(name)
+        if target is None or root is None or plugins is None:
+            raise HTTPException(404)
+        try:
+            # Still a regular file inside plugins_dir (it may have changed since startup).
+            ok = target.resolve(strict=True).is_relative_to(root) and target.is_file()
+        except (OSError, RuntimeError):
+            ok = False
+        if not ok:
+            raise HTTPException(404)
+        return FileResponse(
+            target,
+            media_type=plugins.media_type(name),
+            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
+        )
+
     return [
         Route("/assets/{path:path}", asset, methods=["GET", "HEAD"]),
+        Route("/plugins/{file:path}", plugin_file, methods=["GET", "HEAD"]),
         Route("/branding/logo", logo, methods=["GET", "HEAD"]),
         Route("/branding/custom.css", custom_css, methods=["GET", "HEAD"]),
         _Fallback("/", index),

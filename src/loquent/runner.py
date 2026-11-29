@@ -32,7 +32,6 @@ from loquent.context import RunContext
 from loquent.protocol import event_to_dict
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
-from loquent.ui import is_widget_tool
 
 HEARTBEAT_INTERVAL_S = 5
 STALE_AFTER_S = 30
@@ -343,7 +342,7 @@ class _Runner:
             await self.emit(event)
             if event.type == EventType.TOOL_CALL_START:
                 self.tool_names[event.tool_call_id] = event.tool_call_name
-            elif event.type == EventType.TOOL_CALL_END and is_widget_tool(
+            elif event.type == EventType.TOOL_CALL_END and self.ctx.widget_registry.is_widget(
                 self.tool_names.get(event.tool_call_id, "")
             ):
                 return event.tool_call_id

@@ -45,6 +45,8 @@ def routes(deps: Deps) -> list[Route]:
                 "allow_user_prefs": s.allow_user_prefs,
                 "lock_tokens": list(s.lock_tokens),
                 "max_user_css_kb": s.max_user_css_kb,
+                "plugins": list(deps.plugins.files),
+                "plugin_css": list(deps.plugins.css),
             }
         )
 
