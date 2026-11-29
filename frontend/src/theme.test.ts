@@ -389,7 +389,7 @@ describe("applyAppearance", () => {
     expect(v("--lq-focus-ring")).toBe(resolveTheme({ accent: "#1e3a8a" }).vars["--lq-focus-ring"]);
     // Locks are a layered sheet, never inline style.
     expect(el().style.getPropertyValue("--lq-accent")).toBe("");
-    expect(document.getElementById("lq-lock")?.textContent).toMatch(/@layer lq\.lock\s*\{\s*:root,\s*:root \*\s*\{[^}]*--lq-accent: #1e3a8a !important;/);
+    expect(document.getElementById("lq-lock")?.textContent).toMatch(/@layer lq\.lock\s*\{\s*:root,\s*:root \*,[^{]*\{[^}]*--lq-accent: #1e3a8a !important;/);
 
     // Without a brand accent the theme's own accent family is locked.
     applyAppearance({ theme: "midnight", accent: "#facc15" }, null, undefined, ["accent"]);
@@ -401,6 +401,22 @@ describe("applyAppearance", () => {
     applyAppearance({ theme: "midnight" }, null);
     expect(v("--lq-accent")).toBe("");
     expect(document.getElementById("lq-lock")?.textContent ?? "").not.toContain("--lq-accent");
+  });
+
+  it("locks reach ::before, ::after, ::marker and ::placeholder too (each pseudo-element can set the token itself)", () => {
+    applyAppearance({ theme: "graphite" }, { accent: "#1e3a8a" }, undefined, ["accent"]);
+    const lock = document.getElementById("lq-lock")?.textContent ?? "";
+    const rules = [...lock.matchAll(/([^{}]+)\{([^{}]*)\}/g)].map((m) => ({ sel: m[1].split(",").map((x) => x.trim()), body: m[2] }));
+    // Elements and their ::before/::after in one rule...
+    const main = rules.find((r) => r.sel.includes(":root"));
+    expect(main?.sel).toEqual([":root", ":root *", ":root *::before", ":root *::after"]);
+    expect(main?.body).toContain("--lq-accent: #1e3a8a !important;");
+    // ...::marker and ::placeholder each in a rule of its own, so a browser without one of
+    // them drops only that rule, never the main one.
+    for (const pseudo of ["::marker", "::placeholder"]) {
+      const r = rules.find((x) => x.sel.length === 1 && x.sel[0] === `:root *${pseudo}`);
+      expect(r?.body).toBe(main?.body);
+    }
   });
 
   it("does not use the old lq-color-mode key", () => {

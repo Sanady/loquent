@@ -335,7 +335,8 @@ layer** regardless of selector specificity: a plain `[data-lq-part~="composer"] 
 enough, and so is `:root { --lq-accent: ... }`. The full precedence, strongest first:
 
 1. `lq.lock`: `lock_tokens`, written at runtime into `<style id="lq-lock">` as `!important`
-   rules on `:root` and every element below it. `!important` reverses layer order, so the
+   rules on `:root`, every element below it and their `::before`, `::after`, `::marker` and
+   `::placeholder`. `!important` reverses layer order, so the
    first layer's `!important` beats every later layer and all unlayered CSS, `!important` or
    not. A locked token (and the tokens derived from it) keeps its brand or theme value.
 2. Unlayered developer and user CSS.
@@ -366,8 +367,10 @@ The check reads the CSS as a browser does (escapes such as `@\69mport` count, co
 strings don't), so a commented-out `@import` is fine.
 
 **Locks bind the token, not the visuals.** `lock_tokens` guarantees that `--lq-accent` (and
-the tokens derived from it) keeps your value everywhere, but user CSS can still restyle a part
-directly, for example `[data-lq-part~="composer"] button { background: hotpink }`. Use locks
+the tokens derived from it) keeps your value on every element and its `::before`, `::after`,
+`::marker` and `::placeholder`. Other pseudo-elements (`::selection`, `::first-line`,
+`::backdrop`, ...) and the inside of a plugin web component's `::part()` are not covered. User
+CSS can also still restyle a part directly, for example `[data-lq-part~="composer"] button { background: hotpink }`. Use locks
 to keep brand tokens consistent, not as a way to stop users changing how their own page
 looks.
 

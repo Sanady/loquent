@@ -492,6 +492,17 @@ const declarationsOf = (vars: Record<string, string>, important: boolean) =>
     .join("\n");
 
 /**
+ * The lock sheet: every element and its ::before and ::after in one rule, then ::marker and
+ * ::placeholder (pseudo-elements that take custom properties of their own, so a rule on them
+ * could re-set a token) each in a rule of its own: a browser that doesn't know one drops only
+ * that rule. Other pseudo-elements, and the inside of plugins' ::part()s, are not covered.
+ */
+function lockSheet(declarations: string): string {
+  const rule = (selector: string) => `  ${selector} {\n${declarations}\n  }\n`;
+  return `${LAYER_ORDER}\n@layer lq.lock {\n${rule(":root,\n  :root *,\n  :root *::before,\n  :root *::after")}${rule(":root *::marker")}${rule(":root *::placeholder")}}\n`;
+}
+
+/**
  * Apply the appearance to `el` (default <html>):
  * 1. root attributes data-lq-theme, data-lq-scheme, data-lq-density and data-lq-text (the
  *    user's text size and density prefs live here);
@@ -501,8 +512,9 @@ const declarationsOf = (vars: Record<string, string>, important: boolean) =>
  * 3. the user's accent pref and the tokens derived from it (with the same contrast floors as a
  *    brand accent, on the same surfaces), written into `<style id="lq-prefs">` inside
  *    `@layer lq.prefs`: above the brand, below unlayered CSS. Locked tokens are left out;
- * 4. `lock_tokens`, written into `<style id="lq-lock">` as `!important` rules for `:root` and
- *    every descendant inside `@layer lq.lock`. Layered !important in the earliest layer beats
+ * 4. `lock_tokens`, written into `<style id="lq-lock">` as `!important` rules for `:root`,
+ *    every descendant and their ::before, ::after, ::marker and ::placeholder inside
+ *    `@layer lq.lock` (lockSheet). Layered !important in the earliest layer beats
  *    all later-layer and unlayered declarations, !important or not, and matching every element
  *    stops a descendant rule from re-setting the token for its subtree. A locked token (and the
  *    tokens derived from it) keeps the brand value, or the theme's when the brand doesn't set it.
@@ -547,7 +559,7 @@ export function applyAppearance(
   const lockCss = declarationsOf(locked, true);
   writeSheet(doc, BRAND_SHEET_ID, brandCss && `${LAYER_ORDER}\n@layer lq.brand {\n  :root {\n${brandCss}\n  }\n}\n`);
   writeSheet(doc, PREFS_SHEET_ID, prefsCss && `${LAYER_ORDER}\n@layer lq.prefs {\n  :root {\n${prefsCss}\n  }\n}\n`);
-  writeSheet(doc, LOCK_SHEET_ID, lockCss && `${LAYER_ORDER}\n@layer lq.lock {\n  :root,\n  :root * {\n${lockCss}\n  }\n}\n`);
+  writeSheet(doc, LOCK_SHEET_ID, lockCss && lockSheet(lockCss));
 
   loadThemeFonts(theme).catch(() => {
     /* a font that fails to load falls back to the theme's system stack */
