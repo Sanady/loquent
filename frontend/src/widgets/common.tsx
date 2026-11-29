@@ -65,15 +65,21 @@ export function useAnswer(item: WidgetItem, interactive: boolean) {
   }, []);
 
   const disabled = !interactive || busy || sent;
-  const submit = (value: unknown) => {
-    if (disabled) return;
+  /** Resolves true when the server accepted the answer (once its run is over), false when refused. Never rejects. */
+  const submit = (value: unknown): Promise<boolean> => {
+    if (disabled) return Promise.resolve(false);
     setSent(true);
-    void store
-      .getState()
-      .answer(item.id, value)
+    let answered: Promise<boolean>;
+    try {
+      answered = store.getState().answer(item.id, value);
+    } catch {
+      answered = Promise.resolve(false);
+    }
+    return answered
       .catch(() => false)
-      .then(() => {
+      .then((ok) => {
         if (mounted.current) setSent(false);
+        return ok === true;
       });
   };
   return { disabled, submit };

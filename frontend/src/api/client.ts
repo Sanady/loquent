@@ -38,6 +38,8 @@ export interface AppConfig {
   plugins: string[];
   /** The `<stem>.css` files beside those plugins (served at `plugins/<file>`), sorted. */
   plugin_css: string[];
+  /** The widget tools plugins declare (`<stem>.tools.json`), sorted. */
+  plugin_widgets: string[];
 }
 /** A user's appearance prefs (GET/PUT api/prefs). Every key is optional: unset is the default. */
 export interface Prefs {

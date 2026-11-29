@@ -210,6 +210,8 @@ async def test_config_lists_plugins_sorted(plugins_dir):
         body = (await c.get("/api/config")).json()
         assert body["plugins"] == ["aardvark.js", "badge.mjs", "order-card.js"]
         assert body["plugin_css"] == ["order-card.css"]
+        # Only the plugins' widget tools, never the built-ins.
+        assert body["plugin_widgets"] == ["order_card"]
 
 
 async def test_config_plugins_empty_without_plugins_dir():
@@ -217,6 +219,7 @@ async def test_config_plugins_empty_without_plugins_dir():
         body = (await c.get("/api/config")).json()
         assert body["plugins"] == []
         assert body["plugin_css"] == []
+        assert body["plugin_widgets"] == []
 
 
 async def test_csp_header_unchanged(plugins_dir):

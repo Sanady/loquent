@@ -10,7 +10,7 @@ import {
   type ThreadSummary,
   type User,
 } from "../api/client";
-import { applyEvent, applyEvents, emptyView, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
+import { applyEvent, applyEvents, emptyView, setPluginWidgetTools, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
 
 const POLL_MS = 1000;
 const POLL_MAX_MS = 10000;
@@ -389,6 +389,7 @@ export function createAppStore(
       async init() {
         try {
           const config = await api.config();
+          setPluginWidgetTools(config.plugin_widgets ?? []);
           set({ config });
           const me = await api.me();
           set({ user: me.user });

@@ -52,7 +52,7 @@ async def test_config_has_no_secrets():
             "app_name", "logo_url", "theme", "hide", "auth", "widgets", "attachments",
             "max_upload_mb", "allowed_upload_types", "default_theme", "themes",
             "allow_user_css", "allow_user_prefs", "lock_tokens", "max_user_css_kb",
-            "plugins", "plugin_css",
+            "plugins", "plugin_css", "plugin_widgets",
         }  # fmt: skip
         assert body["app_name"] == "Acme Help"
         assert body["logo_url"] is None

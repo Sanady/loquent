@@ -1,4 +1,5 @@
 import { part } from "../parts";
+import { Slot } from "../plugins/Slot";
 import type { Item } from "../state/reducer";
 import { useApp } from "../storeContext";
 import { renderWidget } from "../widgets/registry";
@@ -66,7 +67,7 @@ export function MessageList() {
   const { items, run } = view;
   const running = run === "running";
 
-  if (items.length === 0 && !starting && !running) return <EmptyState />;
+  if (items.length === 0 && !starting && !running) return <Slot name="empty-state" Default={EmptyState} props={{}} />;
 
   const idle = !starting && (run === "idle" || run === "cancelled");
   const regenAt = idle ? lastAssistantIndex(items) : -1;
@@ -93,16 +94,19 @@ export function MessageList() {
         switch (it.kind) {
           case "message":
             return (
-              <Message
+              <Slot
                 key={`m-${it.id}`}
-                item={it}
-                actions={
-                  i === regenAt ? (
-                    <button type="button" className="lq-action" onClick={() => void regenerate()} disabled={busy} aria-label="Regenerate response" title="Regenerate">
-                      <IconRefresh />
-                    </button>
-                  ) : undefined
-                }
+                name="message"
+                Default={Message}
+                props={{
+                  item: it,
+                  actions:
+                    i === regenAt ? (
+                      <button type="button" className="lq-action" onClick={() => void regenerate()} disabled={busy} aria-label="Regenerate response" title="Regenerate">
+                        <IconRefresh />
+                      </button>
+                    ) : undefined,
+                }}
               />
             );
           case "step":

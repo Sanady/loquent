@@ -430,6 +430,48 @@ button and the panel are not rendered.
   `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
   before sending.
 
+### Plugins (React)
+
+A developer can ship JavaScript plugins in `plugins_dir`. The full guide comes later; this is
+the API as it stands. Each `.js` / `.mjs` file default-exports `function setup(lq)`. Plugins
+load after the first render, one at a time in name order, from `plugins/<file>` relative to
+the page's base (so sub-path hosting works). `lq` is also on `window.lq`.
+
+| `lq.` | What it does |
+|---|---|
+| `version` | `"1.0.0"`, semver'd with the styling contract. |
+| `React`, `ReactDOM` | The app's own instances: use these, never a second copy. |
+| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar`, `empty-state`, `message`, `composer`, `login`. A replacement gets the part's props; a wrapper also gets `Default`, the built-in component, to render inside. Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
+| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. `C` gets `{args, answer, interactive, submit}`. `interactive` is false while a run is starting or running, or once answered. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. |
+| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. A repeated `id` replaces the earlier action. |
+| `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. |
+| `useConfig()` | Read-only: `{config, user}`. `user` is `undefined` while not yet known and `null` when nobody is signed in. |
+| `useTheme()` | `{id, scheme, tokens}` for the theme the page shows, following the Appearance panel. |
+| `tokens()` | The computed `--lq-*` values now, keyed by contract token name (`accent`, `space-4`). |
+
+String components (custom elements) are part of the signature, but they are not rendered yet:
+they throw until the Web Component flavour lands.
+
+- **`props.actions`.** The header's buttons (the built-in New chat, Appearance and Sign out,
+  plus the plugin actions) reach a header replacement or wrapper as `props.actions`, with
+  `props.title` and `props.navToggle` (the show/hide chats button, or null). A plugin that
+  replaces `header` must render `props.actions`, or the Appearance button is gone. The
+  **Ctrl/Cmd+Shift+.** shortcut still opens the panel at Reset, because it never depends on
+  plugin DOM.
+- **Plugin CSS.** A `<stem>.css` beside a plugin is linked unlayered, like `custom.css`, after
+  the app CSS and `branding/custom.css` and before `<style id="lq-user-css">`. User CSS
+  stays last in `<body>` and wins.
+- **Safe mode.** With `?safe=1`, no plugin JS or CSS loads at all, and `window.lq` is not set.
+  A plugin widget's tool call then shows the built-in "can't be displayed" fallback.
+- **Error isolation.** A plugin whose import fails (a 404, a syntax error), whose default export
+  is not a function, or whose `setup` throws is logged as
+  `[loquent] plugin <file> failed` and skipped; the others still load. A replacement or
+  wrapper that throws while rendering gives way to the built-in part, a widget to the
+  built-in fallback, and a header action to nothing; each is logged once. A throwing
+  `onClick` is logged.
+- **Late registration.** Registering from async code after `setup` returns still works: the UI
+  re-renders whenever a plugin registers something.
+
 ### Internal variables are not API
 
 Variables that start with `--lqi-` (for example `--lqi-glow` or `--lqi-new-chat-bg`) are

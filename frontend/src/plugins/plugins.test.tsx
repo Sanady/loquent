@@ -1,0 +1,607 @@
+import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import * as React from "react";
+import * as ReactDOM from "react-dom";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { App } from "../App";
+import { MessageList } from "../components/MessageList";
+import type { AppConfig } from "../api/client";
+import { applyEvents, emptyView, setPluginWidgetTools, type Item } from "../state/reducer";
+import { createAppStore } from "../state/store";
+import { StoreProvider } from "../storeContext";
+import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpers";
+import type { WidgetItem } from "../widgets/registry";
+import { createLq, createPluginRegistry, PluginContext, SLOT_PARTS, type Lq, type PluginRegistry, type WidgetProps } from "./api";
+import { loadPluginCss, loadPlugins, pluginUrl, type Importer } from "./loader";
+import { Slot } from "./Slot";
+
+vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
+
+const h = React.createElement;
+type Setup = (lq: Lq) => unknown;
+
+/** An importer serving `plugins/<file>` from a table of setup functions (missing: a 404-like rejection). */
+function importerFor(mods: Record<string, Setup | { default?: unknown }>): Importer & { mock: { calls: string[][] } } {
+  return vi.fn(async (url: string) => {
+    const file = decodeURIComponent(url.replace(/^.*\/plugins\//, ""));
+    const m = mods[file];
+    if (!m) throw new TypeError(`Failed to fetch dynamically imported module: ${url}`);
+    return typeof m === "function" ? { default: m } : m;
+  }) as never;
+}
+
+async function renderApp(mods: Record<string, Setup | { default?: unknown }>, config: Partial<AppConfig> = {}) {
+  const files = Object.keys(mods).sort();
+  const api = fakeApi(defaultConfig({ plugins: files, ...config }));
+  const store = createAppStore(api, { pageQuery: () => ({}) });
+  const registry = createPluginRegistry();
+  const importer = importerFor(mods);
+  const utils = render(<App store={store} api={api} plugins={{ registry, importer }} />);
+  await screen.findByRole("form", { name: /message/i });
+  if (files.length && !new URLSearchParams(window.location.search).has("safe")) await waitFor(() => expect(registry.loading()).toBe(false));
+  return { ...utils, store, api, registry, importer };
+}
+
+let errorSpy: MockInstance<typeof console.error>;
+let warnSpy: MockInstance<typeof console.warn>;
+beforeEach(() => {
+  errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+});
+afterEach(() => {
+  errorSpy.mockRestore();
+  warnSpy.mockRestore();
+  setPluginWidgetTools([]);
+  delete (window as { lq?: Lq }).lq;
+  document.querySelectorAll("[data-lq-plugin-css], base, #lq-user-css, link[href='branding/custom.css']").forEach((n) => n.remove());
+  history.replaceState(null, "", "/");
+});
+
+const pluginErrors = () => errorSpy.mock.calls.filter((c) => typeof c[0] === "string" && c[0].startsWith("[loquent]"));
+
+describe("plugin parts", () => {
+  it("replace mode swaps the header", async () => {
+    const { container } = await renderApp({
+      "header.js": (lq) =>
+        lq.registerPart("header", (p: { title: string; actions: React.ReactNode }) =>
+          h("header", { "data-testid": "custom-header" }, h("span", null, `Custom: ${p.title}`), p.actions),
+        ),
+    });
+    const custom = await screen.findByTestId("custom-header");
+    expect(custom.textContent).toContain("Custom: Chat");
+    expect(container.querySelector(".lq-header")).toBeNull();
+    // The built-in Appearance action arrives as props.actions (Ruling Q37).
+    expect(custom.querySelector('button[aria-label="Appearance"]')).not.toBeNull();
+  });
+
+  it("wrap mode receives Default", async () => {
+    let gotDefault: unknown = null;
+    await renderApp({
+      "wrap.js": (lq) =>
+        lq.registerPart(
+          "header",
+          ({ Default, ...props }: { Default: React.ComponentType<object> }) => {
+            gotDefault = Default;
+            return h("div", { "data-testid": "wrapper" }, h("p", null, "Notice"), h(Default, props));
+          },
+          { mode: "wrap" },
+        ),
+    });
+    const wrapper = await screen.findByTestId("wrapper");
+    expect(typeof gotDefault).toBe("function");
+    const header = wrapper.querySelector('[data-lq-part~="header"]')!;
+    expect(header).not.toBeNull();
+    expect(header.querySelector('[data-lq-part~="header-actions"] button[aria-label="Appearance"]')).not.toBeNull();
+  });
+
+  it("replace mode does not pass Default; wrap mode does", () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    const seen: Record<string, unknown>[] = [];
+    const Spy = (p: Record<string, unknown>) => (seen.push(p), null);
+    const Default = () => null;
+    const slot = () => (
+      <PluginContext.Provider value={registry}>
+        <Slot name="composer" props={{ a: 1 }} Default={Default} />
+      </PluginContext.Provider>
+    );
+    lq.registerPart("composer", Spy);
+    const r = render(slot());
+    expect(seen[seen.length - 1]).toEqual({ a: 1 });
+    lq.registerPart("composer", Spy, { mode: "wrap" });
+    r.rerender(slot());
+    expect(seen[seen.length - 1]).toEqual({ a: 1, Default });
+  });
+
+  it("a message replacement that throws renders the built-in message instead, logging once", async () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    lq.registerPart("message", () => {
+      throw new Error("render boom");
+    });
+    const store = readyStore({ view: view([userMsg("u1", "first"), userMsg("u2", "second")]) });
+    render(
+      <PluginContext.Provider value={registry}>
+        <StoreProvider store={store}>
+          <MessageList />
+        </StoreProvider>
+      </PluginContext.Provider>,
+    );
+    expect(screen.getByText("first")).toBeTruthy();
+    expect(screen.getByText("second")).toBeTruthy();
+    const logged = pluginErrors().filter((c) => String(c[0]).includes('part "message"'));
+    expect(logged).toHaveLength(1);
+  });
+
+  it("registerPart with an unknown name throws a clear error", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    expect(() => lq.registerPart("nope" as never, () => null)).toThrow(/unknown part "nope".*header/s);
+    try {
+      lq.registerPart("composer-send" as never, () => null);
+    } catch (e) {
+      for (const p of SLOT_PARTS) expect(String(e)).toContain(p);
+    }
+  });
+
+  it("appearance-panel cannot be replaced", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    expect(() => lq.registerPart("appearance-panel", () => null)).toThrow("appearance-panel cannot be replaced");
+  });
+
+  it("a string component is not supported yet", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    expect(() => lq.registerPart("header", "my-header")).toThrow("Web Component parts arrive in Task 13");
+    expect(() => lq.registerWidget("order_card", "order-card")).toThrow("Web Component parts arrive in Task 13");
+  });
+
+  it("a bad mode or component is refused", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    expect(() => lq.registerPart("header", () => null, { mode: "around" as never })).toThrow(/mode/);
+    expect(() => lq.registerPart("header", 42 as never)).toThrow(/component/);
+  });
+
+  it("registering the same part twice: the last wins, with a warning", async () => {
+    await renderApp({
+      "a.js": (lq) => lq.registerPart("header", () => h("header", { "data-testid": "first" })),
+      "b.js": (lq) => lq.registerPart("header", () => h("header", { "data-testid": "second" })),
+    });
+    expect(await screen.findByTestId("second")).toBeTruthy();
+    expect(screen.queryByTestId("first")).toBeNull();
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('part "header" was registered twice'));
+  });
+
+  it("wrapping parts changes nothing without plugins (same data-lq-part output)", async () => {
+    const { container } = await renderApp({});
+    for (const p of ["app", "sidebar", "header", "header-title", "header-actions", "empty-state", "composer"]) {
+      expect(container.querySelector(`[data-lq-part~="${p}"]`), p).not.toBeNull();
+    }
+  });
+
+  it("every slot part can be replaced", async () => {
+    const mods: Record<string, Setup> = {
+      "all.js": (lq) => {
+        for (const p of ["sidebar", "header", "empty-state", "composer"] as const) lq.registerPart(p, () => h("div", { "data-testid": `x-${p}` }));
+      },
+    };
+    await renderApp(mods);
+    for (const p of ["sidebar", "header", "empty-state", "composer"]) expect(await screen.findByTestId(`x-${p}`)).toBeTruthy();
+  });
+
+  it("the login part can be replaced", async () => {
+    const api = fakeApi(defaultConfig({ auth: "password", plugins: ["login.js"] }), {
+      me: vi.fn(async () => {
+        const { ApiError } = await import("../api/client");
+        throw new ApiError(401, "unauthorized");
+      }),
+    });
+    const store = createAppStore(api, { pageQuery: () => ({}) });
+    const registry = createPluginRegistry();
+    const importer = importerFor({ "login.js": (lq) => lq.registerPart("login", () => h("main", { "data-testid": "x-login" })) });
+    render(<App store={store} api={api} plugins={{ registry, importer }} />);
+    expect(await screen.findByTestId("x-login")).toBeTruthy();
+  });
+});
+
+describe("plugin loading", () => {
+  it("throwing plugin is isolated and others still load", async () => {
+    const err = new Error("setup exploded");
+    const { registry } = await renderApp({
+      "a.js": () => {
+        throw err;
+      },
+      "b.js": (lq) => lq.addHeaderAction({ id: "b", label: "From B", onClick() {} }),
+    });
+    expect(await screen.findByRole("button", { name: "From B" })).toBeTruthy();
+    expect(errorSpy).toHaveBeenCalledWith("[loquent] plugin a.js failed", err);
+    expect(registry.loading()).toBe(false);
+    // The app renders normally (Review Focus 3).
+    expect(screen.getByRole("button", { name: "Appearance" })).toBeTruthy();
+  });
+
+  it("404 plugin import is isolated", async () => {
+    await renderApp(
+      { "b.js": (lq) => lq.addHeaderAction({ id: "b", label: "From B", onClick() {} }) },
+      { plugins: ["a-missing.js", "b.js"] },
+    );
+    expect(await screen.findByRole("button", { name: "From B" })).toBeTruthy();
+    expect(errorSpy).toHaveBeenCalledWith("[loquent] plugin a-missing.js failed", expect.any(TypeError));
+  });
+
+  it("loadPlugins reports what loaded and what failed; a missing default export is isolated", async () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    const importer = importerFor({
+      "a.js": () => {
+        throw new Error("nope");
+      },
+      "b.js": { default: "not a function" },
+      "c.js": () => undefined,
+    });
+    const res = await loadPlugins(["c.js", "missing.js", "b.js", "a.js"], lq, importer);
+    expect(res.loaded).toEqual(["c.js"]);
+    expect(res.failed.map((f) => f.file)).toEqual(["a.js", "b.js", "missing.js"]);
+    expect(res.failed[0].error).toContain("nope");
+    for (const f of ["a.js", "b.js", "missing.js"]) expect(errorSpy).toHaveBeenCalledWith(`[loquent] plugin ${f} failed`, expect.anything());
+  });
+
+  it("loads sequentially in sorted order", async () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    const events: string[] = [];
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const importer: Importer = async (url) => {
+      const file = url.replace(/^.*\/plugins\//, "");
+      events.push(`import ${file}`);
+      if (file === "a.js") await gate;
+      return { default: () => void events.push(`setup ${file}`) };
+    };
+    const done = loadPlugins(["b.js", "a.js"], lq, importer);
+    await new Promise((r) => setTimeout(r, 10));
+    expect(events).toEqual(["import a.js"]);
+    release();
+    await done;
+    expect(events).toEqual(["import a.js", "setup a.js", "import b.js", "setup b.js"]);
+  });
+
+  it("plugin URLs resolve against the document base (sub-path hosting)", async () => {
+    const base = document.createElement("base");
+    base.href = `${location.origin}/chat/`;
+    document.head.prepend(base);
+    expect(pluginUrl("my plugin.js")).toBe(`${location.origin}/chat/plugins/my%20plugin.js`);
+    const importer = importerFor({ "a.js": () => undefined });
+    await loadPlugins(["a.js"], createLq(readyStore(), createPluginRegistry()), importer);
+    expect(importer).toHaveBeenCalledWith(`${location.origin}/chat/plugins/a.js`);
+  });
+
+  it("plugins load after the first render", async () => {
+    let rendered: boolean | null = null;
+    await renderApp({
+      "a.js": () => {
+        rendered = !!document.querySelector('[data-lq-part~="app"]');
+      },
+    });
+    expect(rendered).toBe(true);
+  });
+
+  it("registration after load (async) still re-renders", async () => {
+    let lqRef: Lq | null = null;
+    await renderApp({ "late.js": (lq) => void (lqRef = lq) });
+    expect(screen.queryByRole("button", { name: "Late" })).toBeNull();
+    act(() => lqRef!.addHeaderAction({ id: "late", label: "Late", onClick() {} }));
+    expect(await screen.findByRole("button", { name: "Late" })).toBeTruthy();
+    act(() => lqRef!.registerPart("empty-state", () => h("div", { "data-testid": "late-empty" })));
+    expect(await screen.findByTestId("late-empty")).toBeTruthy();
+  });
+
+  it("exposes window.lq, the same object setup receives", async () => {
+    let got: Lq | null = null;
+    await renderApp({ "a.js": (lq) => void (got = lq) });
+    expect(got).not.toBeNull();
+    expect((window as { lq?: Lq }).lq).toBe(got);
+  });
+
+  it("plugins load once, even when the app re-initialises", async () => {
+    const { store, importer } = await renderApp({ "a.js": () => undefined });
+    await act(async () => {
+      await store.getState().init();
+    });
+    expect(importer).toHaveBeenCalledTimes(1);
+  });
+
+  it("safe mode loads no plugin JS or CSS", async () => {
+    history.replaceState(null, "", "/?safe=1");
+    const { importer } = await renderApp({ "a.js": () => undefined }, { plugin_css: ["a.css"] });
+    await new Promise((r) => setTimeout(r, 10));
+    expect(importer).not.toHaveBeenCalled();
+    expect(document.querySelector("[data-lq-plugin-css]")).toBeNull();
+    expect((window as { lq?: Lq }).lq).toBeUndefined();
+  });
+});
+
+describe("plugin CSS", () => {
+  it("links come after the theme and developer stylesheets and before the user CSS", async () => {
+    const appCss = document.createElement("link");
+    appCss.rel = "stylesheet";
+    appCss.href = "assets/index.css";
+    document.head.append(appCss);
+    const custom = document.createElement("link");
+    custom.rel = "stylesheet";
+    custom.setAttribute("href", "branding/custom.css");
+    document.body.append(custom);
+    const user = document.createElement("style");
+    user.id = "lq-user-css";
+    document.body.append(user);
+
+    loadPluginCss(["a.css", "b.css"]);
+    const links = Array.from(document.querySelectorAll<HTMLLinkElement>("link[data-lq-plugin-css]"));
+    expect(links.map((l) => l.getAttribute("data-lq-plugin-css"))).toEqual(["a.css", "b.css"]);
+    expect(links[0].rel).toBe("stylesheet");
+    expect(links[0].href).toMatch(/\/plugins\/a\.css$/);
+    const before = (x: Node, y: Node) => !!(x.compareDocumentPosition(y) & Node.DOCUMENT_POSITION_FOLLOWING);
+    expect(before(appCss, links[0])).toBe(true);
+    expect(before(custom, links[0])).toBe(true);
+    expect(before(links[0], links[1])).toBe(true);
+    expect(before(links[1], user)).toBe(true);
+    expect(document.body.lastElementChild).toBe(user);
+    // Idempotent.
+    loadPluginCss(["a.css", "b.css"]);
+    expect(document.querySelectorAll("link[data-lq-plugin-css]")).toHaveLength(2);
+    appCss.remove();
+  });
+
+  it("the app inserts the configured plugin CSS", async () => {
+    await renderApp({ "a.js": () => undefined }, { plugin_css: ["a.css"] });
+    expect(document.querySelector('link[data-lq-plugin-css="a.css"]')).not.toBeNull();
+  });
+});
+
+describe("header actions", () => {
+  it("header action appears and fires", async () => {
+    const onClick = vi.fn();
+    await renderApp({ "act.js": (lq) => lq.addHeaderAction({ id: "help", label: "Help", icon: h("svg", { "data-testid": "icon" }), onClick }) });
+    const btn = await screen.findByRole("button", { name: "Help" });
+    expect(btn.closest('[data-lq-part~="header-actions"]')).not.toBeNull();
+    expect(btn.querySelector('[data-testid="icon"]')).not.toBeNull();
+    fireEvent.click(btn);
+    expect(onClick).toHaveBeenCalledTimes(1);
+    // Plugin actions sit before the built-in Appearance action.
+    const labels = Array.from(btn.parentElement!.querySelectorAll("button")).map((b) => b.getAttribute("aria-label"));
+    expect(labels.indexOf("Help")).toBeLessThan(labels.indexOf("Appearance"));
+  });
+
+  it("an action whose onClick throws is logged, not fatal", async () => {
+    const err = new Error("click boom");
+    await renderApp({ "act.js": (lq) => lq.addHeaderAction({ id: "x", label: "X", onClick: () => { throw err; } }) });
+    fireEvent.click(await screen.findByRole("button", { name: "X" }));
+    expect(errorSpy).toHaveBeenCalledWith('[loquent] header action "x" failed', err);
+    expect(screen.getByRole("button", { name: "Appearance" })).toBeTruthy();
+  });
+
+  it("a header replacement that ignores props.actions drops the buttons, but the reset shortcut still opens the panel", async () => {
+    await renderApp({ "h.js": (lq) => lq.registerPart("header", () => h("header", { "data-testid": "bare" })) });
+    await screen.findByTestId("bare");
+    expect(screen.queryByRole("button", { name: "Appearance" })).toBeNull();
+    fireEvent.keyDown(window, { code: "Period", key: ">", shiftKey: true, ctrlKey: true });
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+  });
+
+  it("a duplicate action id replaces the earlier one, with a warning", () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    lq.addHeaderAction({ id: "a", label: "One", onClick() {} });
+    lq.addHeaderAction({ id: "a", label: "Two", onClick() {} });
+    expect(registry.actions().map((a) => a.label)).toEqual(["Two"]);
+    expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('header action "a" was registered twice'));
+    expect(() => lq.addHeaderAction({ id: "", label: "x", onClick() {} })).toThrow();
+    expect(() => lq.addHeaderAction({ id: "b", label: "x" } as never)).toThrow();
+  });
+});
+
+describe("the lq object", () => {
+  it("lq.React is the app React", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    expect(lq.React).toBe(React);
+    expect(lq.ReactDOM).toBe(ReactDOM);
+    expect(lq.version).toBe("1.0.0");
+    expect(Object.isFrozen(lq)).toBe(true);
+  });
+
+  it("tokens() reads the computed --lq-* values for the contract token names", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    document.documentElement.style.setProperty("--lq-accent", "#123456");
+    document.documentElement.style.setProperty("--lq-space-4", "16px");
+    const t = lq.tokens();
+    expect(t.accent).toBe("#123456");
+    expect(t["space-4"]).toBe("16px");
+    expect(Object.keys(t)).toContain("font-body");
+  });
+
+  it("useTheme returns the resolved theme id, scheme and tokens, and follows the panel", async () => {
+    const seen: { id: string; scheme: string; tokens: Record<string, string> }[] = [];
+    await renderApp({
+      "t.js": (lq) =>
+        lq.registerPart("empty-state", () => {
+          const t = lq.useTheme();
+          seen.push(t);
+          return h("div", { "data-testid": "theme" }, `${t.id}/${t.scheme}`);
+        }),
+    });
+    expect((await screen.findByTestId("theme")).textContent).toBe("graphite/light");
+    expect(typeof seen[seen.length - 1].tokens).toBe("object");
+    fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    fireEvent.click(await screen.findByRole("radio", { name: /Midnight/ }));
+    await waitFor(() => expect(screen.getByTestId("theme").textContent).toBe("midnight/dark"));
+  });
+
+  it("useConfig and useThread are read-only views of the app state", async () => {
+    const store = readyStore({ user: undefined, view: view([userMsg("u1", "hello")]), currentThreadId: "t1", threads: [{ id: "t1", title: "My chat", updated_at: "" }] });
+    const lq = createLq(store, createPluginRegistry());
+    let cfg: ReturnType<Lq["useConfig"]> | null = null;
+    let thread: ReturnType<Lq["useThread"]> | null = null;
+    function Probe() {
+      cfg = lq.useConfig();
+      thread = lq.useThread();
+      return null;
+    }
+    render(<Probe />);
+    expect(cfg!.config?.app_name).toBe("Chat");
+    expect(cfg!.user).toBeUndefined();
+    expect(Object.isFrozen(cfg)).toBe(true);
+    expect(thread!.id).toBe("t1");
+    expect(thread!.title).toBe("My chat");
+    expect(thread!.items).toHaveLength(1);
+    expect(thread!.busy).toBe(false);
+    expect(Object.isFrozen(thread)).toBe(true);
+    act(() => store.setState({ user: { id: "u" }, busy: true }));
+    expect(cfg!.user).toEqual({ id: "u" });
+    expect(thread!.busy).toBe(true);
+    // Nothing that mutates the store is reachable from the lq object.
+    for (const k of ["store", "send", "answer", "getState", "setState"]) expect(k in lq).toBe(false);
+  });
+});
+
+describe("plugin widgets", () => {
+  const pluginItem = (over: Partial<WidgetItem> = {}): WidgetItem => ({
+    kind: "widget",
+    id: "call-1",
+    widget: "plugin",
+    tool: "order_card",
+    args: { message: "2 x widget", key: "ord", total: 9 },
+    argsComplete: true,
+    ...over,
+  });
+
+  function renderWidgets(registry: PluginRegistry, items: Item[], state: Parameters<typeof readyStore>[0] = {}) {
+    const store = readyStore({ view: view(items), ...state });
+    const answer = vi.fn(async (_id: string, _v: unknown) => true);
+    store.setState({ answer });
+    const utils = render(
+      <PluginContext.Provider value={registry}>
+        <StoreProvider store={store}>
+          <MessageList />
+        </StoreProvider>
+      </PluginContext.Provider>,
+    );
+    return { store, answer, ...utils };
+  }
+
+  it("a plugin widget tool call becomes a widget item", () => {
+    setPluginWidgetTools(["order_card"]);
+    const v = applyEvents(emptyView(), [
+      { type: "TOOL_CALL_START", toolCallId: "c1", toolCallName: "order_card" },
+      { type: "TOOL_CALL_ARGS", toolCallId: "c1", delta: '{"message":"hi"}' },
+      { type: "TOOL_CALL_END", toolCallId: "c1" },
+      { type: "TOOL_CALL_RESULT", toolCallId: "c1", content: '{"values":{"ok":true}}' } as never,
+    ]);
+    expect(v.items[0]).toEqual({ kind: "widget", id: "c1", widget: "plugin", tool: "order_card", args: { message: "hi" }, argsComplete: true, answer: { values: { ok: true } } });
+    setPluginWidgetTools([]);
+    const plain = applyEvents(emptyView(), [{ type: "TOOL_CALL_START", toolCallId: "c2", toolCallName: "order_card" }]);
+    expect(plain.items[0].kind).toBe("tool");
+  });
+
+  it("plugin widget renders for its tool and submit calls store.answer", async () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    let props: WidgetProps | null = null;
+    lq.registerWidget("order_card", (p: WidgetProps) => {
+      props = p;
+      return h("div", { "data-testid": "card" }, String(p.args.message));
+    });
+    const { answer } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    const card = screen.getByTestId("card");
+    expect(card.textContent).toBe("2 x widget");
+    expect(card.closest('[data-lq-part~="widget"]')!.getAttribute("data-widget")).toBe("order_card");
+    expect(props!.args).toEqual({ message: "2 x widget", key: "ord", total: 9 });
+    expect(props!.interactive).toBe(true);
+    expect(props!.answer).toBeUndefined();
+    let ok: boolean | undefined;
+    await act(async () => {
+      ok = await props!.submit({ values: { qty: 2 } });
+    });
+    expect(answer).toHaveBeenCalledWith("call-1", { values: { qty: 2 } });
+    expect(ok).toBe(true);
+  });
+
+  it("a plugin can take over a built-in widget tool by name", () => {
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("loquent_confirm", () => h("div", { "data-testid": "my-confirm" }));
+    renderWidgets(registry, [userMsg("u1", "q"), { kind: "widget", id: "w", widget: "confirm", args: { message: "Sure?" }, argsComplete: true }]);
+    expect(screen.getByTestId("my-confirm")).toBeTruthy();
+  });
+
+  it("interactive is false while busy and once answered; submit resolves false when refused", async () => {
+    const registry = createPluginRegistry();
+    const seen: WidgetProps[] = [];
+    createLq(readyStore(), registry).registerWidget("order_card", (p: WidgetProps) => (seen.push(p), null));
+    const { answer, store } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()], { busy: true });
+    expect(seen[seen.length - 1].interactive).toBe(false);
+    expect(await seen[seen.length - 1].submit({ values: {} })).toBe(false);
+    expect(answer).not.toHaveBeenCalled();
+    act(() => store.setState({ busy: false, view: view([userMsg("u1", "order"), pluginItem({ answer: { values: {} } })]) }));
+    expect(seen[seen.length - 1].interactive).toBe(false);
+    expect(seen[seen.length - 1].answer).toEqual({ values: {} });
+  });
+
+  it("submit resolves false on a refused answer (server 400) and never throws", async () => {
+    const registry = createPluginRegistry();
+    let props: WidgetProps | null = null;
+    createLq(readyStore(), registry).registerWidget("order_card", (p: WidgetProps) => ((props = p), null));
+    const { store } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    store.setState({ answer: vi.fn(async () => false) });
+    let ok: boolean | undefined;
+    await act(async () => {
+      ok = await props!.submit({ values: { bad: 1 } });
+    });
+    expect(ok).toBe(false);
+    store.setState({ answer: vi.fn(async () => Promise.reject(new Error("network"))) });
+    await act(async () => {
+      ok = await props!.submit({ values: {} });
+    });
+    expect(ok).toBe(false);
+  });
+
+  it("a plugin widget that throws while rendering falls back to the built-in Fallback", () => {
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", () => {
+      throw new Error("widget boom");
+    });
+    const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("2 x widget");
+    expect(pluginErrors().filter((c) => String(c[0]).includes('widget "order_card"'))).toHaveLength(1);
+  });
+
+  it("an unregistered plugin widget shows Pending while plugins load, then Fallback", () => {
+    const registry = createPluginRegistry();
+    registry.setLoading(true);
+    const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    expect(container.querySelector(".lq-widget-pending")!.textContent).toContain("Preparing");
+    act(() => registry.setLoading(false));
+    expect(container.querySelector(".lq-widget-fallback")).not.toBeNull();
+  });
+
+  it("safe mode renders plugin widget tool calls as the built-in Fallback", async () => {
+    history.replaceState(null, "", "/?safe=1");
+    const widgetThread = vi.fn(async (id: string) => ({
+      thread: { id, title: "Order", updated_at: "" },
+      events: [
+        { type: "TEXT_MESSAGE_START", messageId: "m1", role: "user" },
+        { type: "TEXT_MESSAGE_CONTENT", messageId: "m1", delta: "order" },
+        { type: "TEXT_MESSAGE_END", messageId: "m1" },
+        { type: "TOOL_CALL_START", toolCallId: "c1", toolCallName: "order_card" },
+        { type: "TOOL_CALL_ARGS", toolCallId: "c1", delta: '{"message":"2 x widget"}' },
+        { type: "TOOL_CALL_END", toolCallId: "c1" },
+      ],
+      last_run: null,
+    }));
+    const api = fakeApi(defaultConfig({ plugins: ["order.js"], plugin_widgets: ["order_card"], widgets: true }), { thread: widgetThread });
+    const store = createAppStore(api, { pageQuery: () => ({}) });
+    const importer = importerFor({ "order.js": (lq) => lq.registerWidget("order_card", () => h("div", { "data-testid": "card" })) });
+    const { container } = render(<App store={store} api={api} plugins={{ registry: createPluginRegistry(), importer }} />);
+    await screen.findByRole("form", { name: /message/i });
+    await act(async () => {
+      await store.getState().openThread("t1");
+    });
+    await waitFor(() => expect(container.querySelector(".lq-widget-fallback")).not.toBeNull());
+    expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("2 x widget");
+    expect(screen.queryByTestId("card")).toBeNull();
+    expect(importer).not.toHaveBeenCalled();
+  });
+});

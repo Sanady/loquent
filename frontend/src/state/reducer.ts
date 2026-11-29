@@ -5,7 +5,8 @@ export type Item =
   | { kind: "step"; name: string; status: "running" | "done" }
   | { kind: "tool"; id: string; name: string; args: string; result?: string; status: "running" | "done" }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  | { kind: "widget"; id: string; widget: "confirm" | "select" | "form"; args: any; answer?: any; argsComplete: boolean }
+  // A plugin widget (widget "plugin") also carries its tool name.
+  | { kind: "widget"; id: string; widget: "confirm" | "select" | "form" | "plugin"; tool?: string; args: any; answer?: any; argsComplete: boolean }
   | { kind: "error"; message: string; code?: string };
 
 export type RunState = "idle" | "running" | "cancelled" | "failed" | "interrupted";
@@ -37,6 +38,18 @@ const WIDGETS: Record<string, "confirm" | "select" | "form"> = {
   loquent_select: "select",
   loquent_form: "form",
 };
+
+/** The plugin widget tool names the server offers (`/api/config.plugin_widgets`). */
+let pluginWidgets: ReadonlySet<string> = new Set();
+
+/**
+ * Name the plugin widget tools: their calls become widget items (`widget: "plugin"`), drawn by
+ * the plugin that registered the tool, or the built-in Fallback when none did (safe mode, or a
+ * plugin that failed to load). The store sets this from the config before any thread loads.
+ */
+export function setPluginWidgetTools(names: readonly string[]): void {
+  pluginWidgets = new Set(names.filter((n) => !(n in WIDGETS)));
+}
 
 export function emptyView(): ThreadView {
   return { items: [], run: "idle", lastSeq: 0 };
@@ -113,7 +126,9 @@ export function applyEvent(v: ThreadView, e: AgUiEvent, seq?: number): ThreadVie
       const widget = WIDGETS[ev.toolCallName];
       const item: Item = widget
         ? { kind: "widget", id: ev.toolCallId, widget, args: "", argsComplete: false }
-        : { kind: "tool", id: ev.toolCallId, name: ev.toolCallName, args: "", status: "running" };
+        : pluginWidgets.has(ev.toolCallName)
+          ? { kind: "widget", id: ev.toolCallId, widget: "plugin", tool: ev.toolCallName, args: "", argsComplete: false }
+          : { kind: "tool", id: ev.toolCallId, name: ev.toolCallName, args: "", status: "running" };
       return { ...base, items: [...items, item] };
     }
     case "TOOL_CALL_ARGS": {

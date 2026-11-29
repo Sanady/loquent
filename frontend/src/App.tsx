@@ -8,10 +8,21 @@ import { Login } from "./components/Login";
 import { MessageList } from "./components/MessageList";
 import { ThreadList } from "./components/ThreadList";
 import { part } from "./parts";
+import { createLq, createPluginRegistry, PluginContext, readTokens, type Lq, type PluginRegistry } from "./plugins/api";
+import { loadPluginCss, loadPlugins, type Importer } from "./plugins/loader";
+import { Slot } from "./plugins/Slot";
 import { appStore, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
 import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
 import { allowedThemes, previewTheme, useSystemDark } from "./theme";
+import { ThemeContext, type ThemeState } from "./themeContext";
+
+declare global {
+  interface Window {
+    /** The plugin API, also passed to each plugin's default export. Absent in safe mode. */
+    lq?: Lq;
+  }
+}
 
 const NAV_ID = "lq-nav";
 const NARROW = "(max-width: 720px)";
@@ -159,10 +170,10 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
     <div className={layout} inert={inert}>
       {showThreads && (
         <div className="lq-nav-wrap" inert={!navOpen} {...(narrow && drawerOpen ? part("drawer") : {})}>
-          <ThreadList
-            id={NAV_ID}
-            onNavigate={() => narrow && setDrawerOpen(false)}
-            onClose={narrow ? () => setDrawerOpen(false) : undefined}
+          <Slot
+            name="sidebar"
+            Default={ThreadList}
+            props={{ id: NAV_ID, onNavigate: () => narrow && setDrawerOpen(false), onClose: narrow ? () => setDrawerOpen(false) : undefined }}
           />
         </div>
       )}
@@ -191,7 +202,7 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
             </button>
           )}
           <div className="lq-column">
-            <Composer />
+            <Slot name="composer" Default={Composer} props={{}} />
           </div>
         </div>
       </div>
@@ -199,8 +210,30 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   );
 }
 
-function Shell({ api }: { api: PrefsApi }) {
+const sameTokens = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>) => {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => a[k] === b[k]);
+};
+
+/** Load the configured plugins once per page, after the first render (never in safe mode). */
+function usePluginLoader(store: AppStore, registry: PluginRegistry, importer: Importer | undefined) {
+  const config = useApp((s) => s.config);
+  useEffect(() => {
+    if (!config || registry.started || isSafeMode()) return;
+    registry.started = true;
+    loadPluginCss(config.plugin_css ?? []);
+    const files = config.plugins ?? [];
+    if (!files.length) return;
+    const lq = createLq(store, registry);
+    window.lq = lq;
+    registry.setLoading(true);
+    void loadPlugins(files, lq, importer).finally(() => registry.setLoading(false));
+  }, [config, store, registry, importer]);
+}
+
+function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginRegistry; importer?: Importer }) {
   const store = useAppStore();
+  usePluginLoader(store, registry, importer);
   const config = useApp((s) => s.config);
   // Only a user known to be nobody (null) gets the login screen; while the user is unknown
   // (undefined, before init has asked) the boot screen shows and the cached prefs stay.
@@ -314,7 +347,22 @@ function Shell({ api }: { api: PrefsApi }) {
   const shown = useMemo(() => (cssPaused && visible?.css ? { ...visible, css: undefined } : visible), [cssPaused, visible]);
   const theme = prefsThemeId(shown, config, brand, { dark });
   // Prefs, user CSS, brand and locks (safe mode drops the prefs and user CSS; applyPrefs knows).
-  useLayoutEffect(() => applyPrefs(shown, config, brand, { dark }), [shown, config, brand, dark]);
+  // Then the result goes into ThemeContext (lq.useTheme): the scheme and tokens are read back
+  // from the page once applied, which re-renders before paint when they changed.
+  const [themeState, setThemeState] = useState<ThemeState>(() => ({ id: theme, scheme: "light", prefs: null, tokens: {} }));
+  useLayoutEffect(() => {
+    applyPrefs(shown, config, brand, { dark });
+    const root = document.documentElement;
+    const next: ThemeState = {
+      id: root.getAttribute("data-lq-theme") ?? theme,
+      scheme: root.getAttribute("data-lq-scheme") === "dark" ? "dark" : "light",
+      prefs: safe ? null : shown,
+      tokens: readTokens(root),
+    };
+    setThemeState((prev) =>
+      prev.id === next.id && prev.scheme === next.scheme && prev.prefs === next.prefs && sameTokens(prev.tokens, next.tokens) ? prev : next,
+    );
+  }, [shown, config, brand, dark, theme, safe]);
   useEffect(() => {
     if (config?.app_name) document.title = config.app_name;
   }, [config?.app_name]);
@@ -335,7 +383,7 @@ function Shell({ api }: { api: PrefsApi }) {
   } else if (!userKnown) {
     body = <div className="lq-boot" aria-busy="true" />;
   } else if (needsLogin) {
-    body = <Login />;
+    body = <Slot name="login" Default={Login} props={{}} />;
   } else {
     body = (
       <Chat
@@ -347,33 +395,45 @@ function Shell({ api }: { api: PrefsApi }) {
   }
 
   return (
-    <div className="lq-root" {...part("app")}>
-      {body}
-      {panel && canAppearance && (
-        <AppearancePanel
-          api={api}
-          config={config}
-          theme={theme}
-          brandAccent={brand?.accent}
-          preview={preview}
-          safe={safe}
-          at={panel.at}
-          nonce={panel.nonce}
-          cssPaused={cssPaused && !!visible?.css}
-          onResumeCss={resumeCss}
-          onPreview={setDraft}
-          onClose={closePanel}
-        />
-      )}
-    </div>
+    <ThemeContext.Provider value={themeState}>
+      <div className="lq-root" {...part("app")}>
+        {body}
+        {panel && canAppearance && (
+          <AppearancePanel
+            api={api}
+            config={config}
+            theme={theme}
+            brandAccent={brand?.accent}
+            preview={preview}
+            safe={safe}
+            at={panel.at}
+            nonce={panel.nonce}
+            cssPaused={cssPaused && !!visible?.css}
+            onResumeCss={resumeCss}
+            onPreview={setDraft}
+            onClose={closePanel}
+          />
+        )}
+      </div>
+    </ThemeContext.Provider>
   );
 }
 
+export interface PluginOptions {
+  /** Where plugins register (default: a new one per App). */
+  registry?: PluginRegistry;
+  /** How a plugin module is imported (default: a native dynamic import). Tests pass a fake. */
+  importer?: Importer;
+}
+
 /** `api` is the prefs API (tests pass a fake one); the store has its own. */
-export function App({ store = appStore, api = defaultApi }: { store?: AppStore; api?: PrefsApi }) {
+export function App({ store = appStore, api = defaultApi, plugins }: { store?: AppStore; api?: PrefsApi; plugins?: PluginOptions }) {
+  const [registry] = useState(() => plugins?.registry ?? createPluginRegistry());
   return (
     <StoreProvider store={store}>
-      <Shell api={api} />
+      <PluginContext.Provider value={registry}>
+        <Shell api={api} registry={registry} importer={plugins?.importer} />
+      </PluginContext.Provider>
     </StoreProvider>
   );
 }
