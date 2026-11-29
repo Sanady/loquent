@@ -332,7 +332,10 @@ describe("AppearancePanel", () => {
       shortcut();
       const dialog = await screen.findByRole("dialog", { name: "Appearance" });
       expect(userCss()).toBeNull();
-      expect(within(dialog).getByText(PAUSED)).toBeTruthy();
+      // The note sits outside the scrolling body (which opens at Reset) and describes the dialog.
+      const note = within(dialog).getByText(PAUSED);
+      expect(note.closest(".lq-ap-body")).toBeNull();
+      expect(dialog.getAttribute("aria-describedby")).toBe(note.id);
       // Pausing is a view of this page only: nothing is written or forgotten.
       expect(getPrefs()).toEqual({ css: CSS });
       expect(localStorage.getItem(PREFS_KEY)).toBe(cache);

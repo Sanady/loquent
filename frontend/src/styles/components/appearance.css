@@ -27,6 +27,19 @@
     font-size: var(--lq-text-sm);
     animation: lq-ap-in var(--lq-duration-normal) var(--lq-ease) both;
   }
+  /* Opened from the shortcut with the user's CSS paused: a note between head and body, so it
+   * shows even though the body opens scrolled to Reset. */
+  [data-lq-part~="appearance-panel"].has-paused {
+    grid-template-rows: auto auto minmax(0, 1fr) auto;
+  }
+  .lq-ap-paused {
+    margin: 0;
+    padding: var(--lq-space-2) var(--lq-space-5);
+    border-bottom: 1px solid var(--lq-border);
+    background: var(--lq-bg-subtle);
+    color: var(--lq-text-muted);
+    font-size: var(--lq-text-sm);
+  }
   @keyframes lq-ap-in {
     from {
       opacity: 0;
@@ -598,6 +611,9 @@
     }
     .lq-ap-body {
       padding: var(--lq-space-4);
+    }
+    .lq-ap-paused {
+      padding: var(--lq-space-2) var(--lq-space-4);
     }
     .lq-ap-foot {
       padding: var(--lq-space-3) var(--lq-space-4);

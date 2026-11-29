@@ -411,7 +411,10 @@ export function AppearancePanel({
     cssError: `${id}-css-error`,
     reset: `${id}-reset`,
     note: `${id}-preview-note`,
+    paused: `${id}-paused`,
   };
+  // Shown under the head, outside the scrolling body: the shortcut opens scrolled to Reset.
+  const showPaused = cssPaused && !safe;
 
   const resetSection = (
     <section ref={resetRef} className="lq-ap-section lq-ap-reset" aria-labelledby={ids.reset}>
@@ -469,7 +472,8 @@ export function AppearancePanel({
         role="dialog"
         aria-modal="true"
         aria-labelledby={ids.title}
-        className="lq-ap"
+        aria-describedby={showPaused ? ids.paused : undefined}
+        className={showPaused ? "lq-ap has-paused" : "lq-ap"}
         onKeyDown={onKeyDown}
         {...part("appearance-panel")}
       >
@@ -482,8 +486,13 @@ export function AppearancePanel({
           </button>
         </div>
 
+        {showPaused && (
+          <p id={ids.paused} className="lq-ap-paused">
+            Your custom CSS is paused while this panel is open from the shortcut.
+          </p>
+        )}
+
         <div className="lq-ap-body">
-          {cssPaused && !safe && <p className="lq-ap-note">Your custom CSS is paused while this panel is open from the shortcut.</p>}
           {safe ? (
             <p className="lq-ap-note">
               Safe mode is on, so your theme, accent, text size, density and custom CSS are off for this page. Reset clears them, or leave safe
@@ -657,7 +666,7 @@ export function AppearancePanel({
                     </button>
                   )}
                   {status.retry && (
-                    <button type="button" className="lq-btn lq-btn-sm lq-btn-quiet" onClick={() => load(true)}>
+                    <button type="button" className="lq-btn lq-btn-sm" onClick={() => load(true)}>
                       Try again
                     </button>
                   )}
