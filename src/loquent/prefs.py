@@ -539,25 +539,45 @@ def hidden_stored(stored: dict, settings: Settings) -> dict:
     """The stored keys today's settings hide from the client, to keep through a PUT.
 
     A PUT replaces the keys the client can see; it must not delete what the client was never
-    shown (Ruling Q31): a locked ``accent``, ``css`` while ``allow_user_css`` is off (with the
-    ``rules_version`` it was checked under, absent for older rows) and a ``theme`` no longer
-    in ``themes``. The values go back as stored, without re-validation: the incoming body
-    can't hold these keys (validation refuses each of them), and GET still filters them.
-    With ``allow_user_prefs`` off nothing is kept, so PUT ``{}`` still clears the row.
+    shown (Ruling Q31): a locked ``accent``, a ``theme`` no longer in ``themes``, and ``css``
+    (with the ``rules_version`` it was checked under, absent for older rows) while
+    ``allow_user_css`` is off, or when GET leaves it out because it is over today's
+    ``max_user_css_kb`` or today's rules (``RULES_VERSION``) refuse it. Such CSS is kept until
+    the client sends CSS of its own or Reset (DELETE) clears the row. The values go back as
+    stored, without re-validation: GET still filters them. With ``allow_user_prefs`` off
+    nothing is kept, so PUT ``{}`` still clears the row.
+
+    CPU-bound on large CSS (the rules scan of an older row): call it off the event loop.
     """
     if not isinstance(stored, dict) or not settings.allow_user_prefs:
         return {}
     out: dict[str, Any] = {}
     if "accent" in settings.lock_tokens and "accent" in stored:
         out["accent"] = stored["accent"]
-    if not settings.allow_user_css and "css" in stored:
-        out["css"] = stored["css"]
+    css = stored.get("css")
+    if "css" in stored and (
+        not settings.allow_user_css or _css_hidden_by_get(css, stored, settings)
+    ):
+        out["css"] = css
         if "rules_version" in stored:
             out["rules_version"] = stored["rules_version"]
     theme = stored.get("theme")
     if isinstance(theme, str) and theme != "system" and theme not in settings.themes:
         out["theme"] = theme
     return out
+
+
+def _css_hidden_by_get(css: Any, stored: dict, settings: Settings) -> bool:
+    """True for stored CSS that GET leaves out for its size or today's rules (CSS allowed)."""
+    if not isinstance(css, str) or not css:
+        return False
+    try:
+        validate_prefs(
+            {"css": css}, settings, scan_css=stored.get("rules_version") != RULES_VERSION
+        )
+    except PrefsError:
+        return True
+    return False
 
 
 def prefs_for_get(stored: dict, settings: Settings) -> dict:

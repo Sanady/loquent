@@ -576,3 +576,46 @@ async def test_put_with_prefs_disabled_keeps_nothing_hidden():
         uid = await _local_with(c, {"accent": "#e11d48", "text": "l"})
         assert (await c.put("/api/prefs", json={})).status_code == 200
         assert await c.store.get_user_prefs(uid) == {}
+
+
+async def test_put_keeps_css_over_todays_size_limit_until_reset():
+    # Stored under a larger limit; the limit was lowered since. GET hides it, so a PUT that
+    # can't see it keeps it (with its rules version); only DELETE clears it.
+    big = "a{}" + " " * 2000
+    stored = {"css": big, "rules_version": RULES_VERSION, "text": "l"}
+    async with make_client(settings=Settings(max_user_css_kb=1)) as c:
+        uid = await _local_with(c, stored)
+        assert (await c.get("/api/prefs")).json() == {"text": "l"}
+        r = await c.put("/api/prefs", json={"density": "compact"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"density": "compact"}
+        assert await c.store.get_user_prefs(uid) == {
+            "css": big,
+            "rules_version": RULES_VERSION,
+            "density": "compact",
+        }
+        # New visible CSS replaces it.
+        await c.put("/api/prefs", json={"css": "b{}"})
+        assert await c.store.get_user_prefs(uid) == {"css": "b{}", "rules_version": RULES_VERSION}
+        await _local_with(c, stored)
+        await c.delete("/api/prefs")
+        assert await c.store.get_user_prefs(uid) == {}
+
+
+async def test_put_keeps_css_todays_rules_refuse_until_reset():
+    # Accepted under older rules; today's rules refuse it, so GET hides it and PUT keeps it
+    # under its old version (a GET goes on rescanning it).
+    stored = {"css": "@layer x { a{} }", "rules_version": RULES_VERSION - 1, "theme": "midnight"}
+    async with make_client() as c:
+        uid = await _local_with(c, stored)
+        assert (await c.get("/api/prefs")).json() == {"theme": "midnight"}
+        r = await c.put("/api/prefs", json={"text": "s"})
+        assert r.status_code == 200, r.text
+        assert r.json() == {"text": "s"}
+        assert await c.store.get_user_prefs(uid) == {
+            "css": "@layer x { a{} }",
+            "rules_version": RULES_VERSION - 1,
+            "text": "s",
+        }
+        await c.delete("/api/prefs")
+        assert await c.store.get_user_prefs(uid) == {}

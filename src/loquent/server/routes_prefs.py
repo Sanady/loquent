@@ -60,9 +60,11 @@ def routes(deps: Deps) -> list[Route]:
                 headers={USER_HEADER: user.id},
             )
         # Replace what the client can see; keep what today's settings hide from it (a locked
-        # accent, CSS while user CSS is off, a theme no longer allowed: Ruling Q31). The body
-        # can't carry those keys, so the visible set always wins where both could apply.
-        hidden = hidden_stored(await store.get_user_prefs(user.id), deps.settings)
+        # accent, a theme no longer allowed, CSS while user CSS is off or that GET leaves out
+        # for its size or today's rules: Ruling Q31). The visible set wins where both apply.
+        # In the threadpool: an older row's CSS is scanned.
+        current = await store.get_user_prefs(user.id)
+        hidden = await run_in_threadpool(hidden_stored, current, deps.settings)
         stored = {**hidden, **to_stored(prefs)}  # new CSS carries RULES_VERSION
         await store.set_user_prefs(user.id, stored)
         out = await run_in_threadpool(filter_prefs, stored, deps.settings)
