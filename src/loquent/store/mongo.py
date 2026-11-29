@@ -113,7 +113,7 @@ class MongoStore:
     # user prefs
     async def get_user_prefs(self, user_id: str) -> dict:
         d = await self._db.user_prefs.find_one({"_id": user_id})
-        return d["prefs"] if d else {}
+        return (d.get("prefs") or {}) if d else {}
 
     async def set_user_prefs(self, user_id: str, prefs: dict) -> None:
         await self._db.user_prefs.replace_one(
