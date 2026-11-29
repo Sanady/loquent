@@ -1,6 +1,8 @@
 """Plugin files over HTTP, plugin widget tools in runs, and /api/config.plugins."""
 
+import asyncio
 import json
+import os
 
 import httpx
 import pytest
@@ -142,6 +144,57 @@ async def test_file_removed_after_startup_is_404(plugins_dir):
     async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
         (plugins_dir / "badge.mjs").unlink()
         assert (await c.get("/plugins/badge.mjs")).status_code == 404
+
+
+async def test_file_replaced_by_a_fifo_is_404_without_hanging(plugins_dir):
+    if not hasattr(os, "mkfifo"):
+        pytest.skip("no FIFOs here")
+    async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
+        (plugins_dir / "badge.mjs").unlink()
+        os.mkfifo(plugins_dir / "badge.mjs")
+        r = await asyncio.wait_for(c.get("/plugins/badge.mjs"), timeout=5)
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+        r = await asyncio.wait_for(c.head("/plugins/badge.mjs"), timeout=5)
+        assert r.status_code == 404
+
+
+async def test_file_swapped_for_a_symlink_after_startup_is_404(plugins_dir, tmp_path):
+    async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
+        (plugins_dir / "badge.mjs").unlink()
+        try:
+            os.symlink(tmp_path / "outside.js", plugins_dir / "badge.mjs")
+        except (OSError, NotImplementedError):
+            pytest.skip("symlinks are not available here")
+        r = await c.get("/plugins/badge.mjs")
+        assert r.status_code == 404
+        assert "outside the plugins dir" not in r.text
+
+
+async def test_open_failure_is_404_not_500(plugins_dir, monkeypatch):
+    """The file vanishing between any check and the open: a 404."""
+    from loquent.server import static
+
+    def gone(*a, **kw):
+        raise FileNotFoundError("raced away")
+
+    async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
+        monkeypatch.setattr(static.os, "open", gone)
+        r = await c.get("/plugins/order-card.js")
+        assert r.status_code == 404 and r.json() == {"error": "not_found"}
+
+
+async def test_head_and_etag_revalidation(plugins_dir):
+    async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
+        r = await c.head("/plugins/order-card.js")
+        assert r.status_code == 200 and r.content == b""
+        assert r.headers["content-length"] == str(len(JS.encode()))
+        etag = r.headers["etag"]
+        r = await c.get("/plugins/order-card.js", headers={"If-None-Match": etag})
+        assert r.status_code == 304 and r.content == b""
+        assert r.headers["cache-control"] == "no-cache"
+        (plugins_dir / "order-card.js").write_text(JS + "// v2\n")
+        r = await c.get("/plugins/order-card.js", headers={"If-None-Match": etag})
+        assert r.status_code == 200 and r.text.endswith("// v2\n")
 
 
 async def test_file_added_after_startup_is_not_served(plugins_dir):

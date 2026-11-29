@@ -32,6 +32,13 @@ def tool_entry(name="order_card", schema=None, **params):
     }
 
 
+STR = {"type": "string"}
+
+
+def obj(props, **extra):
+    return {"type": "object", "properties": props, **extra}
+
+
 def write_plugin(d, stem, tools=None, *, ext=".js", css=False):
     (d / f"{stem}{ext}").write_text("export default function setup(lq) {}\n")
     if css:
@@ -228,11 +235,10 @@ def test_tools_json_at_16kb_accepted(tmp_path):
         ([tool_entry(message=7)], "message"),
         ([tool_entry(key=["k"])], "key"),
         ([tool_entry(other="?")], "unknown key"),
-        ([tool_entry(schema={"properties": {}})], "properties"),
-        ([tool_entry(schema={"properties": {"a": {"type": "array"}}})], "type must be"),
-        ([tool_entry(schema={"properties": {"a": {"enum": [1]}}})], "enum"),
-        ([tool_entry(schema={"properties": {"a": {"type": "string"}}, "required": ["b"]})],
-         "requires fields"),
+        ([tool_entry(schema={"type": "object", "properties": {}})], "properties"),
+        ([tool_entry(schema=obj({"a": {"type": "array"}}))], "field 'a': 'type' must be"),
+        ([tool_entry(schema=obj({"a": {"enum": [1]}}))], "field 'a': 'enum'"),
+        ([tool_entry(schema={**obj({"a": STR}), "required": ["b"]})], "requires fields"),
     ],
 )  # fmt: skip
 def test_broken_tools_json_fails_startup_naming_the_file(tmp_path, tools, message):
@@ -332,3 +338,183 @@ def test_symlinked_plugins_dir_itself_is_fine(tmp_path):
     write_plugin(real, "a")
     _symlink(tmp_path / "link", real, target_is_directory=True)
     assert load_plugins(tmp_path / "link").files == ["a.js"]
+
+
+# fix round 1 (ruling Q40)
+
+
+def test_deeply_nested_json_fails_startup_naming_the_file(tmp_path):
+    write_plugin(tmp_path, "deep", "[" * 16000)
+    with pytest.raises(PluginError, match="nested too deeply") as e:
+        load_plugins(tmp_path)
+    assert "deep.tools.json" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("text", "message"),
+    [
+        ('[{"name": "a", "name": "b", "description": "d", "parameters": {}}]', "duplicate key"),
+        ("[NaN]", "NaN is not allowed"),
+        ("[Infinity]", "Infinity is not allowed"),
+    ],
+)
+def test_json_oddities_fail_startup(tmp_path, text, message):
+    write_plugin(tmp_path, "odd", text)
+    with pytest.raises(PluginError, match=message) as e:
+        load_plugins(tmp_path)
+    assert "odd.tools.json" in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("link", "target"),
+    [
+        ("alias.js", "x.tools.json"),
+        ("envlink.js", ".env"),
+        ("hidden.js", ".secret.js"),
+        ("style.js", "real.css"),
+        ("a.css", "real.js"),
+        ("a.css", "x.tools.json"),
+        ("a.css", ".env"),
+        ("a.tools.json", "real.js"),
+        ("nested.js", ".git/hook.js"),
+    ],
+)
+def test_symlink_to_a_file_that_is_not_served_as_its_kind_is_rejected(tmp_path, link, target):
+    write_plugin(tmp_path, "a")
+    write_plugin(tmp_path, "real", css=True)
+    (tmp_path / "x.tools.json").write_text("[]")
+    (tmp_path / ".env").write_text("SECRET=1")
+    (tmp_path / ".secret.js").write_text("secret")
+    (tmp_path / ".git").mkdir()
+    (tmp_path / ".git" / "hook.js").write_text("secret")
+    _symlink(tmp_path / link, tmp_path / target)
+    with pytest.raises(PluginError, match="Loquent may serve") as e:
+        load_plugins(tmp_path)
+    assert link in str(e.value)
+
+
+def test_symlinks_of_the_same_kind_are_fine(tmp_path):
+    write_plugin(tmp_path, "real", [tool_entry("real_tool")], css=True)
+    write_plugin(tmp_path, "a")
+    (tmp_path / "lib").mkdir()
+    (tmp_path / "lib" / "b.mjs").write_text("export default () => {}")
+    _symlink(tmp_path / "a.css", tmp_path / "real.css")
+    _symlink(tmp_path / "b.js", tmp_path / "lib" / "b.mjs")
+    _symlink(tmp_path / "a.tools.json", tmp_path / "real.tools.json")
+    with pytest.raises(PluginError, match="collision: real_tool"):  # loaded twice, via the link
+        load_plugins(tmp_path)
+    (tmp_path / "a.tools.json").unlink()
+    ps = load_plugins(tmp_path)
+    assert ps.files == ["a.js", "b.js", "real.js"]
+    assert ps.css == ["a.css", "real.css"]
+
+
+@pytest.mark.parametrize(
+    "name", ["loquent_order", "LOQUENT_order", "Loquent_Anything", "LOQUENT_CONFIRM"]
+)
+def test_loquent_prefix_is_reserved_in_any_case(tmp_path, name):
+    write_plugin(tmp_path, "p", [tool_entry(name)])
+    with pytest.raises(PluginError, match="reserved|collision") as e:
+        load_plugins(tmp_path)
+    assert "p.tools.json" in str(e.value)
+
+
+def test_reserved_prefix_message(tmp_path):
+    write_plugin(tmp_path, "p", [tool_entry("Loquent_Thing")])
+    with pytest.raises(PluginError, match="reserved for Loquent"):
+        load_plugins(tmp_path)
+
+
+@pytest.mark.parametrize("name", ["LOQUENT_CONFIRM", "Loquent_Form"])
+def test_collision_with_builtin_ignores_case(tmp_path, name):
+    write_plugin(tmp_path, "p", [tool_entry(name)])
+    with pytest.raises(PluginError, match=f"widget tool name collision: {name}"):
+        load_plugins(tmp_path)
+
+
+def test_collision_between_plugins_ignores_case(tmp_path):
+    write_plugin(tmp_path, "a", [tool_entry("order_card")])
+    write_plugin(tmp_path, "b", [tool_entry("Order_Card")])
+    with pytest.raises(PluginError, match="widget tool name collision: Order_Card") as e:
+        load_plugins(tmp_path)
+    assert "b.tools.json" in str(e.value)
+
+
+def test_builtins_keep_their_names():
+    assert [t.name for t in REGISTRY.tools()] == BUILTINS
+
+
+def test_strict_schema_accepts_what_the_form_renders(tmp_path):
+    schema = {
+        "type": "object",
+        "title": "Order",
+        "description": "Approve the order.",
+        "properties": {
+            "approved": {"type": "boolean", "title": "Approve?", "description": "Yes or no"},
+            "qty": {"type": "integer"},
+            "price": {"type": "number"},
+            "size": {"enum": ["s", "m"], "title": "Size"},
+            "colour": {"type": "string", "enum": ["red", "blue"]},
+            "Note-2": {"type": "string"},
+        },
+        "required": ["approved", "size"],
+    }
+    write_plugin(tmp_path, "p", [tool_entry("ok", schema=schema)])
+    reg = load_plugins(tmp_path).registry
+    reg.validate("ok", {}, {"values": {"approved": True, "size": "m", "colour": "red"}})
+    with pytest.raises(InvalidAnswer):
+        reg.validate("ok", {}, {"values": {"approved": True, "size": "m", "colour": "green"}})
+
+
+@pytest.mark.parametrize(
+    ("schema", "message"),
+    [
+        (["x"], "'schema' must be an object"),
+        ({"properties": {"a": STR}}, "'type' must be \"object\""),
+        ({"type": "array", "properties": {"a": STR}}, "'type' must be \"object\""),
+        (obj({"a": STR}, **{"$ref": "#/x"}), r"unsupported key\(s\) \['\$ref'\]"),
+        (obj({"a": STR}, additionalProperties=True), "unsupported key"),
+        (obj({"a": STR}, title=3), "'title' must be a string"),
+        (obj({"a": {"type": "string", "pattern": "^a"}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "string", "$ref": "#"}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "string", "default": "x"}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "number", "minimum": 0}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "number", "maximum": 9}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "string", "minLength": 1}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "string", "maxLength": 9}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "string", "format": "email"}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "object", "properties": {}}}), "field 'a': unsupported key"),
+        (obj({"a": {"type": "object"}}), "field 'a': 'type' must be"),
+        (obj({"a": {"type": "array"}}), "field 'a': 'type' must be"),
+        (obj({"a": {"type": ["string", "null"]}}), "field 'a': 'type' must be"),
+        (obj({"a": {}}), "field 'a': 'type' must be"),
+        (obj({"a": "string"}), "field 'a': must be an object"),
+        (obj({"a": {"type": "string", "title": 1}}), "field 'a': 'title' must be"),
+        (obj({"a": {"type": "string", "description": None}}), "field 'a': 'description'"),
+        (obj({"a": {"enum": []}}), "field 'a': 'enum'"),
+        (obj({"a": {"enum": [1, 2]}}), "field 'a': 'enum'"),
+        (obj({"a": {"enum": ["x", "x"]}}), "field 'a': 'enum'"),
+        (obj({"a": {"enum": "x"}}), "field 'a': 'enum'"),
+        (obj({"a": {"type": "number", "enum": ["1"]}}), "field 'a': an 'enum' field"),
+        (obj({"": STR}), "field '': names are"),
+        (obj({"has space": STR}), "field 'has space': names are"),
+        (obj({"1st": STR}), "field '1st': names are"),
+        (obj({"x" * 65: STR}), "names are"),
+        (obj({f"f{i}": STR for i in range(65)}), "65 fields; at most 64"),
+        (obj({"a": STR}, required="a"), "'required' must be a list"),
+        (obj({"a": STR}, required=["a", "a"]), "repeats"),
+        (obj({"a": STR}, required=["b"]), "requires fields"),
+    ],
+)
+def test_strict_schema_rejects_the_rest_naming_file_and_field(tmp_path, schema, message):
+    write_plugin(tmp_path, "strict", [tool_entry("t", schema=schema)])
+    with pytest.raises(PluginError, match=message) as e:
+        load_plugins(tmp_path)
+    assert "strict.tools.json" in str(e.value)
+    assert "tool 't'" in str(e.value)
+
+
+def test_sixty_four_fields_is_the_limit(tmp_path):
+    schema = obj({f"f{i}": STR for i in range(64)})
+    write_plugin(tmp_path, "p", [tool_entry("t", schema=schema)])
+    assert load_plugins(tmp_path).registry.is_widget("t")

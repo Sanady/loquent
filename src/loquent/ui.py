@@ -325,9 +325,14 @@ class WidgetRegistry:
     def register(self, tool: Tool, validator: Validator) -> None:
         if self._frozen:
             raise RuntimeError("this widget registry is frozen; register on a copy()")
-        if tool.name in self._entries:
+        if self.conflicts(tool.name):
             raise ValueError(f"widget tool name collision: {tool.name}")
         self._entries[tool.name] = (tool, validator)
+
+    def conflicts(self, name: str) -> bool:
+        """Whether ``name`` matches a registered tool, ignoring case."""
+        folded = name.casefold()
+        return any(n.casefold() == folded for n in self._entries)
 
     def freeze(self) -> WidgetRegistry:
         self._frozen = True

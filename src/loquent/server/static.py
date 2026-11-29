@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import html
 import logging
+import os
 import re
+import stat
 from importlib.resources import files
 from pathlib import Path
 
+from starlette.concurrency import run_in_threadpool
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
 from starlette.responses import FileResponse, HTMLResponse, PlainTextResponse, Response
@@ -25,6 +28,50 @@ _HEAD_RE = re.compile(r"<head(\s[^>]*)?>", re.IGNORECASE)
 MISSING_UI = "UI assets missing: build with `npm run build` in frontend/"
 
 log = logging.getLogger("loquent.server")
+
+# Never block on a FIFO or device; never follow a symlink swapped in after startup (the
+# recorded path is already fully resolved).
+_OPEN_FLAGS = (
+    os.O_RDONLY
+    | getattr(os, "O_NONBLOCK", 0)
+    | getattr(os, "O_NOFOLLOW", 0)
+    | getattr(os, "O_BINARY", 0)
+)
+_CHUNK = 64 * 1024
+
+
+def _read_regular(path: Path, root: Path, *, head: bool) -> tuple[bytes, os.stat_result] | None:
+    """Open ``path`` once and read it from that descriptor, if it is a regular file.
+
+    The type check and the read use the same open file, so nothing swapped in between can
+    be served; any failure is None (a 404), never an exception.
+    """
+    try:
+        # Defence in depth where O_NOFOLLOW is missing (Windows).
+        if not path.resolve(strict=True).is_relative_to(root):
+            return None
+        fd = os.open(path, _OPEN_FLAGS)
+    except (OSError, RuntimeError):
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return None
+        if head:
+            return b"", st
+        parts: list[bytes] = []
+        left = st.st_size  # what fstat saw: a file growing meanwhile is not read forever
+        while left > 0:
+            chunk = os.read(fd, min(_CHUNK, left))
+            if not chunk:
+                break
+            parts.append(chunk)
+            left -= len(chunk)
+        return b"".join(parts), st
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def warn_missing_branding(settings: Settings) -> None:
@@ -114,18 +161,21 @@ def routes(settings: Settings, plugins: PluginSet | None = None) -> list[Route]:
         target = served.get(name)
         if target is None or root is None or plugins is None:
             raise HTTPException(404)
-        try:
-            # Still a regular file inside plugins_dir (it may have changed since startup).
-            ok = target.resolve(strict=True).is_relative_to(root) and target.is_file()
-        except (OSError, RuntimeError):
-            ok = False
-        if not ok:
+        head = request.method == "HEAD"
+        got = await run_in_threadpool(_read_regular, target, root, head=head)
+        if got is None:
             raise HTTPException(404)
-        return FileResponse(
-            target,
-            media_type=plugins.media_type(name),
-            headers={"Cache-Control": "no-cache", "X-Content-Type-Options": "nosniff"},
-        )
+        content, st = got
+        headers = {
+            "Cache-Control": "no-cache",
+            "X-Content-Type-Options": "nosniff",
+            "ETag": f'"{st.st_mtime_ns:x}-{st.st_size:x}"',
+        }
+        if request.headers.get("if-none-match") == headers["ETag"]:
+            return Response(status_code=304, headers=headers)
+        if head:
+            headers["Content-Length"] = str(st.st_size)
+        return Response(content, media_type=plugins.media_type(name), headers=headers)
 
     return [
         Route("/assets/{path:path}", asset, methods=["GET", "HEAD"]),

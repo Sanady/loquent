@@ -15,7 +15,7 @@ from typing import Any
 
 from ag_ui.core import Tool
 
-from loquent.ui import REGISTRY, InvalidAnswer, WidgetRegistry, _check_schema, check_form_values
+from loquent.ui import REGISTRY, InvalidAnswer, WidgetRegistry, check_form_values
 
 log = logging.getLogger("loquent.plugins")
 
@@ -30,6 +30,18 @@ _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _ENTRY_KEYS = {"name", "description", "parameters"}
 _PARAM_KEYS = {"message", "key", "schema"}
+# Plugin tool names may not look like built-ins, now or in a later release.
+RESERVED_PREFIX = "loquent_"
+
+# The plugin answer schema: exactly what the UI's Form widget renders (frontend
+# widgets/Form.tsx: type, title, string enums) plus plain annotations. Constraint keys
+# (minimum, maxLength, pattern, ...) and defaults are refused: the form neither shows nor
+# enforces them, so a user could never tell why the server rejects an answer.
+MAX_FIELDS = 64
+_FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
+_SCHEMA_KEYS = {"type", "properties", "required", "title", "description"}
+_FIELD_KEYS = {"type", "title", "description", "enum"}
+_FIELD_TYPES = ("string", "number", "integer", "boolean")
 
 
 class PluginError(ValueError):
@@ -49,14 +61,95 @@ class PluginSet:
         return MEDIA_TYPES[Path(name).suffix]
 
 
-def _resolve_inside(path: Path, root: Path) -> Path:
+_KINDS = {
+    "script": (SCRIPT_SUFFIXES, "a .js or .mjs file"),
+    "css": ((".css",), "a .css file"),
+    "tools": ((TOOLS_SUFFIX,), "a .tools.json file"),
+}
+
+
+def _resolve_inside(path: Path, root: Path, kind: str) -> Path:
+    """``path`` resolved; it, or what it links to, must be a file of the same ``kind``.
+
+    So a link can never expose something that would not be served under its own name: a
+    file outside plugins_dir, a hidden file, a .tools.json or a file of another type.
+    """
     try:
         target = path.resolve(strict=True)
     except (OSError, RuntimeError) as e:  # dangling or looping symlink
         raise PluginError(f"{path}: cannot be resolved ({e})") from None
     if not target.is_relative_to(root):
         raise PluginError(f"{path}: resolves to {target}, outside plugins_dir {root}")
+    suffixes, what = _KINDS[kind]
+    name = target.name
+    hidden = any(part.startswith(".") for part in target.relative_to(root).parts)
+    is_tools = name.endswith(TOOLS_SUFFIX)
+    if (
+        hidden
+        or not _FILE_NAME.fullmatch(name)
+        or not name.endswith(suffixes)
+        or (is_tools and kind != "tools")
+    ):
+        raise PluginError(f"{path}: links to {target}, which is not {what} Loquent may serve")
     return target
+
+
+def _check_plugin_schema(where: str, schema: Any) -> None:
+    """Raise PluginError unless ``schema`` is in the strict plugin subset (see above)."""
+    if not isinstance(schema, dict):
+        raise PluginError(f"{where}: 'schema' must be an object")
+    unknown = sorted(set(schema) - _SCHEMA_KEYS)
+    if unknown:
+        raise PluginError(
+            f"{where}: schema: unsupported key(s) {unknown}; allowed: {sorted(_SCHEMA_KEYS)}"
+        )
+    if schema.get("type") != "object":
+        raise PluginError(f"{where}: schema: 'type' must be \"object\"")
+    for key in ("title", "description"):
+        if key in schema and not isinstance(schema[key], str):
+            raise PluginError(f"{where}: schema: {key!r} must be a string")
+    props = schema.get("properties")
+    if not isinstance(props, dict) or not props:
+        raise PluginError(f"{where}: schema needs a non-empty 'properties' object")
+    if len(props) > MAX_FIELDS:
+        raise PluginError(f"{where}: schema has {len(props)} fields; at most {MAX_FIELDS}")
+    for name, spec in props.items():
+        field_where = f"{where}: field {name!r}"
+        if not _FIELD_NAME.fullmatch(name):
+            raise PluginError(f"{field_where}: names are 1-64 letters, digits, '_' or '-'")
+        if not isinstance(spec, dict):
+            raise PluginError(f"{field_where}: must be an object")
+        unknown = sorted(set(spec) - _FIELD_KEYS)
+        if unknown:
+            raise PluginError(
+                f"{field_where}: unsupported key(s) {unknown}; allowed: {sorted(_FIELD_KEYS)}"
+            )
+        for key in ("title", "description"):
+            if key in spec and not isinstance(spec[key], str):
+                raise PluginError(f"{field_where}: {key!r} must be a string")
+        if "enum" in spec:
+            enum = spec["enum"]
+            if (
+                not isinstance(enum, list)
+                or not enum
+                or not all(isinstance(e, str) for e in enum)
+                or len(set(enum)) != len(enum)
+            ):
+                raise PluginError(
+                    f"{field_where}: 'enum' must be a non-empty list of unique strings"
+                )
+            if spec.get("type", "string") != "string":
+                raise PluginError(f"{field_where}: an 'enum' field has type \"string\"")
+        elif spec.get("type") not in _FIELD_TYPES:
+            raise PluginError(f"{field_where}: 'type' must be one of {list(_FIELD_TYPES)}")
+    required = schema.get("required", [])
+    if not isinstance(required, list) or not all(isinstance(r, str) for r in required):
+        raise PluginError(f"{where}: schema 'required' must be a list of field names")
+    if len(set(required)) != len(required):
+        raise PluginError(f"{where}: schema 'required' repeats a field")
+    missing = [r for r in required if r not in props]
+    if missing:
+        raise PluginError(f"{where}: schema requires fields not in 'properties': {missing}")
 
 
 def _tool(path: Path, i: int, entry: Any) -> tuple[Tool, dict]:
@@ -82,10 +175,7 @@ def _tool(path: Path, i: int, entry: Any) -> tuple[Tool, dict]:
     if "schema" not in params:
         raise PluginError(f"{where}: parameters need a 'schema' (the answer's form schema)")
     schema = params["schema"]
-    try:
-        _check_schema(schema)
-    except ValueError as e:
-        raise PluginError(f"{where}: {e}") from None
+    _check_plugin_schema(where, schema)
     arg_props: dict[str, dict] = {}
     for arg in ("message", "key"):
         doc = params.get(arg)
@@ -110,23 +200,46 @@ def _form_validator(schema: dict):
     return validate
 
 
+def _no_constants(value: str) -> Any:
+    raise ValueError(f"{value} is not allowed")
+
+
+def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
+    out: dict = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
 def _load_tools(path: Path, target: Path, registry: WidgetRegistry) -> None:
     """Register the tools of ``path`` (read from its resolved ``target``)."""
     size = target.stat().st_size
     if size > MAX_TOOLS_JSON_BYTES:
         raise PluginError(f"{path}: {size} bytes is over the 16 KB limit for widget tools")
     try:
-        data = json.loads(target.read_bytes().decode("utf-8"))
+        data = json.loads(
+            target.read_bytes().decode("utf-8"),
+            parse_constant=_no_constants,  # NaN, Infinity, -Infinity
+            object_pairs_hook=_no_duplicate_keys,
+        )
+    except RecursionError:
+        raise PluginError(f"{path}: invalid JSON (nested too deeply)") from None
     except (UnicodeDecodeError, ValueError) as e:
         raise PluginError(f"{path}: invalid JSON ({e})") from None
     if not isinstance(data, list):
         raise PluginError(f"{path}: must be a list of widget tools")
     for i, entry in enumerate(data):
         tool, schema = _tool(path, i, entry)
-        try:
-            registry.register(tool, _form_validator(schema))
-        except ValueError as e:
-            raise PluginError(f"{path}: {e}") from None
+        if registry.conflicts(tool.name):  # case-insensitive
+            raise PluginError(f"{path}: widget tool name collision: {tool.name}")
+        if tool.name.lower().startswith(RESERVED_PREFIX):
+            raise PluginError(
+                f"{path}: tool {tool.name!r}: names starting with {RESERVED_PREFIX!r} "
+                "(in any case) are reserved for Loquent's own widgets"
+            )
+        registry.register(tool, _form_validator(schema))
 
 
 def load_plugins(plugins_dir: Path | None) -> PluginSet:
@@ -148,7 +261,7 @@ def load_plugins(plugins_dir: Path | None) -> PluginSet:
     for name in sorted(entries):
         if not name.endswith(SCRIPT_SUFFIXES):
             continue
-        target = _resolve_inside(entries[name], root)
+        target = _resolve_inside(entries[name], root, "script")
         if not target.is_file():
             log.warning("ignoring plugin %s: not a regular file", entries[name])
             continue
@@ -159,13 +272,13 @@ def load_plugins(plugins_dir: Path | None) -> PluginSet:
     for stem in sorted({Path(name).stem for name in files}):
         sheet = entries.get(f"{stem}.css")
         if sheet is not None:
-            target = _resolve_inside(sheet, root)
+            target = _resolve_inside(sheet, root, "css")
             if target.is_file():
                 css.append(sheet.name)
                 paths[sheet.name] = target
         tools = entries.get(f"{stem}{TOOLS_SUFFIX}")
         if tools is not None:
-            target = _resolve_inside(tools, root)
+            target = _resolve_inside(tools, root, "tools")
             if target.is_file():
                 _load_tools(tools, target, registry)  # read once, never served
 
