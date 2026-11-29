@@ -1,4 +1,5 @@
 import type { AgUiEvent, Attachment } from "../state/reducer";
+import type { Density, TextSize, ThemePref } from "../theme";
 import type { ColorToken, ThemeId } from "../themes";
 import { parseSSE } from "./sse";
 
@@ -6,8 +7,10 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     public code: string,
+    /** The detail some errors carry, e.g. `invalid_prefs` -> `css_too_large`. */
+    public reason?: string,
   ) {
-    super(`${status} ${code}`);
+    super(reason ? `${status} ${code} (${reason})` : `${status} ${code}`);
     this.name = "ApiError";
   }
 }
@@ -31,6 +34,14 @@ export interface AppConfig {
   /** Color tokens users may not change (a locked token also locks its derived tokens). */
   lock_tokens: ColorToken[];
   max_user_css_kb: number;
+}
+/** A user's appearance prefs (GET/PUT api/prefs). Every key is optional: unset is the default. */
+export interface Prefs {
+  theme?: ThemePref;
+  accent?: string;
+  text?: TextSize;
+  density?: Density;
+  css?: string;
 }
 export interface User {
   id?: string;
@@ -70,6 +81,28 @@ let csrf = "";
 /** The CSRF header value. The server only needs the header present in auth "none" (no token). */
 const csrfHeader = () => csrf || "1";
 
+/** The response header naming whose prefs a GET/PUT api/prefs answer holds. */
+export const USER_HEADER = "X-Loquent-User";
+
+/** Prefs, with the user the server says they belong to (null when it didn't say). */
+export interface OwnedPrefs {
+  prefs: Prefs;
+  user: string | null;
+}
+
+async function prefsRequest(method: "GET" | "PUT" | "DELETE", body?: Prefs): Promise<OwnedPrefs> {
+  const headers: Record<string, string> = {};
+  const init: RequestInit = { method, headers };
+  if (method !== "GET") headers["X-Loquent-CSRF"] = csrfHeader();
+  if (body !== undefined) {
+    headers["Content-Type"] = "application/json";
+    init.body = JSON.stringify(body);
+  }
+  const res = await fetch("api/prefs", init);
+  if (!res.ok) throw await toError(res);
+  return { prefs: (await res.json()) as Prefs, user: res.headers.get(USER_HEADER) };
+}
+
 async function request<T>(method: string, path: string, body?: unknown): Promise<T> {
   const headers: Record<string, string> = {};
   if (method !== "GET") headers["X-Loquent-CSRF"] = csrfHeader();
@@ -86,13 +119,15 @@ async function request<T>(method: string, path: string, body?: unknown): Promise
 
 async function toError(res: Response): Promise<ApiError> {
   let code = "http_error";
+  let reason: string | undefined;
   try {
     const j = await res.json();
     if (j && typeof j.error === "string") code = j.error;
+    if (j && typeof j.reason === "string") reason = j.reason;
   } catch {
     /* non-JSON error body */
   }
-  return new ApiError(res.status, code);
+  return new ApiError(res.status, code, reason);
 }
 
 const enc = encodeURIComponent;
@@ -126,6 +161,12 @@ export const api = {
     return (await res.json()) as Attachment;
   },
   fileUrl: (id: string) => request<{ url: string }>("GET", `api/files/${enc(id)}/url`),
+  /** The signed-in user's prefs, filtered by the current settings, and whose they are. */
+  getPrefs: () => prefsRequest("GET"),
+  /** Replace the prefs (`{}` clears them). A 400 has code `invalid_prefs` and a `reason`. */
+  putPrefs: (prefs: Prefs) => prefsRequest("PUT", prefs),
+  /** Reset: clear the stored prefs. Not rate-limited, so recovery always works. */
+  deletePrefs: () => prefsRequest("DELETE"),
 
   /** Start a run; yields live SSE events. Throws ApiError on non-2xx. */
   async *startRun(body: RunBody, signal?: AbortSignal): AsyncIterable<StreamedEvent> {

@@ -24,12 +24,23 @@ import "./styles/components/activity.css";
 import "./styles/components/widget.css";
 import "./styles/components/error.css";
 import "./styles/components/attachment.css";
+import "./styles/components/appearance.css";
 // KaTeX's CSS is functional (math layout and fonts), so it stays as shipped.
 import "katex/dist/katex.min.css";
 import { App } from "./App";
+import { api } from "./api/client";
+import { bootPrefs, watchPrefs } from "./state/appearance";
+
+// First paint: the cached prefs and user CSS, before React renders, when the cache names its
+// user (skipped with ?safe=1). The config and user aren't known yet: the cached gates stand in,
+// and once the user is known (App) prefs owned by anyone else are dropped and the server's
+// win. watchPrefs refetches whenever the page is shown again.
+bootPrefs();
 
 createRoot(document.getElementById("root")!).render(
   <StrictMode>
     <App />
   </StrictMode>,
 );
+
+watchPrefs(api);

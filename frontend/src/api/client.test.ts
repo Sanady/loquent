@@ -54,6 +54,33 @@ describe("api client", () => {
     expect(headersOf(3)["X-Loquent-CSRF"]).toBe("1");
   });
 
+  it("prefs: GET and PUT relative to the base path, PUT with csrf and JSON, errors keep the reason", async () => {
+    fetchMock.mockResolvedValueOnce(json({ user: { id: "u" }, csrf: "tok" }));
+    await api.login("a", "b");
+    fetchMock.mockResolvedValueOnce(new Response(JSON.stringify({ text: "l" }), { status: 200, headers: { "X-Loquent-User": "u1" } }));
+    expect(await api.getPrefs()).toEqual({ prefs: { text: "l" }, user: "u1" });
+    expect(fetchMock.mock.calls[1][0]).toBe("api/prefs");
+    expect(fetchMock.mock.calls[1][1].method).toBe("GET");
+    expect(headersOf(1)["X-Loquent-CSRF"]).toBeUndefined();
+    fetchMock.mockResolvedValueOnce(json({ density: "compact" }));
+    expect(await api.putPrefs({ density: "compact" })).toEqual({ prefs: { density: "compact" }, user: null });
+    expect(fetchMock.mock.calls[2][0]).toBe("api/prefs");
+    expect(fetchMock.mock.calls[2][1].method).toBe("PUT");
+    expect(headersOf(2)["X-Loquent-CSRF"]).toBe("tok");
+    expect(headersOf(2)["Content-Type"]).toBe("application/json");
+    expect(JSON.parse(fetchMock.mock.calls[2][1].body)).toEqual({ density: "compact" });
+    fetchMock.mockResolvedValueOnce(new Response("{}", { status: 200, headers: { "X-Loquent-User": "u1" } }));
+    expect(await api.deletePrefs()).toEqual({ prefs: {}, user: "u1" });
+    expect(fetchMock.mock.calls[3][0]).toBe("api/prefs");
+    expect(fetchMock.mock.calls[3][1].method).toBe("DELETE");
+    expect(headersOf(3)["X-Loquent-CSRF"]).toBe("tok");
+    expect(fetchMock.mock.calls[3][1].body).toBeUndefined();
+    fetchMock.mockResolvedValueOnce(json({ error: "invalid_prefs", reason: "css_too_large" }, 400));
+    const err = await api.putPrefs({ css: "x" }).catch((e) => e);
+    expect(err).toBeInstanceOf(ApiError);
+    expect([err.status, err.code, err.reason]).toEqual([400, "invalid_prefs", "css_too_large"]);
+  });
+
   it("upload posts FormData without a manual content type", async () => {
     fetchMock.mockResolvedValueOnce(json({ id: "f", name: "a.txt", content_type: "text/plain", size: 1 }));
     const out = await api.upload(new File(["x"], "a.txt", { type: "text/plain" }));

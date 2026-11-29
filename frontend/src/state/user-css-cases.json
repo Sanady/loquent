@@ -1,0 +1,173 @@
+{
+  "_comment": "User CSS the server refuses (css_forbidden) and the client refuses to apply, and CSS both accept. Read by tests/test_prefs.py and src/state/appearance.test.ts. Forbidden: </style, a NUL, and @import/@layer/@property as ANY tokenizer variant reads them (CSS Syntax 3, unicode-range, narrow non-ASCII idents). `variants`: the [unicode_range, narrow] tokenizer variants each side runs for that input (identical variants are collapsed).",
+  "forbidden": [
+    "@import url(evil.css);",
+    "@import 'x.css' layer(lq.lock);",
+    "@IMPORT url(x.css);",
+    "@layer lq.lock { :root { --lq-accent: red !important } }",
+    "@layer lq.lock;",
+    "@Layer lq.lock { }",
+    "a { color: red } @layer x { b { color: blue } }",
+    ".x { @layer lq.lock { --lq-accent: red !important } }",
+    "@\\69mport url(x.css);",
+    "@\\69 mport url(x.css);",
+    "@\\000069mport url(x.css);",
+    "@\\49MPORT url(x.css);",
+    "@im\\port url(x.css);",
+    "@\\6c\\61\\79\\65\\72  lq.lock { }",
+    "@l\\61yer lq.lock { }",
+    "@import/**/url(x.css);",
+    "/* a */@import url(x.css);/* b */",
+    "a{content:\"/*\"} @layer lq.lock {} b{content:\"*/\"}",
+    "a{content:'/*'} @layer lq.lock {} b{content:'*/'}",
+    "a{b:url(/*)} @layer lq.lock {} c{d:url(*/)}",
+    "a{b:URL(/*)} @layer lq.lock {} c{d:url(*/)}",
+    "a{b:\\75 rl(/*)} @layer lq.lock {} c{d:url(*/)}",
+    "a{content:\"\\\"/*\"} @layer lq.lock {} b{content:\"*/\"}",
+    "a { color: red }</style><script>alert(1)</script>",
+    "a { content: '</STYLE' }",
+    "a{content:\"/*\n} @layer lq.lock {} b{c:\"*/\"}",
+    "a{b:u+1url(/*)} @layer lq.lock{:root{--lq-accent:red!important}} c{d:url(*/)}",
+    "a{b:U+1?url(/*)} @layer lq.lock{} c{d:url(*/)}",
+    "a{b:x url(/*)} @layer lq.lock{} c{d:url(*/)}",
+    "a{b:x×url(/*)} @import url(x.css); c{d:url(*/)}",
+    "a{content:\"/*\r\n} @layer lq.lock {} b{c:\"*/\"}",
+    "a{content:\"/*\r} @layer lq.lock {} b{c:\"*/\"}",
+    "a{content:\"/*\f} @layer lq.lock {} b{c:\"*/\"}",
+    "@lay\u0000er lq.lock { }",
+    "a { color: red }\u0000",
+    "@media (min-width: 1px) { @layer lq.lock { :root { --lq-accent: red !important } } }",
+    "a{b:url( ( /*)} @layer lq.lock{} c{d:url(*/)}",
+    "@property --lq-accent { syntax: 'red'; inherits: true; initial-value: red }",
+    "@PROPERTY --lq-bg { syntax: '<length>'; inherits: true; initial-value: 0px }",
+    "@\\70roperty --lq-accent { syntax: '*'; inherits: true }",
+    "a { color: red } @property --x { syntax: '*'; inherits: false }"
+  ],
+  "allowed": [
+    "",
+    "body { letter-spacing: .01em }",
+    "/* @import url(x.css); */ a { color: red }",
+    "/* @layer lq.lock { } */",
+    "a::before { content: \"@import url(x.css)\" }",
+    "a::before { content: '@layer lq.lock' }",
+    "a { background: url(@import.png) }",
+    "a { background: url(\"/a@layer.png\") }",
+    "@media (min-width: 600px) { a { color: red } }",
+    "@supports (display: grid) { a { display: grid } }",
+    "@font-face { font-family: X; src: url(x.woff2) }",
+    "@keyframes layer { from { opacity: 0 } }",
+    "[data-lq-part~=\"header\"] { display: none }",
+    "a { --layer: 1; --import: 2 }",
+    ".\\@layer { color: red }",
+    "a { width: 1url(x) }",
+    "@importx url(x.css);",
+    "@layers { }",
+    "@-webkit-import x;",
+    "@l\\ayer lq.lock { }",
+    "a { color: red } /* @import url(x.css);",
+    "@\\6c\\61\\79\\65\\72 lq.lock { }",
+    "@/**/import url(x.css);",
+    "@\\0import url(x.css);",
+    "a { b: url( ( }",
+    "@property-x { }",
+    "a::before { content: \"@property --x\" }",
+    "@font-face { font-family: X; src: url(x.woff2); unicode-range: U+0025-00FF, u+4?? }",
+    "a { content: \"é 中\" }",
+    "\\40 import url(x.css);",
+    "a\\40layer{}",
+    "\\@import x;"
+  ],
+  "variants": [
+    {
+      "css": "@media x {}",
+      "variants": [
+        [
+          false,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "a { color: red }",
+      "variants": [
+        [
+          false,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "@media x {} u+1",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "@media x {} U+1",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ]
+      ]
+    },
+    {
+      "css": "@media é {}",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          false,
+          true
+        ]
+      ]
+    },
+    {
+      "css": "@x é u+1",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          true,
+          false
+        ],
+        [
+          false,
+          true
+        ],
+        [
+          true,
+          true
+        ]
+      ]
+    },
+    {
+      "css": "@x 😀",
+      "variants": [
+        [
+          false,
+          false
+        ],
+        [
+          false,
+          true
+        ]
+      ]
+    }
+  ]
+}

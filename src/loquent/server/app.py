@@ -20,7 +20,15 @@ from loquent.files import FileStore
 from loquent.settings import Settings
 from loquent.store.base import Store
 
-from . import routes_auth, routes_files, routes_meta, routes_runs, routes_threads, static
+from . import (
+    routes_auth,
+    routes_files,
+    routes_meta,
+    routes_prefs,
+    routes_runs,
+    routes_threads,
+    static,
+)
 from .deps import (
     CSRF_HEADER,
     ApiError,
@@ -71,6 +79,7 @@ def create_app(
         *routes_auth.routes(deps),
         *routes_threads.routes(deps),
         *routes_runs.routes(deps),
+        *routes_prefs.routes(deps),
     ]
     if file_store is not None:
         routes.extend(routes_files.routes(deps))  # without a store: 404 not_found
@@ -85,8 +94,9 @@ def create_app(
                 CORSMiddleware,
                 allow_origins=list(settings.cors_origins),
                 allow_credentials=True,
-                allow_methods=["GET", "POST", "PATCH", "DELETE"],
+                allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE"],
                 allow_headers=["Content-Type", CSRF_HEADER],
+                expose_headers=[routes_prefs.USER_HEADER],
             )
         )
 

@@ -186,6 +186,14 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   from `surface-raised` into `surface`.
 - **Composer.** A single `surface` card holding pending files, the textarea and the attach and
   send buttons. It gains an accent focus halo while the textarea is focused.
+- **Appearance panel.** A modal sheet from the right edge (full width on narrow screens) on
+  `surface` with `--lq-shadow-3`, over the `scrim`. Each theme card holds a tiny chat window
+  (sidebar, user bubble, reply lines, composer and send button) drawn with that theme's own
+  tokens, so the cards stay true whatever theme the page is in; "System" shows its light and
+  dark pair split on a diagonal. The chosen card takes the `accent` border and `accent-soft`
+  wash; accent swatches are rings in `text` colour; text size and density are segmented
+  controls whose chosen segment carries an `accent` border; custom CSS is a `code-bg`
+  monospace editor with a byte counter.
 - **Motion.** `--lq-duration-fast` 120ms and `--lq-duration-normal` 200ms on
   `cubic-bezier(0.2, 0, 0, 1)`; both drop to 0 under `prefers-reduced-motion: reduce`.
 
@@ -327,16 +335,100 @@ layer** regardless of selector specificity: a plain `[data-lq-part~="composer"] 
 enough, and so is `:root { --lq-accent: ... }`. The full precedence, strongest first:
 
 1. `lq.lock`: `lock_tokens`, written at runtime into `<style id="lq-lock">` as `!important`
-   rules on `:root` and every element below it. `!important` reverses layer order, so the
+   rules on `:root`, every element below it and their `::before`, `::after`, `::marker` and
+   `::placeholder`. `!important` reverses layer order, so the
    first layer's `!important` beats every later layer and all unlayered CSS, `!important` or
    not. A locked token (and the tokens derived from it) keeps its brand or theme value.
 2. Unlayered developer and user CSS.
 3. `lq.utilities`.
-4. `lq.prefs`: the user's appearance prefs (reserved; the Appearance panel is coming).
+4. `lq.prefs`: the user's appearance prefs (the accent family), written at runtime into
+   `<style id="lq-prefs">`.
 5. `lq.brand`: the `theme` brand keys, written at runtime into `<style id="lq-brand">` as
    `:root` rules.
 6. `lq.themes`: the four theme palettes.
 7. `lq.components`, `lq.base` (scale tokens), `lq.reset`.
+
+### User CSS and what locks hold
+
+A chat user's own stylesheet (`allow_user_css`, at most `max_user_css_kb`) only ever affects
+their own page. It is applied as the text of `<style id="lq-user-css">`, the last element of
+`<body>`, after your `branding/custom.css`, so on equal specificity the user's rule wins on
+their screen. `?safe=1` skips the user's prefs and CSS for that page load (your brand, locks
+and `custom.css` still apply).
+
+The server refuses, and the UI never applies, user CSS that contains:
+
+- `@import` or `@layer`, which could put rules into the `lq.lock` layer;
+- `@property`, which could register a locked token with a syntax its locked value fails, so
+  the token falls back to the user's `initial-value`;
+- `</style`, or a NUL character.
+
+The check reads the CSS as a browser does (escapes such as `@\69mport` count, comments and
+strings don't), so a commented-out `@import` is fine.
+
+**What the CSP still lets user CSS do.** The page's Content-Security-Policy
+(`default-src 'self'`, `img-src 'self' data: blob:`) blocks every off-site request, so user CSS
+can't load from, or leak anything to, another origin. A `url()` can still make a same-origin
+`GET`, which carries the user's own cookies (Loquent's `GET` routes never change state), and
+show `data:` images.
+
+**Stored CSS that stops passing is hidden, not deleted.** Lowering `max_user_css_kb`, or an
+upgrade that tightens the rules above (it bumps `RULES_VERSION` in `loquent.prefs`), stops
+serving stored CSS that no longer passes. It stays stored, and a `PUT` that can't see it keeps
+it, until the user saves new CSS or resets (`DELETE`). The server records the rules version
+each stylesheet was checked under, so a `GET` skips the scan for CSS already checked under the
+current rules; CSS checked under an older version is scanned on every `GET` until the user's
+next save rewrites it (a `GET` never writes). That scan is bounded by `max_user_css_kb` and
+runs off the event loop.
+
+**Locks bind the token, not the visuals.** `lock_tokens` guarantees that `--lq-accent` (and
+the tokens derived from it) keeps your value on every element and its `::before`, `::after`,
+`::marker` and `::placeholder`. Other pseudo-elements (`::selection`, `::first-line`,
+`::backdrop`, ...) and the inside of a plugin web component's `::part()` are not covered. User
+CSS can also still restyle a part directly, for example `[data-lq-part~="composer"] button { background: hotpink }`. Use locks
+to keep brand tokens consistent, not as a way to stop users changing how their own page
+looks.
+
+### The Appearance panel and recovery
+
+Chat users change their own look from the **Appearance** button in `header-actions`, which
+opens the `appearance-panel` part: theme (System first, then the allowed `themes`), accent
+(hidden when `accent` is locked), text size (`data-lq-text`), density (`data-lq-density`),
+custom CSS (hidden when `allow_user_css` is off) and Reset. With `allow_user_prefs` off the
+button and the panel are not rendered.
+
+- **Draft, preview, Save.** Every change previews on the page at once (custom CSS 300 ms after
+  typing stops) and is stored only on Save. Closing the panel without saving returns to the
+  saved prefs; Escape or a scrim click with unsaved changes first asks "Discard unsaved
+  changes?" inside the panel (Cancel and × close at once).
+- **Where prefs land.** Theme, text size and density are the root attributes above; the
+  accent family is written into `<style id="lq-prefs">` (`@layer lq.prefs`); user CSS is the
+  text of `<style id="lq-user-css">`, the last element of `<body>`.
+- **The theme cards** put `data-lq-theme` on each thumbnail. Every theme's tokens are scoped
+  to `[data-lq-theme="<id>"]`, not `:root`, so any element can carry one; that is also how
+  your CSS can render a themed island. The thumbnails show the stock themes (the brand layer
+  is written to `:root`); the page previews the brand-adjusted result.
+- **A `?theme=` preview** disables the theme cards ("Previewing *Theme* from the link"); the
+  other sections still work.
+- **Recovery.** **Ctrl+Shift+.** (**Cmd+Shift+.** on a Mac, matched by key position so any
+  layout works) opens the panel scrolled to Reset from anywhere, even when user CSS hides the
+  header. Opened that way (and in safe mode) the user CSS is paused while the panel is open,
+  with the note "Your custom CSS is paused while this panel is open from the shortcut.", so CSS
+  that blanks the page or hides `appearance-panel` can't hide Reset. It resumes on close, or
+  once the user edits the CSS; nothing stored changes. `?safe=1` skips the user's prefs and CSS for one page load and shows a banner, "Safe
+  mode: your custom appearance is off for this page", with **Reset appearance**.
+- **First paint.** Before React renders, the last prefs this browser cached (with the
+  settings seen then) are applied, so a returning user doesn't see the stock look flash. That
+  happens before the signed-in user is known: the boot screen, and the "Can't reach the
+  server" screen when the config can't load, show the cached prefs of whoever last used this
+  browser. The chat and the login screen never do: once the user is known, prefs cached for
+  anyone else are dropped in the same render, and the server's copy wins.
+- **API.** `GET /api/prefs`, `PUT /api/prefs` (replaces the keys the user can see, keeps
+  stored ones the settings hide, such as a locked accent or CSS over today's size limit) and `DELETE /api/prefs` (Reset,
+  never rate-limited). The panel maps the server's refusal reasons (`css_too_large`,
+  `css_forbidden`, `theme_not_allowed`, `prefs_disabled`, `accent_invalid`, `accent_locked`,
+  `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
+  before sending.
 
 ### Internal variables are not API
 
@@ -405,7 +497,7 @@ a future major release. Setting an old name changes nothing: set the new token.
 - **Markup.** Elements carry `data-lq-part` and `data-lq-state`; target those. The `lq-*`
   class names are internal and changed throughout. `.lq-root[data-mode]` is gone: scope dark
   rules with `[data-lq-scheme="dark"]` on `<html>`.
-- **Light/dark toggle.** Replaced by theme selection. The `lq-color-mode` localStorage key is
+- **Light/dark toggle.** Replaced by theme selection in the Appearance panel. The `lq-color-mode` localStorage key is
   no longer read. `system` follows the device, or the brand background's scheme when
   `theme.background` is set.
 - **Brand background.** It used to hide the toggle and force its scheme. Now it keeps the

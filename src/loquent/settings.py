@@ -12,6 +12,8 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 # Copies of THEMES and COLOR_TOKENS in frontend/src/themes.ts (tests/test_settings.py keeps
 # them in sync).
 THEME_IDS = ("graphite", "graphite-dark", "editorial", "midnight")
+# A theme choice: one of THEME_IDS, or "system" (the light/dark pair among the allowed themes).
+ThemeName = Literal["system", "graphite", "graphite-dark", "editorial", "midnight"]
 COLOR_TOKENS = (
     "bg",
     "bg-subtle",
@@ -81,14 +83,14 @@ class Settings(BaseSettings):
     hide: list[Literal["thread_list"]] = []
 
     # themes and user appearance
-    default_theme: Literal["system", "graphite", "graphite-dark", "editorial", "midnight"] = (
-        "system"
-    )
+    default_theme: ThemeName = "system"
     themes: list[str] = list(THEME_IDS)
     allow_user_css: bool = True
     allow_user_prefs: bool = True
     lock_tokens: list[str] = []
-    max_user_css_kb: int = Field(default=64, gt=0)
+    # Capped well below the 1 MiB JSON body limit, so an oversized stylesheet gets the
+    # css_too_large reason rather than a bare invalid_input.
+    max_user_css_kb: int = Field(default=64, gt=0, le=512)
 
     # agent
     widgets: bool = True  # advertise the widget tools to the agent

@@ -1,4 +1,6 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { api as defaultApi } from "./api/client";
+import { AppearancePanel, SafeModeBanner, type PanelSection } from "./components/AppearancePanel";
 import { Composer } from "./components/Composer";
 import { Header } from "./components/Header";
 import { IconArrowDown, IconX } from "./components/icons";
@@ -8,8 +10,8 @@ import { ThreadList } from "./components/ThreadList";
 import { part } from "./parts";
 import { appStore, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
-import { allowedThemes, applyAppearance, effectiveThemeId, previewTheme, useSystemDark, type ThemePref } from "./theme";
-import type { ThemeId } from "./themes";
+import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
+import { allowedThemes, previewTheme, useSystemDark } from "./theme";
 
 const NAV_ID = "lq-nav";
 const NARROW = "(max-width: 720px)";
@@ -59,7 +61,19 @@ function Notice() {
   );
 }
 
-function Chat({ theme, onCycleTheme }: { theme: ThemeId; onCycleTheme: (() => void) | null }) {
+/** True for the Appearance shortcut, Ctrl/Cmd+Shift+. : the physical key (e.code), so it works on any layout. */
+export function isAppearanceShortcut(e: KeyboardEvent): boolean {
+  return e.code === "Period" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey;
+}
+
+interface AppearanceButton {
+  ref: RefObject<HTMLButtonElement | null>;
+  open: boolean;
+  /** null: no Appearance button (allow_user_prefs off). */
+  onOpen: (() => void) | null;
+}
+
+function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton; inert: boolean; safeBanner: ReactNode }) {
   const store = useAppStore();
   const showThreads = useApp((s) => !(s.config?.hide ?? []).includes("thread_list"));
   const items = useApp((s) => s.view.items);
@@ -131,7 +145,8 @@ function Chat({ theme, onCycleTheme }: { theme: ThemeId; onCycleTheme: (() => vo
     }
     wasModal.current = true;
     document.querySelector<HTMLElement>(`#${NAV_ID} button`)?.focus();
-    const onKey = (e: KeyboardEvent) => e.key === "Escape" && setDrawerOpen(false);
+    // An Escape something else already handled (the Appearance panel) leaves the drawer open.
+    const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && setDrawerOpen(false);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [drawerModal]);
@@ -141,7 +156,7 @@ function Chat({ theme, onCycleTheme }: { theme: ThemeId; onCycleTheme: (() => vo
     .join(" ");
 
   return (
-    <div className={layout}>
+    <div className={layout} inert={inert}>
       {showThreads && (
         <div className="lq-nav-wrap" inert={!navOpen} {...(narrow && drawerOpen ? part("drawer") : {})}>
           <ThreadList
@@ -158,9 +173,11 @@ function Chat({ theme, onCycleTheme }: { theme: ThemeId; onCycleTheme: (() => vo
           navId={showThreads ? NAV_ID : null}
           navOpen={navOpen}
           onToggleNav={() => (narrow ? setDrawerOpen((o) => !o) : setCollapsed((c) => !c))}
-          theme={theme}
-          onCycleTheme={onCycleTheme}
+          appearanceRef={appearance.ref}
+          appearanceOpen={appearance.open}
+          onAppearance={appearance.onOpen}
         />
+        {safeBanner}
         <Notice />
         <main className="lq-conversation" {...part("conversation")} ref={scroller} onScroll={onScroll}>
           <div className="lq-column">
@@ -182,14 +199,23 @@ function Chat({ theme, onCycleTheme }: { theme: ThemeId; onCycleTheme: (() => vo
   );
 }
 
-function Shell() {
+function Shell({ api }: { api: PrefsApi }) {
   const store = useAppStore();
   const config = useApp((s) => s.config);
+  // Only a user known to be nobody (null) gets the login screen; while the user is unknown
+  // (undefined, before init has asked) the boot screen shows and the cached prefs stay.
+  const userKnown = useApp((s) => s.user !== undefined);
   const needsLogin = useApp((s) => s.config?.auth === "password" && s.user === null);
   const [loaded, setLoaded] = useState(false);
-  // The theme choice lasts for this page only until Task 9/10 add stored prefs.
-  const [pref, setPref] = useState<ThemePref | undefined>(undefined);
   const dark = useSystemDark();
+  const prefs = usePrefs();
+  const safe = isSafeMode();
+
+  // Prefs belong to the signed-in user (Ruling Q25). Once the user is known (signed in, or
+  // init finished with nobody), prefs and a cache owned by anyone else are dropped and the
+  // user's own are fetched. Until then only the first-paint cache shows, and never on the login
+  // screen.
+  const userId = useApp((s) => (s.user ? String(s.user.id ?? s.user.username ?? "") : null));
 
   const load = useCallback(() => {
     setLoaded(false);
@@ -201,16 +227,94 @@ function Shell() {
 
   useEffect(load, [load]);
 
+  // A prefs answer for someone else means the session changed under this page (another tab
+  // signed in as someone else): find out who is signed in now, which re-runs setPrefsUser.
+  useEffect(() => {
+    onPrefsUserMismatch(() => store.getState().init());
+    return () => onPrefsUserMismatch(null);
+  }, [store]);
+
+  // A layout effect, declared before the one that applies prefs: whoever's prefs were in
+  // memory are dropped in the commit that learns the user, never in an effect after paint.
+  useLayoutEffect(() => {
+    if (userKnown) setPrefsUser(userId);
+  }, [userKnown, userId]);
+
+  // ---------- the Appearance panel ----------
+  const showChat = !!config && userKnown && !needsLogin;
+  const canAppearance = showChat && config.allow_user_prefs !== false;
+  const [panel, setPanel] = useState<{ at: PanelSection; nonce: number } | null>(null);
+  // The user CSS is paused (not applied, nothing stored changes) while the panel is open from
+  // the shortcut or in safe mode, so CSS that hides or blanks the panel can't lock the user
+  // out of Reset (Ruling Q32). It resumes on close, or when the user edits the CSS.
+  const [cssPaused, setCssPaused] = useState(false);
+  // The panel's unsaved draft, shown live; null shows the saved prefs.
+  const [draft, setDraft] = useState<Prefs | null>(null);
+  const appearanceRef = useRef<HTMLButtonElement>(null);
+  const returnTo = useRef<HTMLElement | null>(null);
+  const wasOpen = useRef(false);
+
+  const openPanel = useCallback((at: PanelSection) => {
+    if (!(document.activeElement instanceof HTMLElement && document.activeElement.closest('[role="dialog"]'))) {
+      returnTo.current = document.activeElement as HTMLElement | null;
+    }
+    setPanel((p) => ({ at, nonce: (p?.nonce ?? 0) + 1 }));
+    if (at === "reset" || isSafeMode()) setCssPaused(true);
+  }, []);
+  const closePanel = useCallback(() => {
+    setPanel(null);
+    setDraft(null);
+    setCssPaused(false);
+  }, []);
+  const resumeCss = useCallback(() => setCssPaused(false), []);
+
+  // Ctrl/Cmd+Shift+. opens the panel at Reset from anywhere, even when user CSS hides the
+  // header (Review Focus 1). Captured on window, so nothing in the page can swallow it.
+  useEffect(() => {
+    if (!canAppearance) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (!isAppearanceShortcut(e)) return;
+      e.preventDefault();
+      openPanel("reset");
+    };
+    window.addEventListener("keydown", onKey, true);
+    return () => window.removeEventListener("keydown", onKey, true);
+  }, [canAppearance, openPanel]);
+
+  // Closed: focus goes back to the Appearance button, or where it was when the button is
+  // hidden (user CSS) or the shortcut opened the panel from elsewhere.
+  useEffect(() => {
+    if (panel) {
+      wasOpen.current = true;
+      return;
+    }
+    if (!wasOpen.current) return;
+    wasOpen.current = false;
+    const btn = appearanceRef.current;
+    const visible = !!btn && (typeof btn.checkVisibility !== "function" || btn.checkVisibility());
+    if (visible) btn.focus();
+    else returnTo.current?.focus();
+  }, [panel]);
+
+  // Signed out or prefs turned off: the panel goes.
+  useEffect(() => {
+    if (!canAppearance) closePanel();
+  }, [canAppearance, closePanel]);
+
   const themes = allowedThemes(config?.themes);
   // `?theme=<id>` previews an allowed theme and wins over any pref (preview > pref > default).
-  // It is never stored. Tasks 9/10: keep this precedence when prefs become persistent.
+  // It is never stored.
   const preview = previewTheme(window.location.search, themes);
   const brand = config?.theme ?? null;
-  // A brand background fixes what "system" means (its scheme, not the OS's).
-  const theme = effectiveThemeId(preview, pref, { default_theme: config?.default_theme, themes, brand }, dark);
-  const locks = config?.lock_tokens;
-  useLayoutEffect(() => applyAppearance({ theme }, brand, document.documentElement, locks ?? []), [theme, brand, locks]);
-  const cycleTheme = useCallback(() => setPref(themes[(themes.indexOf(theme) + 1) % themes.length]), [themes, theme]);
+  // The login screen never shows anyone's prefs or user CSS, and once the user is known only
+  // their own prefs show (until then, the first-paint cache); the panel's draft previews over
+  // the saved prefs. A paused user CSS is left out.
+  const mine = !userKnown || prefsOwner() === userId;
+  const visible = needsLogin ? null : (draft ?? (mine ? prefs : null));
+  const shown = useMemo(() => (cssPaused && visible?.css ? { ...visible, css: undefined } : visible), [cssPaused, visible]);
+  const theme = prefsThemeId(shown, config, brand, { dark });
+  // Prefs, user CSS, brand and locks (safe mode drops the prefs and user CSS; applyPrefs knows).
+  useLayoutEffect(() => applyPrefs(shown, config, brand, { dark }), [shown, config, brand, dark]);
   useEffect(() => {
     if (config?.app_name) document.title = config.app_name;
   }, [config?.app_name]);
@@ -228,24 +332,48 @@ function Shell() {
     ) : (
       <div className="lq-boot" aria-busy="true" />
     );
+  } else if (!userKnown) {
+    body = <div className="lq-boot" aria-busy="true" />;
   } else if (needsLogin) {
     body = <Login />;
   } else {
-    // The temporary cycle button would fight a ?theme= preview (which wins), so it hides then.
-    body = <Chat theme={theme} onCycleTheme={themes.length > 1 && !preview ? cycleTheme : null} />;
+    body = (
+      <Chat
+        inert={!!panel}
+        appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? () => openPanel("top") : null }}
+        safeBanner={safe ? <SafeModeBanner api={api} /> : null}
+      />
+    );
   }
 
   return (
     <div className="lq-root" {...part("app")}>
       {body}
+      {panel && canAppearance && (
+        <AppearancePanel
+          api={api}
+          config={config}
+          theme={theme}
+          brandAccent={brand?.accent}
+          preview={preview}
+          safe={safe}
+          at={panel.at}
+          nonce={panel.nonce}
+          cssPaused={cssPaused && !!visible?.css}
+          onResumeCss={resumeCss}
+          onPreview={setDraft}
+          onClose={closePanel}
+        />
+      )}
     </div>
   );
 }
 
-export function App({ store = appStore }: { store?: AppStore }) {
+/** `api` is the prefs API (tests pass a fake one); the store has its own. */
+export function App({ store = appStore, api = defaultApi }: { store?: AppStore; api?: PrefsApi }) {
   return (
     <StoreProvider store={store}>
-      <Shell />
+      <Shell api={api} />
     </StoreProvider>
   );
 }

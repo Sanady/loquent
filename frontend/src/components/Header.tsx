@@ -2,24 +2,25 @@ import type { Ref } from "react";
 import { part } from "../parts";
 import { useApp } from "../storeContext";
 import { plainTitle } from "../text";
-import { THEME_LABEL, THEME_SCHEME, type ThemeId } from "../themes";
-import { IconLogout, IconMoon, IconPlus, IconSidebar, IconSun } from "./icons";
+import { IconLogout, IconPalette, IconPlus, IconSidebar } from "./icons";
 
 export function Header({
   toggleRef,
   navId,
   navOpen,
   onToggleNav,
-  theme,
-  onCycleTheme,
+  appearanceRef,
+  appearanceOpen = false,
+  onAppearance,
 }: {
   toggleRef?: Ref<HTMLButtonElement>;
   navId: string | null;
   navOpen: boolean;
   onToggleNav: () => void;
-  theme: ThemeId;
-  /** Temporary: cycles the allowed themes (Task 10 replaces it with Appearance). null hides it. */
-  onCycleTheme: (() => void) | null;
+  appearanceRef?: Ref<HTMLButtonElement>;
+  appearanceOpen?: boolean;
+  /** Opens the Appearance panel; null hides the button (allow_user_prefs off). */
+  onAppearance: (() => void) | null;
 }) {
   const appName = useApp((s) => s.config?.app_name ?? "");
   // The open thread's title; the app name when no thread is open or it has no title yet.
@@ -29,10 +30,9 @@ export function Header({
   });
   const title = threadTitle || appName;
   const logo = useApp((s) => s.config?.logo_url ?? null);
-  const canLogout = useApp((s) => s.config?.auth === "password" && s.user !== null);
+  const canLogout = useApp((s) => s.config?.auth === "password" && !!s.user);
   const logout = useApp((s) => s.logout);
   const newThread = useApp((s) => s.newThread);
-  const themeLabel = `Theme: ${THEME_LABEL[theme]}`;
 
   return (
     <header className="lq-header" {...part("header")}>
@@ -61,9 +61,18 @@ export function Header({
             <IconPlus />
           </button>
         )}
-        {onCycleTheme && (
-          <button type="button" className="lq-icon-btn" aria-label={themeLabel} title={themeLabel} onClick={onCycleTheme}>
-            {THEME_SCHEME[theme] === "dark" ? <IconMoon /> : <IconSun />}
+        {onAppearance && (
+          <button
+            ref={appearanceRef}
+            type="button"
+            className="lq-icon-btn"
+            aria-label="Appearance"
+            title="Appearance"
+            aria-haspopup="dialog"
+            aria-expanded={appearanceOpen}
+            onClick={onAppearance}
+          >
+            <IconPalette />
           </button>
         )}
         {canLogout && (
