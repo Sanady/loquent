@@ -45,7 +45,13 @@ def test_order_card_answers_match_its_schema():
 
 
 def test_jsx_kit_files_exist():
-    for name in ("package.json", "vite.config.js", "lq-react-shim.js", "lq-react-dom-shim.js", "README.md"):
+    for name in (
+        "package.json",
+        "vite.config.js",
+        "lq-react-shim.js",
+        "lq-react-dom-shim.js",
+        "README.md",
+    ):
         assert (JSX / name).is_file(), name
 
 
