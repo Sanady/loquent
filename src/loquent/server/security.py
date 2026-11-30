@@ -20,7 +20,7 @@ class SecurityHeadersMiddleware:
         self.app = app
         csp = (
             "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-            "img-src 'self' data: blob:; connect-src 'self'; "
+            "img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; base-uri 'self'; "
             f"frame-ancestors {_frame_ancestors(list(frame_ancestors or []))}"
         )
         self.headers = {

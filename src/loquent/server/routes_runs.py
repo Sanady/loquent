@@ -95,7 +95,8 @@ async def pending_widget_call(
 ) -> tuple[str, dict]:
     """The widget name and args of a call the user may answer now, from stored events only.
 
-    The call must be a ``loquent_*`` TOOL_CALL_START in the thread's last non-superseded run,
+    The call must be a widget tool's TOOL_CALL_START (a built-in ``loquent_*`` widget or a
+    plugin's widget tool, see ``WidgetRegistry.is_widget``) in the thread's last non-superseded run,
     that run must have ended with RUN_FINISHED listing it in ``pendingToolCallIds``, and no
     TOOL_CALL_RESULT for it may exist yet. Anything else is ``invalid_answer``.
     """

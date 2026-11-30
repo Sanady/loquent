@@ -98,7 +98,8 @@ async def test_security_headers_present():
             r = await c.get(path)
             assert r.headers["content-security-policy"] == (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
+                "img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; base-uri 'self'; "
+                "frame-ancestors 'none'"
             )
             assert r.headers["x-content-type-options"] == "nosniff"
             assert r.headers["referrer-policy"] == "same-origin"

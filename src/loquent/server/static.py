@@ -40,11 +40,18 @@ _OPEN_FLAGS = (
 _CHUNK = 64 * 1024
 
 
-def _read_regular(path: Path, root: Path, *, head: bool) -> tuple[bytes, os.stat_result] | None:
+def _etag(st: os.stat_result) -> str:
+    return f'"{st.st_mtime_ns:x}-{st.st_size:x}"'
+
+
+def _read_regular(
+    path: Path, root: Path, *, head: bool, if_none_match: str | None = None
+) -> tuple[bytes, os.stat_result] | None:
     """Open ``path`` once and read it from that descriptor, if it is a regular file.
 
     The type check and the read use the same open file, so nothing swapped in between can
-    be served; any failure is None (a 404), never an exception.
+    be served; any failure is None (a 404), never an exception. Nothing is read (the bytes
+    are empty) for HEAD, or when ``if_none_match`` is the file's ETag (a 304).
     """
     try:
         # Defence in depth where O_NOFOLLOW is missing (Windows).
@@ -57,7 +64,7 @@ def _read_regular(path: Path, root: Path, *, head: bool) -> tuple[bytes, os.stat
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode):
             return None
-        if head:
+        if head or if_none_match == _etag(st):
             return b"", st
         parts: list[bytes] = []
         left = st.st_size  # what fstat saw: a file growing meanwhile is not read forever
@@ -162,16 +169,19 @@ def routes(settings: Settings, plugins: PluginSet | None = None) -> list[Route]:
         if target is None or root is None or plugins is None:
             raise HTTPException(404)
         head = request.method == "HEAD"
-        got = await run_in_threadpool(_read_regular, target, root, head=head)
+        if_none_match = request.headers.get("if-none-match")
+        got = await run_in_threadpool(
+            _read_regular, target, root, head=head, if_none_match=if_none_match
+        )
         if got is None:
             raise HTTPException(404)
         content, st = got
         headers = {
             "Cache-Control": "no-cache",
             "X-Content-Type-Options": "nosniff",
-            "ETag": f'"{st.st_mtime_ns:x}-{st.st_size:x}"',
+            "ETag": _etag(st),
         }
-        if request.headers.get("if-none-match") == headers["ETag"]:
+        if if_none_match == headers["ETag"]:
             return Response(status_code=304, headers=headers)
         if head:
             headers["Content-Length"] = str(st.st_size)

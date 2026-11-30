@@ -18,7 +18,8 @@ from loquent.store.sqlite import SqliteStore
 
 CSP = (
     "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
+    "img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; base-uri 'self'; "
+    "frame-ancestors 'none'"
 )
 JS = "export default function setup(lq) {}\n"
 ORDER_TOOL = {
@@ -379,3 +380,18 @@ async def test_plugins_when_app_is_mounted_under_a_sub_path(plugins_dir, tmp_pat
         assert (await c.get("/sub/plugins/order-card.tools.json")).status_code == 404
         assert (await c.get("/sub/plugins/%2e%2e/outside.js")).status_code == 404
         assert (await c.get("/sub/api/config")).json()["plugin_css"] == ["order-card.css"]
+
+
+async def test_revalidation_does_not_read_the_file(plugins_dir, monkeypatch):
+    from loquent.server import static
+
+    async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
+        etag = (await c.head("/plugins/order-card.js")).headers["etag"]
+        reads = []
+        real_read = static.os.read
+        monkeypatch.setattr(static.os, "read", lambda fd, n: reads.append(n) or real_read(fd, n))
+        r = await c.get("/plugins/order-card.js", headers={"If-None-Match": etag})
+        assert r.status_code == 304 and r.headers["etag"] == etag
+        assert reads == []
+        r = await c.get("/plugins/order-card.js")
+        assert r.status_code == 200 and r.text == JS and reads
