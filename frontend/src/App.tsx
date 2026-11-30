@@ -176,6 +176,9 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
       if (wasModal.current) {
         const back = toggleRef.current ?? navOpener.current;
         if (back?.isConnected) back.focus();
+        // Nothing to return to (or it could not take focus): never leave focus in the closed drawer.
+        const now = document.activeElement;
+        if (!now || now === document.body || now.closest(`#${NAV_ID}`)) focusFallback();
       }
       wasModal.current = false;
       return;

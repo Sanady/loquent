@@ -473,6 +473,24 @@ describe("a custom element header's actions (I3)", () => {
     }
   });
 
+  it("at 390px closing the chat list with no toggle to return to focuses the composer", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("max-width"), addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
+    try {
+      const tag = nextTag("my-header");
+      defineProbe(tag);
+      const { container } = await renderApp((lq) => lq.registerPart("header", tag));
+      const el = await findEl(container, tag);
+      (document.activeElement as HTMLElement | null)?.blur();
+      act(() => (el.actions as readonly Act[]).find((a) => a.id === "toggle-nav")!.onClick());
+      await waitFor(() => expect(container.querySelector(".lq-layout")!.className).toContain("nav-open"));
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(container.querySelector(".lq-layout")!.className).toContain("nav-closed"));
+      expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("closing the panel with no Appearance button to return to focuses the composer", async () => {
     const tag = nextTag("my-header");
     defineProbe(tag);
