@@ -45,7 +45,7 @@ def test_order_card_answers_match_its_schema():
 
 
 def test_jsx_kit_files_exist():
-    for name in ("vite.config.js", "lq-react-shim.js", "lq-react-dom-shim.js", "README.md"):
+    for name in ("package.json", "vite.config.js", "lq-react-shim.js", "lq-react-dom-shim.js", "README.md"):
         assert (JSX / name).is_file(), name
 
 
@@ -68,4 +68,15 @@ def test_jsx_kit_aliases_are_exact_and_point_at_the_shims():
     for shim in ("lq-react-shim.js", "lq-react-dom-shim.js"):
         source = (JSX / shim).read_text(encoding="utf-8")
         assert "window?.lq" in source and "export default" in source, shim
-    assert "vite@^8" in (JSX / "README.md").read_text(encoding="utf-8")
+
+
+def test_jsx_kit_is_a_private_package_with_a_build_script():
+    import json
+
+    pkg = json.loads((JSX / "package.json").read_text(encoding="utf-8"))
+    assert pkg["private"] is True and pkg["type"] == "module"
+    assert pkg["scripts"]["build"] == "vite build"
+    assert pkg["devDependencies"]["vite"].startswith("^8")
+    assert set(pkg.get("dependencies", {})) == set(), "React comes from lq, never a dependency"
+    readme = (JSX / "README.md").read_text(encoding="utf-8")
+    assert "npm install" in readme and "npm run build" in readme

@@ -5,10 +5,13 @@ build it into one ES module with Vite's library mode:
 
 ```sh
 cd examples/plugins/jsx
-npm i -D vite@^8
-npx vite build          # writes dist/my-plugin.js
+npm install             # vite only (package.json); React comes from Loquent at runtime
+npm run build           # writes dist/my-plugin.js
 cp dist/my-plugin.js /path/to/plugins_dir/
 ```
+
+- `package.json` is private (never published) and has one dev dependency, Vite 8; `.npmrc`
+  turns off the lockfile. `node_modules/` and `dist/` are ignored by git.
 
 - `vite.config.js` builds `src/my-plugin.jsx` with the automatic JSX runtime. Its aliases are
   exact matches: `react`, `react/jsx-runtime` and `react/jsx-dev-runtime` go to

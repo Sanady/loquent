@@ -1,7 +1,7 @@
 // Build a JSX plugin into one ES module for Loquent's plugins_dir:
 //
-//   npm i -D vite@^8
-//   npx vite build          -> dist/my-plugin.js; copy it into plugins_dir
+//   npm install
+//   npm run build           -> dist/my-plugin.js; copy it into plugins_dir
 //
 // React is not bundled: React imports and the JSX runtime resolve to the shims, which hand out
 // the app's own React and ReactDOM from window.lq.
