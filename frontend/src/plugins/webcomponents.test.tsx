@@ -441,6 +441,38 @@ describe("a custom element header's actions (I3)", () => {
     expect(el.shadowRoot!.activeElement).toBe(button);
   });
 
+  it("at 390px closing the chat list returns focus to the element's own toggle", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("max-width"), addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
+    try {
+      const tag = nextTag("nav-header");
+      class NavHeader extends HTMLElement {
+        #actions: readonly HeaderAction[] = [];
+        constructor() {
+          super();
+          const root = this.attachShadow({ mode: "open" });
+          root.innerHTML = `<button type="button">Chats</button>`;
+          root.querySelector("button")!.addEventListener("click", () => this.#actions.find((a) => a.id === "toggle-nav")?.onClick());
+        }
+        set actions(v: readonly HeaderAction[]) {
+          this.#actions = v;
+        }
+      }
+      customElements.define(tag, NavHeader);
+      const { container } = await renderApp((lq) => lq.registerPart("header", tag));
+      const el = await findEl(container, tag);
+      const button = el.shadowRoot!.querySelector("button")!;
+      button.focus();
+      act(() => button.click());
+      await waitFor(() => expect(container.querySelector(".lq-layout")!.className).toContain("nav-open"));
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(container.querySelector(".lq-layout")!.className).toContain("nav-closed"));
+      expect(document.activeElement).toBe(el);
+      expect(el.shadowRoot!.activeElement).toBe(button);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   it("closing the panel with no Appearance button to return to focuses the composer", async () => {
     const tag = nextTag("my-header");
     defineProbe(tag);

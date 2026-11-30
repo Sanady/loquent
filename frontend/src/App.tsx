@@ -115,6 +115,8 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   const navOpen = showThreads && (narrow ? drawerOpen : !collapsed);
   const drawerModal = showThreads && narrow && drawerOpen;
   const toggleRef = useRef<HTMLButtonElement>(null);
+  // What opened the drawer: the built-in toggle, or a custom element header's own button.
+  const navOpener = useRef<HTMLElement | null>(null);
   const wasModal = useRef(false);
 
   const scroller = useRef<HTMLElement>(null);
@@ -167,14 +169,19 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   }, [following, onScroll]);
 
   // Narrow drawer is modal: focus moves into it on open, Escape closes it, and focus returns
-  // to the toggle on close. (The rest of the page is inert meanwhile, see below.)
+  // to the toggle on close (a custom element header's own button when it opened the drawer).
+  // (The rest of the page is inert meanwhile, see below.)
   useEffect(() => {
     if (!drawerModal) {
-      if (wasModal.current) toggleRef.current?.focus();
+      if (wasModal.current) {
+        const back = toggleRef.current ?? navOpener.current;
+        if (back?.isConnected) back.focus();
+      }
       wasModal.current = false;
       return;
     }
     wasModal.current = true;
+    navOpener.current = deepActiveElement();
     document.querySelector<HTMLElement>(`#${NAV_ID} button`)?.focus();
     // An Escape something else already handled (the Appearance panel) leaves the drawer open.
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && setDrawerOpen(false);
