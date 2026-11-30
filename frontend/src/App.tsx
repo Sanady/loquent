@@ -72,6 +72,26 @@ function Notice() {
   );
 }
 
+/** The focused element, looking inside open shadow roots (a custom element's own button). */
+function deepActiveElement(): HTMLElement | null {
+  let a: Element | null = document.activeElement;
+  while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+  return a instanceof HTMLElement ? a : null;
+}
+
+/** Where focus goes when there is nothing to return it to: the composer, else the conversation. */
+function focusFallback() {
+  const box = document.querySelector<HTMLTextAreaElement>('[data-lq-part~="composer"] textarea');
+  if (box && !box.disabled) {
+    box.focus();
+    return;
+  }
+  const main = document.querySelector<HTMLElement>('[data-lq-part~="conversation"]');
+  if (!main) return;
+  if (!main.hasAttribute("tabindex")) main.setAttribute("tabindex", "-1");
+  main.focus();
+}
+
 /** True for the Appearance shortcut, Ctrl/Cmd+Shift+. : the physical key (e.code), so it works on any layout. */
 export function isAppearanceShortcut(e: KeyboardEvent): boolean {
   return e.code === "Period" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey;
@@ -289,7 +309,7 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
 
   const openPanel = useCallback((at: PanelSection) => {
     if (!(document.activeElement instanceof HTMLElement && document.activeElement.closest('[role="dialog"]'))) {
-      returnTo.current = document.activeElement as HTMLElement | null;
+      returnTo.current = deepActiveElement();
     }
     setPanel((p) => ({ at, nonce: (p?.nonce ?? 0) + 1 }));
     if (at === "reset" || isSafeMode()) setCssPaused(true);
@@ -315,7 +335,8 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
   }, [canAppearance, openPanel]);
 
   // Closed: focus goes back to the Appearance button, or where it was when the button is
-  // hidden (user CSS) or the shortcut opened the panel from elsewhere.
+  // hidden (user CSS), the shortcut opened the panel from elsewhere, or a custom element header
+  // opened it (its own button, inside its shadow root). When that is gone too, the composer.
   useEffect(() => {
     if (panel) {
       wasOpen.current = true;
@@ -326,7 +347,11 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     const btn = appearanceRef.current;
     const visible = !!btn && (typeof btn.checkVisibility !== "function" || btn.checkVisibility());
     if (visible) btn.focus();
-    else returnTo.current?.focus();
+    else {
+      const back = returnTo.current;
+      if (back?.isConnected) back.focus();
+      if (!document.activeElement || document.activeElement === document.body) focusFallback();
+    }
   }, [panel]);
 
   // Signed out or prefs turned off: the panel goes.

@@ -1,4 +1,4 @@
-import { act, render, screen, waitFor } from "@testing-library/react";
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import * as React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { App } from "../App";
@@ -225,10 +225,10 @@ describe("custom element parts", () => {
     })) as Probe;
     expect(container.querySelector(".lq-header")).toBeNull();
     expect(el.props!.title).toBe("Chat");
-    // The header's buttons as data: plugin actions and the built-ins, in order.
-    expect(el.actions!.map((a) => a.id)).toEqual(["help", "appearance"]);
-    expect(el.actions!.map((a) => a.label)).toEqual(["Help", "Appearance"]);
-    expect(typeof el.actions![1].onClick).toBe("function");
+    // The header's buttons as data: the chat list toggle, plugin actions and the built-ins, in order.
+    expect(el.actions!.map((a) => a.id)).toEqual(["toggle-nav", "help", "appearance"]);
+    expect(el.actions!.map((a) => a.label)).toEqual(["Hide chats", "Help", "Appearance"]);
+    expect(typeof el.actions![2].onClick).toBe("function");
     // Replace mode: no built-in children.
     expect(el.children).toHaveLength(0);
   });
@@ -364,5 +364,115 @@ describe("custom element names", () => {
     expect(() => lq.registerWidget("order_card", "OrderCard")).toThrow(/"OrderCard" is not a valid custom element name.*hyphen.*"order-card"/);
     expect(() => lq.registerPart("header", "header")).toThrow(/lq.registerPart: "header" is not a valid custom element name/);
     expect(() => lq.registerPart("header", "font-face")).toThrow(/not a valid custom element name/);
+  });
+});
+
+describe("a custom element header's actions (I3)", () => {
+  type Act = HeaderAction & { expanded?: boolean; icon?: unknown };
+  const findEl = async (container: HTMLElement, tag: string) =>
+    (await waitFor(() => {
+      const found = container.querySelector(tag);
+      expect(found).not.toBeNull();
+      return found;
+    })) as Probe;
+
+  it("at 390px el.actions carry the nav toggle with expanded, which opens the chat list", async () => {
+    vi.stubGlobal("matchMedia", (q: string) => ({ matches: q.includes("max-width"), addEventListener() {}, removeEventListener() {} }) as unknown as MediaQueryList);
+    try {
+      const tag = nextTag("my-header");
+      defineProbe(tag);
+      const { container } = await renderApp((lq) => {
+        lq.addHeaderAction({ id: "help", label: "Help", icon: "?", onClick() {} });
+        lq.addHeaderAction({ id: "node", label: "Node", icon: h("b", null, "N"), onClick() {} });
+        lq.registerPart("header", tag);
+      });
+      const el = await findEl(container, tag);
+      const acts = () => el.actions as readonly Act[];
+      expect(acts().map((a) => a.id)).toEqual(["toggle-nav", "help", "node", "appearance"]);
+      expect(acts()[0]).toMatchObject({ id: "toggle-nav", label: "Show chats", expanded: false });
+      // A string icon is passed on; a React node cannot be, so it is left out.
+      expect(acts()[1].icon).toBe("?");
+      expect("icon" in acts()[2]).toBe(false);
+      expect(acts()[3]).toMatchObject({ id: "appearance", expanded: false });
+      act(() => acts()[0].onClick());
+      await waitFor(() => expect(container.querySelector(".lq-layout")!.className).toContain("nav-open"));
+      expect(acts()[0]).toMatchObject({ id: "toggle-nav", label: "Hide chats", expanded: true });
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it("the appearance action reports expanded while the panel is open", async () => {
+    const tag = nextTag("my-header");
+    defineProbe(tag);
+    const { container } = await renderApp((lq) => lq.registerPart("header", tag));
+    const el = await findEl(container, tag);
+    const appearance = () => (el.actions as readonly Act[]).find((a) => a.id === "appearance")!;
+    act(() => appearance().onClick());
+    await screen.findByRole("dialog");
+    expect(appearance().expanded).toBe(true);
+  });
+
+  it("closing the panel returns focus to the element's own button in its shadow root", async () => {
+    const tag = nextTag("shadow-header");
+    class ShadowHeader extends HTMLElement {
+      #actions: readonly HeaderAction[] = [];
+      constructor() {
+        super();
+        const root = this.attachShadow({ mode: "open" });
+        root.innerHTML = `<button type="button">Appearance</button>`;
+        root.querySelector("button")!.addEventListener("click", () => this.#actions.find((a) => a.id === "appearance")?.onClick());
+      }
+      set actions(v: readonly HeaderAction[]) {
+        this.#actions = v;
+      }
+    }
+    customElements.define(tag, ShadowHeader);
+    const { container } = await renderApp((lq) => lq.registerPart("header", tag));
+    const el = await findEl(container, tag);
+    const button = el.shadowRoot!.querySelector("button")!;
+    button.focus();
+    expect(el.shadowRoot!.activeElement).toBe(button);
+    act(() => button.click());
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(el);
+    expect(el.shadowRoot!.activeElement).toBe(button);
+  });
+
+  it("closing the panel with no Appearance button to return to focuses the composer", async () => {
+    const tag = nextTag("my-header");
+    defineProbe(tag);
+    const { container } = await renderApp((lq) => lq.registerPart("header", tag));
+    const el = await findEl(container, tag);
+    (document.activeElement as HTMLElement | null)?.blur();
+    act(() => (el.actions as readonly Act[]).find((a) => a.id === "appearance")!.onClick());
+    const dialog = await screen.findByRole("dialog");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(document.activeElement).toBe(screen.getByRole("textbox", { name: "Message" }));
+  });
+});
+
+describe("a part's custom element that is never defined (M7)", () => {
+  it("warns once, after plugins have loaded, and shows Default meanwhile", () => {
+    const tag = nextTag("never-part");
+    const registry = createPluginRegistry();
+    registry.setLoading(true);
+    createLq(readyStore(), registry).registerPart("sidebar", tag);
+    const Default = () => h("p", { "data-testid": "default" }, "built in");
+    render(
+      <PluginContext.Provider value={registry}>
+        <Slot name="sidebar" props={{}} Default={Default} />
+        <Slot name="sidebar" props={{}} Default={Default} />
+      </PluginContext.Provider>,
+    );
+    const warned = () => warnSpy.mock.calls.filter((c) => String(c[0]).includes(`<${tag}>`));
+    expect(warned()).toHaveLength(0);
+    act(() => registry.setLoading(false));
+    expect(screen.getAllByTestId("default")).toHaveLength(2);
+    expect(warned()).toHaveLength(1);
+    expect(String(warned()[0][0])).toMatch(/part "sidebar".*not defined/);
   });
 });

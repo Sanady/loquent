@@ -101,8 +101,20 @@ export function runAction(action: HeaderAction): void {
   }
 }
 
-/** Custom element tags a widget waited for in vain, warned about once each. */
+/** Custom element tags a widget or part waited for in vain, warned about once each. */
 const neverDefined = new Set<string>();
+
+/** Warn once per tag that a plugin's custom element is still undefined after plugins loaded. */
+function useNeverDefinedWarning(missing: boolean, tag: string | null, what: string, shows: string) {
+  useEffect(() => {
+    if (!missing || !tag || neverDefined.has(tag)) return;
+    neverDefined.add(tag);
+    console.warn(
+      `[loquent] ${what}: the custom element <${tag}> is not defined after plugins loaded, so ${shows} shows. ` +
+        `Define it with customElements.define("${tag}", ...) before or in setup.`,
+    );
+  }, [missing, tag, what, shows]);
+}
 
 /** The event a custom element dispatches to answer its widget (`detail` is the answer). */
 export const ANSWER_EVENT = "lq-answer";
@@ -202,7 +214,8 @@ export function CustomElement({
  *
  * A custom element replacement gets `el.props` (the same props) and each of `elementProps` as
  * properties (the header: `el.actions`); a custom element wrapper also gets the built-in part as
- * its light-DOM children (show it with a `<slot>`). Until the element is defined, `Default` shows.
+ * its light-DOM children (show it with a `<slot>`). Until the element is defined, `Default` shows
+ * (with a one-time warning if it is still undefined once plugins have loaded).
  */
 export function Slot<P extends object>({
   name,
@@ -215,9 +228,11 @@ export function Slot<P extends object>({
   Default: ComponentType<P>;
   elementProps?: Record<string, unknown>;
 }) {
-  const entry = usePlugins().part(name);
+  const plugins = usePlugins();
+  const entry = plugins.part(name);
   const tag = entry && typeof entry.C === "string" ? entry.C : null;
   const defined = useDefined(tag);
+  useNeverDefinedWarning(!!tag && !defined && !plugins.loading(), tag, `part "${name}"`, "the built-in part");
   if (!entry || (tag && !defined)) return <Default {...props} />;
   const { C, mode, id } = entry;
   let body: ReactNode;
@@ -280,15 +295,7 @@ export function PluginWidget({
   const { C } = entry;
   const tag = typeof C === "string" ? C : null;
   const defined = useDefined(tag);
-  const missing = !!tag && !defined && !loading;
-  useEffect(() => {
-    if (!missing || neverDefined.has(tag!)) return;
-    neverDefined.add(tag!);
-    console.warn(
-      `[loquent] widget "${tool}": the custom element <${tag}> is not defined after plugins loaded, so the fallback shows. ` +
-        `Define it with customElements.define("${tag}", ...) before or in setup.`,
-    );
-  }, [missing, tag, tool]);
+  useNeverDefinedWarning(!!tag && !defined && !loading, tag, `widget "${tool}"`, "the fallback");
   if (tag && !defined) return loading ? <Pending /> : fallback;
   return (
     <PluginBoundary what={`widget "${tool}"`} source={entry} fallback={fallback}>

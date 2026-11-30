@@ -1,6 +1,6 @@
 import { useMemo, type ReactNode, type Ref } from "react";
 import { part } from "../parts";
-import { usePlugins, type HeaderAction } from "../plugins/api";
+import { usePlugins, type ElementAction } from "../plugins/api";
 import { PluginAction, runAction, Slot } from "../plugins/Slot";
 import { useApp } from "../storeContext";
 import { plainTitle } from "../text";
@@ -89,17 +89,20 @@ export function Header({
   );
 
   // The same buttons as data, for a custom element header (`el.actions`), which cannot render
-  // React nodes: built in ("new-chat", "appearance", "sign-out") and plugin actions, in order.
-  // Each onClick is the element's to call: a failure is logged, never thrown into its code.
-  const actionList = useMemo<readonly HeaderAction[]>(() => {
-    const all: HeaderAction[] = [
+  // React nodes: built in ("toggle-nav", "new-chat", "appearance", "sign-out") and plugin
+  // actions, in order. A plugin action's icon is passed on when it is a string. Each onClick
+  // is the element's to call: a failure is logged, never thrown into its code.
+  const actionList = useMemo<readonly ElementAction[]>(() => {
+    const navLabel = navOpen ? "Hide chats" : "Show chats";
+    const all: ElementAction[] = [
+      ...(navId ? [{ id: "toggle-nav", label: navLabel, expanded: navOpen, onClick: onToggleNav }] : []),
       ...(!navId ? [{ id: "new-chat", label: "New chat", onClick: newThread }] : []),
-      ...pluginActions,
-      ...(onAppearance ? [{ id: "appearance", label: "Appearance", onClick: onAppearance }] : []),
+      ...pluginActions.map((a) => ({ id: a.id, label: a.label, ...(typeof a.icon === "string" ? { icon: a.icon } : {}), onClick: a.onClick })),
+      ...(onAppearance ? [{ id: "appearance", label: "Appearance", expanded: appearanceOpen, onClick: onAppearance }] : []),
       ...(canLogout ? [{ id: "sign-out", label: "Sign out", onClick: () => void logout() }] : []),
     ];
-    return Object.freeze(all.map((a) => Object.freeze({ id: a.id, label: a.label, onClick: () => runAction(a) })));
-  }, [navId, newThread, pluginActions, onAppearance, canLogout, logout]);
+    return Object.freeze(all.map((a) => Object.freeze({ ...a, onClick: () => runAction(a) })));
+  }, [navId, navOpen, onToggleNav, newThread, pluginActions, onAppearance, appearanceOpen, canLogout, logout]);
 
   return <Slot name="header" Default={HeaderView} props={{ title, actions, navToggle }} elementProps={{ actions: actionList }} />;
 }
