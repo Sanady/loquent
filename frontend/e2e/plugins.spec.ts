@@ -48,6 +48,74 @@ test("the header badge plugin wraps the header and keeps its buttons", async ({ 
   expect(await badge.evaluate((el) => getComputedStyle(el).borderRadius)).not.toBe("0px");
 });
 
+test("the header badge plugin's Say hello action appears and fires", async ({ page }) => {
+  const header = page.locator('[data-lq-part~="header"]');
+  const hello = header.getByRole("button", { name: "Say hello" });
+  await expect(hello).toBeVisible();
+  // A plugin action comes before the built-in Appearance button.
+  const labels = await header.locator('[data-lq-part~="header-actions"] button').evaluateAll((bs) => bs.map((b) => b.getAttribute("aria-label")));
+  expect(labels.indexOf("Say hello")).toBeLessThan(labels.indexOf("Appearance"));
+  const notice = page.locator(".hb-hello");
+  await expect(notice).toHaveRole("status");
+  await expect(notice).toHaveText("");
+  await hello.click();
+  await expect(notice).toHaveText("Hello from a plugin");
+  await expect(notice).toBeVisible();
+  await hello.click();
+  await expect(notice).toHaveText("");
+});
+
+test("a custom element header at 390px gets the chat list toggle in el.actions", async ({ page }) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  // A late registration through window.lq: a header element that renders el.actions as buttons.
+  await page.evaluate(() => {
+    class E2eHeader extends HTMLElement {
+      constructor() {
+        super();
+        this.attachShadow({ mode: "open" }).innerHTML =
+          "<style>:host{display:flex;gap:8px;align-items:center;padding:8px 16px;border-bottom:1px solid var(--lq-border);color:var(--lq-text);font-family:var(--lq-font-body)}" +
+          "h2{flex:1;margin:0;font-size:var(--lq-text-base)}button{font:inherit;color:inherit;background:var(--lq-surface);border:1px solid var(--lq-border-strong);border-radius:var(--lq-radius-md);padding:4px 10px}</style>" +
+          "<h2>Custom header</h2><div class=actions></div>";
+      }
+      #onClick = new Map<string, () => void>();
+      // Updated in place, keyed by id, so a focused button keeps focus when the actions change.
+      set actions(list: { id: string; label: string; expanded?: boolean; onClick(): void }[]) {
+        const box = this.shadowRoot!.querySelector(".actions")!;
+        const old = new Map(Array.from(box.querySelectorAll("button"), (b) => [b.dataset.id!, b]));
+        const buttons = list.map((a) => {
+          let b = old.get(a.id);
+          if (!b) {
+            b = document.createElement("button");
+            b.type = "button";
+            b.dataset.id = a.id;
+            b.addEventListener("click", () => this.#onClick.get(a.id)?.());
+          }
+          this.#onClick.set(a.id, a.onClick);
+          b.textContent = a.label;
+          if (a.expanded !== undefined) b.setAttribute("aria-expanded", String(a.expanded));
+          return b;
+        });
+        buttons.forEach((b, i) => box.children[i] !== b && box.insertBefore(b, box.children[i] ?? null));
+        while (box.children.length > buttons.length) box.lastElementChild!.remove();
+      }
+    }
+    customElements.define("e2e-header", E2eHeader);
+    (window as unknown as { lq: { registerPart(p: string, c: string): void } }).lq.registerPart("header", "e2e-header");
+  });
+  const toggle = page.locator("e2e-header").getByRole("button", { name: "Show chats" });
+  await expect(toggle).toBeVisible();
+  await expect(toggle).toHaveAttribute("aria-expanded", "false");
+  await expect(page.locator("e2e-header").getByRole("button", { name: "Appearance" })).toHaveAttribute("aria-expanded", "false");
+  await toggle.click();
+  await expect(page.locator('[data-lq-part~="drawer"]')).toBeVisible();
+  await expect(page.locator("e2e-header").getByRole("button", { name: "Hide chats" })).toHaveAttribute("aria-expanded", "true");
+  await page.keyboard.press("Escape");
+  const closed = page.locator("e2e-header").getByRole("button", { name: "Show chats" });
+  await expect(closed).toHaveAttribute("aria-expanded", "false");
+  // Focus returns to the element's own toggle, inside its shadow root.
+  await expect(closed).toBeFocused();
+});
+
 test("the order card renders in its shadow root and answers with lq-answer", async ({ page }) => {
   await send(page, "order");
   await expect(log(page).getByText("Here is the order.")).toBeVisible();
@@ -88,6 +156,8 @@ test("the order card renders in its shadow root and answers with lq-answer", asy
   await expect(el.getByRole("status")).toHaveText("Approved");
   // Focus stayed in the card (on it), not lost to the page when the buttons were disabled.
   expect(await el.evaluate((node) => node.shadowRoot?.activeElement?.getAttribute("part"))).toBe("card");
+  // The card is a group named by its eyebrow, so focus landing on it is announced as "Order".
+  await expect(el.getByRole("group", { name: "Order", exact: true })).toBeFocused();
   await expect(el.getByRole("button", { name: "Approve" })).toBeDisabled();
   await expect(el.getByRole("button", { name: "Reject" })).toBeDisabled();
 });

@@ -30,3 +30,18 @@
   white-space: nowrap;
   border: 0;
 }
+
+/* The "Say hello" notice under the header: empty (and taking no space) until shown. */
+.hb-hello {
+  margin: 0;
+}
+.hb-hello[data-shown] {
+  margin: var(--lq-space-2) var(--lq-space-4) 0;
+  padding: var(--lq-space-2) var(--lq-space-3);
+  border: 1px solid var(--lq-border);
+  border-radius: var(--lq-radius-md);
+  background: var(--lq-accent-soft);
+  color: var(--lq-text);
+  font-family: var(--lq-font-body);
+  font-size: var(--lq-text-sm);
+}

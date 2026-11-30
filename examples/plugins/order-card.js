@@ -116,8 +116,8 @@ class OrderCard extends HTMLElement {
     const root = this.attachShadow({ mode: "open" });
     root.innerHTML = `
       <style>${STYLE}</style>
-      <div part="card" tabindex="-1">
-        <p class="eyebrow">Order</p>
+      <div part="card" tabindex="-1" role="group" aria-labelledby="eyebrow">
+        <p class="eyebrow" id="eyebrow">Order</p>
         <p class="summary"></p>
         <div class="footer">
           <div class="actions" role="group" aria-label="Decide on this order">
@@ -133,8 +133,9 @@ class OrderCard extends HTMLElement {
       if (!button || button.disabled || !this.#interactive) return;
       // Set from the schema's enum: "approve" or "reject".
       const decision = button.dataset.decision === "approve" ? "approve" : "reject";
-      // The buttons are disabled while the answer is sent: keep focus in the card, not lost to
-      // the page. The status region announces the decision once it is stored.
+      // The buttons are disabled while the answer is sent: keep focus in the card (a group
+      // named "Order"), not lost to the page. The status region announces the decision once
+      // it is stored.
       root.querySelector('[part="card"]').focus();
       this.dispatchEvent(new CustomEvent("lq-answer", { detail: { values: { decision } }, bubbles: true, composed: true }));
     });
