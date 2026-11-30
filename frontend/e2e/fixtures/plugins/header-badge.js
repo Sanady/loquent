@@ -14,8 +14,10 @@ export default function setup(lq) {
     // Read-only hooks: the theme the page shows, and the server config.
     const theme = lq.useTheme();
     const { config } = lq.useConfig();
-    const label = `${config?.app_name ?? "Loquent"} demo, ${theme.id} theme`;
-    return h("span", { className: "hb-badge", title: label, "aria-label": label }, "Demo");
+    // The badge reads "Demo"; screen readers also hear the app and theme, as visually hidden
+    // text (an aria-label on a plain <span> is not reliably announced).
+    const detail = `${config?.app_name ?? "Loquent"}, ${theme.id} theme`;
+    return h("span", { className: "hb-badge" }, "Demo", h("span", { className: "hb-visually-hidden" }, `: ${detail}`));
   }
 
   lq.registerPart(

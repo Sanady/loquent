@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { api as defaultApi } from "./api/client";
 import { AppearancePanel, SafeModeBanner, type PanelSection } from "./components/AppearancePanel";
 import { Composer } from "./components/Composer";
@@ -436,6 +436,44 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
   );
 }
 
+/** The current address with `?safe=1`: the page without plugins or personal appearance. */
+export function safeModeHref(loc: Pick<Location, "pathname" | "search" | "hash"> = window.location): string {
+  const q = new URLSearchParams(loc.search);
+  q.set("safe", "1");
+  return `${loc.pathname}?${q.toString()}${loc.hash}`;
+}
+
+/**
+ * The last line of defence: an error nothing else caught (a broken built-in, or plugin code
+ * that got past its PluginBoundary) shows a plain screen with a way out, never a blank page.
+ * It is themed by the root's tokens, which stay applied.
+ */
+export class AppErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="lq-root" {...part("app")}>
+        <main className="lq-fatal" role="alert">
+          <h1>Something went wrong.</h1>
+          <p>Reload the page to try again. If it keeps happening, open it in safe mode, without plugins or your custom appearance.</p>
+          <div className="lq-fatal-actions">
+            <button type="button" className="lq-btn lq-btn-primary" onClick={() => window.location.reload()}>
+              Reload
+            </button>
+            <a className="lq-btn" href={safeModeHref()}>
+              Open in safe mode
+            </a>
+          </div>
+        </main>
+      </div>
+    );
+  }
+}
+
 export interface PluginOptions {
   /** Where plugins register (default: a new one per App). */
   registry?: PluginRegistry;
@@ -447,10 +485,12 @@ export interface PluginOptions {
 export function App({ store = appStore, api = defaultApi, plugins }: { store?: AppStore; api?: PrefsApi; plugins?: PluginOptions }) {
   const [registry] = useState(() => plugins?.registry ?? createPluginRegistry());
   return (
-    <StoreProvider store={store}>
-      <PluginContext.Provider value={registry}>
-        <Shell api={api} registry={registry} importer={plugins?.importer} />
-      </PluginContext.Provider>
-    </StoreProvider>
+    <AppErrorBoundary>
+      <StoreProvider store={store}>
+        <PluginContext.Provider value={registry}>
+          <Shell api={api} registry={registry} importer={plugins?.importer} />
+        </PluginContext.Provider>
+      </StoreProvider>
+    </AppErrorBoundary>
   );
 }

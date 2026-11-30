@@ -87,8 +87,18 @@
     text-align: center;
   }
   .lq-fatal p {
+    max-width: 44ch;
     margin: 0 0 var(--lq-space-3);
     color: var(--lq-text-muted);
+  }
+  .lq-fatal-actions {
+    display: flex;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: var(--lq-space-2);
+  }
+  .lq-fatal-actions a.lq-btn {
+    text-decoration: none;
   }
 
   @media (prefers-reduced-motion: reduce) {

@@ -45,28 +45,27 @@ def test_order_card_answers_match_its_schema():
 
 
 def test_jsx_kit_files_exist():
-    for name in ("vite.config.js", "lq-react-shim.js", "README.md"):
+    for name in ("vite.config.js", "lq-react-shim.js", "lq-react-dom-shim.js", "README.md"):
         assert (JSX / name).is_file(), name
 
 
-def test_jsx_shim_exports_what_the_config_aliases():
+def test_jsx_kit_aliases_are_exact_and_point_at_the_shims():
+    # The shims' exports are checked against the real React in frontend/src/plugins/jsxkit.test.ts.
     config = (JSX / "vite.config.js").read_text(encoding="utf-8")
-    shim = (JSX / "lq-react-shim.js").read_text(encoding="utf-8")
-    block = re.search(r"alias:\s*\{(.*?)\}", config, flags=re.DOTALL)
-    assert block, "vite.config.js has no resolve.alias object"
-    aliases = dict(re.findall(r'"([\w/-]+)":\s*(\w+)', block.group(1)))
-    assert {"react", "react-dom", "react/jsx-runtime"} <= set(aliases), aliases
-    assert set(aliases.values()) == {"SHIM"}, aliases
-    assert re.search(r'const SHIM = .*"\./lq-react-shim\.js"', config)
-    # The shim reads the app's own React from window.lq and exports what JSX needs.
-    assert "window.lq" in shim
-    exported = set(re.findall(r"export (?:const|function) (\w+)", shim))
-    # `export const { a, b } = React;` and `export { a as b };`
-    exported |= {
-        n.strip().split(" as ")[-1]
-        for names in re.findall(r"export (?:const )?\{([^}]*)\}", shim)
-        for n in names.split(",")
-        if n.strip()
+    aliases = {
+        find.replace("\\/", "/"): target
+        for find, target in re.findall(r"find: /\^(.+?)\$/, replacement: (\w+)", config)
     }
-    assert {"jsx", "jsxs", "Fragment", "createElement", "useState", "createPortal"} <= exported
-    assert "export default" in shim
+    assert aliases == {
+        "react": "REACT",
+        "react/jsx-runtime": "REACT",
+        "react/jsx-dev-runtime": "REACT",
+        "react-dom": "REACT_DOM",
+        "react-dom/client": "REACT_DOM",
+    }
+    assert re.search(r'const REACT = .*"\./lq-react-shim\.js"', config)
+    assert re.search(r'const REACT_DOM = .*"\./lq-react-dom-shim\.js"', config)
+    for shim in ("lq-react-shim.js", "lq-react-dom-shim.js"):
+        source = (JSX / shim).read_text(encoding="utf-8")
+        assert "window?.lq" in source and "export default" in source, shim
+    assert "vite@^8" in (JSX / "README.md").read_text(encoding="utf-8")

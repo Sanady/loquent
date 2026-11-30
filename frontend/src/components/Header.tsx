@@ -1,7 +1,7 @@
 import { useMemo, type ReactNode, type Ref } from "react";
 import { part } from "../parts";
 import { usePlugins, type HeaderAction } from "../plugins/api";
-import { PluginAction, Slot } from "../plugins/Slot";
+import { PluginAction, runAction, Slot } from "../plugins/Slot";
 import { useApp } from "../storeContext";
 import { plainTitle } from "../text";
 import { IconLogout, IconPalette, IconPlus, IconSidebar } from "./icons";
@@ -90,16 +90,16 @@ export function Header({
 
   // The same buttons as data, for a custom element header (`el.actions`), which cannot render
   // React nodes: built in ("new-chat", "appearance", "sign-out") and plugin actions, in order.
-  const actionList = useMemo<readonly HeaderAction[]>(
-    () =>
-      Object.freeze([
-        ...(!navId ? [{ id: "new-chat", label: "New chat", onClick: newThread }] : []),
-        ...pluginActions,
-        ...(onAppearance ? [{ id: "appearance", label: "Appearance", onClick: onAppearance }] : []),
-        ...(canLogout ? [{ id: "sign-out", label: "Sign out", onClick: () => void logout() }] : []),
-      ]),
-    [navId, newThread, pluginActions, onAppearance, canLogout, logout],
-  );
+  // Each onClick is the element's to call: a failure is logged, never thrown into its code.
+  const actionList = useMemo<readonly HeaderAction[]>(() => {
+    const all: HeaderAction[] = [
+      ...(!navId ? [{ id: "new-chat", label: "New chat", onClick: newThread }] : []),
+      ...pluginActions,
+      ...(onAppearance ? [{ id: "appearance", label: "Appearance", onClick: onAppearance }] : []),
+      ...(canLogout ? [{ id: "sign-out", label: "Sign out", onClick: () => void logout() }] : []),
+    ];
+    return Object.freeze(all.map((a) => Object.freeze({ id: a.id, label: a.label, onClick: () => runAction(a) })));
+  }, [navId, newThread, pluginActions, onAppearance, canLogout, logout]);
 
   return <Slot name="header" Default={HeaderView} props={{ title, actions, navToggle }} elementProps={{ actions: actionList }} />;
 }

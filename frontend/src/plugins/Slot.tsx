@@ -21,10 +21,21 @@ const logged = new WeakSet<object>();
 const builtinErrors = new WeakSet<object>();
 const isBuiltinError = (e: unknown) => !!e && typeof e === "object" && builtinErrors.has(e);
 
+function logOnce(source: object, what: string, error: unknown) {
+  if (logged.has(source)) return;
+  logged.add(source);
+  console.error(`[loquent] plugin ${what} failed`, error);
+}
+
 /**
- * Isolates plugin code that throws while rendering: it shows `fallback` instead and logs the
- * error once per registration (`source`; `what` names it in the log). An error from a built-in
- * part inside a plugin's wrapper is not the plugin's: it is passed on, as without the plugin.
+ * Isolates plugin code that throws while rendering: it shows `fallback` (the plain built-in)
+ * instead and logs the error once per registration (`source`; `what` names it in the log).
+ *
+ * An error marked as the built-in's (thrown inside the `Default` a wrapper rendered) may still
+ * come from plugin content passed into `Default` as props. So it is not logged at once: the
+ * fallback renders the built-in with the original props. If that throws again, the built-in
+ * is really broken and the error goes on, as without the plugin, never logged as the plugin's.
+ * If the fallback renders, the plugin's props were to blame, and it is logged then.
  */
 export class PluginBoundary extends Component<
   { what: string; source: object; fallback: ReactNode; children: ReactNode },
@@ -35,18 +46,18 @@ export class PluginBoundary extends Component<
     return { failed: true, error };
   }
   componentDidCatch(error: unknown, _info: ErrorInfo) {
-    if (isBuiltinError(error) || logged.has(this.props.source)) return;
-    logged.add(this.props.source);
-    console.error(`[loquent] plugin ${this.props.what} failed`, error);
+    if (!isBuiltinError(error)) logOnce(this.props.source, this.props.what, error);
+  }
+  componentDidUpdate() {
+    // The fallback committed: an error marked as the built-in's came from the plugin's props.
+    if (this.state.failed && isBuiltinError(this.state.error)) logOnce(this.props.source, this.props.what, this.state.error);
   }
   render() {
-    if (!this.state.failed) return this.props.children;
-    if (isBuiltinError(this.state.error)) throw this.state.error;
-    return this.props.fallback;
+    return this.state.failed ? this.props.fallback : this.props.children;
   }
 }
 
-/** Marks an error thrown by the built-in part a plugin wraps, and passes it on. */
+/** Marks an error thrown inside the built-in part a plugin wraps, and passes it on. */
 class BuiltinGuard extends Component<{ children: ReactNode }, { failed: boolean; error: unknown }> {
   state = { failed: false, error: undefined as unknown };
   static getDerivedStateFromError(error: unknown) {
@@ -70,14 +81,28 @@ export function onCaughtError(error: unknown, info: { componentStack?: string; e
     console.error(error);
     return;
   }
-  const name = info.errorBoundary?.constructor?.name || "Anonymous";
+  // The component that threw: the first frame of the component stack ("    at Name (...)").
+  const component = info.componentStack?.match(/^\s*at ([\w$.]+)/m)?.[1];
+  const boundary = info.errorBoundary?.constructor?.name || "Anonymous";
   console.error(
     "%o\n\n%s\n\n%s\n",
     error,
-    "The above error occurred in one of your React components.",
-    `React will try to recreate this component tree from scratch using the error boundary you provided, ${name}.`,
+    component ? `The above error occurred in the <${component}> component.` : "The above error occurred in one of your React components.",
+    `React will try to recreate this component tree from scratch using the error boundary you provided, ${boundary}.`,
   );
 }
+
+/** Run a header action's onClick, logging (never throwing) when it fails. */
+export function runAction(action: HeaderAction): void {
+  try {
+    action.onClick();
+  } catch (e) {
+    console.error(`[loquent] header action "${action.id}" failed`, e);
+  }
+}
+
+/** Custom element tags a widget waited for in vain, warned about once each. */
+const neverDefined = new Set<string>();
 
 const guardedDefaults = new WeakMap<object, ComponentType<object>>();
 
@@ -120,7 +145,7 @@ function useDefined(tag: string | null): boolean {
  * whenever one changes), and an `lq-answer` CustomEvent from it passed to `onAnswer`. It is
  * only rendered once the element is defined, so the element's own property setters run.
  */
-function CustomElement({
+export function CustomElement({
   tag,
   properties,
   onAnswer,
@@ -132,14 +157,23 @@ function CustomElement({
   children?: ReactNode;
 }) {
   const ref = useRef<HTMLElement>(null);
-  const assigned = useRef(new Map<string, unknown>());
+  // What was assigned, and to which element: a new element (another tag) starts afresh.
+  const assigned = useRef<{ el: Element | null; values: Map<string, unknown> }>({ el: null, values: new Map() });
   useLayoutEffect(() => {
     const el = ref.current as (HTMLElement & Record<string, unknown>) | null;
     if (!el) return;
+    if (assigned.current.el !== el) assigned.current = { el, values: new Map() };
+    const { values } = assigned.current;
     for (const [k, v] of Object.entries(properties)) {
-      if (assigned.current.has(k) && Object.is(assigned.current.get(k), v)) continue;
+      if (values.has(k) && Object.is(values.get(k), v)) continue;
       el[k] = v;
-      assigned.current.set(k, v);
+      values.set(k, v);
+    }
+    // A property no longer passed is cleared, not left stale.
+    for (const k of [...values.keys()]) {
+      if (k in properties) continue;
+      el[k] = undefined;
+      values.delete(k);
     }
   });
   const answer = useRef(onAnswer);
@@ -152,7 +186,7 @@ function CustomElement({
     const on = (e: Event) => answer.current?.((e as CustomEvent).detail);
     el.addEventListener("lq-answer", on);
     return () => el.removeEventListener("lq-answer", on);
-  }, []);
+  }, [tag]);
   return createElement(tag, { ref }, children);
 }
 
@@ -206,13 +240,7 @@ export function Slot<P extends object>({
 
 /** A plugin's header action (`lq.addHeaderAction`). */
 export function PluginAction({ action }: { action: HeaderAction }) {
-  const onClick = () => {
-    try {
-      action.onClick();
-    } catch (e) {
-      console.error(`[loquent] header action "${action.id}" failed`, e);
-    }
-  };
+  const onClick = () => runAction(action);
   return (
     <PluginBoundary what={`header action "${action.id}"`} source={action} fallback={null}>
       <button type="button" className="lq-icon-btn" aria-label={action.label} title={action.label} data-lq-action={action.id} onClick={onClick}>
@@ -226,6 +254,8 @@ export function PluginAction({ action }: { action: HeaderAction }) {
  * A widget drawn by a plugin (`lq.registerWidget`): a React component, or a custom element that
  * gets `args`, `answer` and `interactive` as properties and answers with an `lq-answer` event.
  * The host keys it by registration, so a new registration starts with a fresh error boundary.
+ * A custom element shows Pending until it is defined; still undefined once plugins have loaded,
+ * it shows the fallback (with a one-time warning) until it is.
  */
 export function PluginWidget({
   item,
@@ -243,10 +273,20 @@ export function PluginWidget({
   fallback: ReactNode;
 }) {
   const { disabled, submit } = useAnswer(item, interactive && item.answer === undefined);
+  const loading = usePlugins().loading();
   const { C } = entry;
   const tag = typeof C === "string" ? C : null;
   const defined = useDefined(tag);
-  if (tag && !defined) return <Pending />;
+  const missing = !!tag && !defined && !loading;
+  useEffect(() => {
+    if (!missing || neverDefined.has(tag!)) return;
+    neverDefined.add(tag!);
+    console.warn(
+      `[loquent] widget "${tool}": the custom element <${tag}> is not defined after plugins loaded, so the fallback shows. ` +
+        `Define it with customElements.define("${tag}", ...) before or in setup.`,
+    );
+  }, [missing, tag, tool]);
+  if (tag && !defined) return loading ? <Pending /> : fallback;
   return (
     <PluginBoundary what={`widget "${tool}"`} source={entry} fallback={fallback}>
       <div className="lq-widget" {...part("widget")} data-widget={tool}>

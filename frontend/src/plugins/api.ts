@@ -7,7 +7,8 @@
  * Nothing that changes the app's state (the store, its actions) is reachable from here.
  */
 import * as React from "react";
-import * as ReactDOM from "react-dom";
+import * as ReactDOMBase from "react-dom";
+import { createRoot, hydrateRoot } from "react-dom/client";
 import { createContext, useContext, useMemo, useSyncExternalStore, type ComponentType, type ReactNode } from "react";
 import { useStore } from "zustand";
 import type { AppConfig, User } from "../api/client";
@@ -16,6 +17,12 @@ import { isWidgetTool, type Item, type RunState } from "../state/reducer";
 import type { AppStore } from "../state/store";
 import { plainTitle } from "../text";
 import { useThemeInfo } from "../themeContext";
+
+/**
+ * `lq.ReactDOM`: the app's react-dom, plus `createRoot` and `hydrateRoot` from react-dom/client
+ * (a plugin rendering React into its own custom element's shadow root needs a root).
+ */
+const ReactDOM = Object.freeze({ ...ReactDOMBase, createRoot, hydrateRoot });
 
 /** The parts a plugin may replace or wrap, each rendered through a Slot. */
 export const SLOT_PARTS = ["header", "sidebar", "empty-state", "message", "composer", "login"] as const;

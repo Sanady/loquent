@@ -13,7 +13,11 @@ export default defineConfig({
   plugins: [react()],
   // assetsInlineLimit 0: the server CSP has no data: in font-src, so KaTeX fonts must be files.
   build: { outDir: "../src/loquent/server/static", emptyOutDir: true, assetsInlineLimit: 0 },
-  server: { proxy: { "/api": "http://127.0.0.1:8000", "/branding": "http://127.0.0.1:8000" } },
+  // fs.allow: this folder, plus the plugin JSX kit, which src/plugins/jsxkit.test.ts imports.
+  server: {
+    proxy: { "/api": "http://127.0.0.1:8000", "/branding": "http://127.0.0.1:8000" },
+    fs: { allow: [".", "../examples/plugins/jsx"] },
+  },
   // css.include: theme tests read the real src/styles/**/*.css and src/fonts/*.css (?raw) to check
   // tokens and the component lint; vitest blanks any CSS not listed here. OWN_CSS is anchored to src/
   // and excludes node_modules (e.g. katex/dist/*.css) so only our CSS is processed.

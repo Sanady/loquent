@@ -438,7 +438,8 @@ full guide comes later; this is the API as it stands. Each `.js` / `.mjs` file d
 `plugins/<file>` relative to the page's base (so sub-path hosting works). `lq` is also on
 `window.lq`. Examples, with no build step, are in `examples/plugins/`: `header-badge.js` (React)
 and `order-card.js` (a Web Component widget), plus `jsx/`, a Vite library-mode setup for
-plugins written in JSX.
+plugins written in JSX, whose two shims (`lq-react-shim.js`, `lq-react-dom-shim.js`) map
+`react`, the JSX runtime, `react-dom` and `react-dom/client` to `lq.React` and `lq.ReactDOM`.
 
 **Plugins are trusted code.** A plugin runs in the page with the same access as Loquent itself:
 it can read everything the user sees, make requests as the user, block keyboard shortcuts
@@ -449,7 +450,7 @@ is the recovery path**: it loads the page with no plugin JS or CSS at all.
 | `lq.` | What it does |
 |---|---|
 | `version` | `"1.0.0"`, semver'd with the styling contract. The plugin API surface (`SLOT_PARTS` and the keys of `lq`) is pinned in `src/__snapshots__/plugin-api.json`; changing it means bumping `lq.version`. |
-| `React`, `ReactDOM` | The app's own instances: use these, never a second copy. |
+| `React`, `ReactDOM` | The app's own instances: use these, never a second copy. `ReactDOM` is react-dom plus `createRoot` and `hydrateRoot` from react-dom/client (for a plugin that renders React into its own element's shadow root). |
 | `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar`, `empty-state`, `message`, `composer`, `login`. A replacement gets the part's props; a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
 | `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`. `interactive` is false while a run is starting or running, or once answered. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. |
 | `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. A repeated `id` replaces the earlier action. |
@@ -478,9 +479,16 @@ is the recovery path**: it loads the page with no plugin JS or CSS at all.
   wrapper that throws while rendering gives way to the built-in part, a widget to the
   built-in fallback, and a header action to nothing; each is logged once, and React does not
   log it again. Registering again (a fixed component) starts over with a fresh boundary. A
-  throwing `onClick` is logged. In wrap mode, an error thrown by the built-in `Default` is not
-  the plugin's: it is not logged as a plugin failure and goes on to the app's own handling, as
-  it would without the plugin.
+  throwing `onClick` is logged.
+- **Errors inside a wrapped `Default`.** An error thrown inside the `Default` a wrapper renders
+  may be the built-in's, or come from plugin content passed into it (a badge in
+  `props.actions`). Either way the plain built-in is rendered with the original props. If that
+  renders, the plugin was to blame and it is logged as the plugin's. If it throws again, the
+  built-in itself is broken: that is never logged as a plugin failure, and it goes on as it
+  would without plugins.
+- **The app error screen.** An error nothing else catches (a broken built-in part, say) shows a
+  plain, themed "Something went wrong." screen with **Reload** and **Open in safe mode**
+  (`?safe=1`), never a blank page.
 - **Late registration.** Registering from async code after `setup` returns still works: the UI
   re-renders whenever a plugin registers something.
 
@@ -501,11 +509,18 @@ shows "Preparing…". Errors are isolated as above.
   the element dispatches an **`lq-answer`** `CustomEvent` whose `detail` is the answer, such as
   `{values: {decision: "approve"}}`. It may be dispatched from inside the shadow root with
   `bubbles: true, composed: true`. Loquent submits it like `submit(value)`; an answer while
-  not interactive is ignored, and the server validates it against the tool's schema.
+  not interactive is ignored, and the server validates it against the tool's schema. A tag
+  still undefined once plugins have loaded shows the built-in fallback, with a one-time console
+  warning, until it is defined.
+- **When properties arrive.** Loquent assigns the properties after React has created and
+  connected the element, so `connectedCallback` runs before `args` is set: render from
+  property setters (as `order-card.js` does), not from `connectedCallback`. A property no
+  longer passed is set to `undefined`.
 - **Parts.** A replacement element gets `el.props`, the part's props object. For `header` it
   also gets `el.actions`: the header's buttons as data, `[{id, label, onClick}]` in order
   (plugin actions and the built-in `new-chat`, `appearance` and `sign-out` that apply), since
-  an element cannot render React nodes. In wrap mode the built-in part is rendered as the
+  an element cannot render React nodes. Each `onClick` logs a failure instead of throwing
+  into the element's code. In wrap mode the built-in part is rendered as the
   element's light-DOM children: show it with a `<slot>`.
 - **Theme tokens.** `--lq-*` tokens are CSS custom properties, which inherit into shadow DOM:
   `var(--lq-accent)`, `var(--lq-surface)`, `var(--lq-font-body)` and the rest work inside the

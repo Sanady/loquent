@@ -36,8 +36,11 @@ test.beforeEach(async ({ page }) => {
 test("the header badge plugin wraps the header and keeps its buttons", async ({ page }) => {
   const badge = page.locator('[data-lq-part~="header"] .hb-badge');
   await expect(badge).toBeVisible();
-  await expect(badge).toHaveText("Demo");
-  await expect(badge).toHaveAttribute("aria-label", /theme/);
+  // "Demo" on screen; the app and theme as visually hidden text for screen readers.
+  await expect(badge).toHaveText(/^Demo: Chat, \w[\w-]* theme$/);
+  await expect(badge.locator(".hb-visually-hidden")).toHaveText(": Chat, graphite theme");
+  expect(await badge.locator(".hb-visually-hidden").evaluate((el) => el.getBoundingClientRect().width)).toBeLessThanOrEqual(1);
+  expect(await badge.getAttribute("aria-label")).toBeNull();
   // props.actions passed on: the built-in Appearance button is still there, after the badge.
   await expect(page.getByRole("button", { name: "Appearance" })).toBeVisible();
   // Its stylesheet (header-badge.css) was linked.
@@ -74,10 +77,17 @@ test("the order card renders in its shadow root and answers with lq-answer", asy
   await expect(el.locator("xpath=..")).toHaveAttribute("data-widget", "order_card");
   await expect(el.locator("xpath=..")).toHaveClass(/lq-widget/);
 
-  // Approve: the agent continues with the answer, and the card shows it, disabled.
-  await el.getByRole("button", { name: "Approve" }).click();
+  // The status region is there (empty) before any decision, so the decision is announced.
+  await expect(el.getByRole("status")).toHaveText("");
+  expect(await el.getByRole("button", { name: "Approve" }).getAttribute("aria-pressed")).toBeNull();
+
+  // Approve (by keyboard): the agent continues with the answer, and the card shows it, disabled.
+  await el.getByRole("button", { name: "Approve" }).focus();
+  await page.keyboard.press("Enter");
   await expect(log(page).getByText("Order approved.")).toBeVisible();
   await expect(el.getByRole("status")).toHaveText("Approved");
+  // Focus stayed in the card (on it), not lost to the page when the buttons were disabled.
+  expect(await el.evaluate((node) => node.shadowRoot?.activeElement?.getAttribute("part"))).toBe("card");
   await expect(el.getByRole("button", { name: "Approve" })).toBeDisabled();
   await expect(el.getByRole("button", { name: "Reject" })).toBeDisabled();
 });
@@ -127,4 +137,24 @@ test("the reset shortcut still opens the Appearance panel with plugins loaded", 
   const dialog = page.getByRole("dialog");
   await expect(dialog).toBeVisible();
   await expect(dialog.getByRole("button", { name: "Reset appearance" })).toBeFocused();
+});
+
+test("an error nothing else catches shows the app error screen, not a blank page", async ({ page }) => {
+  // A config the built-in chat cannot render (hide must be a list): a broken built-in.
+  await page.route("**/api/config", async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, json: { ...(await res.json()), hide: 5 } });
+  });
+  await page.goto("/");
+  const alert = page.getByRole("alert");
+  await expect(alert.getByRole("heading", { name: "Something went wrong." })).toBeVisible();
+  await expect(alert.getByRole("button", { name: "Reload" })).toBeVisible();
+  const safe = alert.getByRole("link", { name: "Open in safe mode" });
+  await expect(safe).toHaveAttribute("href", "/?safe=1");
+  // Themed by the tokens: the page background is the theme's, not the browser default.
+  const bg = await page.locator(".lq-fatal").evaluate((el) => getComputedStyle(el).backgroundColor);
+  expect(bg).not.toBe("rgba(0, 0, 0, 0)");
+  await page.unroute("**/api/config");
+  await safe.click();
+  await expect(page.getByRole("region", { name: "Safe mode" })).toBeVisible();
 });

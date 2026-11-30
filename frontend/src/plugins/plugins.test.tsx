@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen, waitFor } from "@testing-library/react"
 import * as React from "react";
 import * as ReactDOM from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
-import { App } from "../App";
+import { App, safeModeHref } from "../App";
 import { MessageList } from "../components/MessageList";
 import type { AppConfig } from "../api/client";
 import { applyEvents, emptyView, setPluginWidgetTools, type Item } from "../state/reducer";
@@ -176,6 +176,29 @@ describe("plugin parts", () => {
     expect(errorSpy.mock.calls[0][1]).toBe(err);
   });
 
+  it("a wrapper that passes a throwing child into Default gets the plain built-in, logged once as the plugin's", async () => {
+    const err = new Error("badge boom");
+    const Badge = () => {
+      throw err;
+    };
+    await renderApp({
+      "badge.js": (lq) =>
+        lq.registerPart(
+          "header",
+          ({ Default, actions, ...props }: { Default: React.ComponentType<{ actions: React.ReactNode }>; actions: React.ReactNode }) =>
+            h(Default, { ...props, actions: h(React.Fragment, null, h(Badge), actions) }),
+          { mode: "wrap" },
+        ),
+    });
+    // The page survives with the built-in header and its buttons.
+    const header = document.querySelector('[data-lq-part~="header"]')!;
+    expect(header).not.toBeNull();
+    expect(header.querySelector('button[aria-label="Appearance"]')).not.toBeNull();
+    expect(screen.queryByRole("alert")).toBeNull();
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy).toHaveBeenCalledWith('[loquent] plugin part "header" failed', err);
+  });
+
   it("re-registering a part gives it a fresh error boundary", () => {
     const registry = createPluginRegistry();
     const lq = createLq(readyStore(), registry);
@@ -234,7 +257,12 @@ describe("plugin parts", () => {
     render(<AppBoundary>{h(Boom)}</AppBoundary>, { onCaughtError });
     expect(errorSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy.mock.calls[0][1]).toBe(err);
+    // Named from the first frame of the component stack, as React does.
+    expect(String(errorSpy.mock.calls[0][2])).toBe("The above error occurred in the <Boom> component.");
     expect(String(errorSpy.mock.calls[0][3])).toContain("AppBoundary");
+    errorSpy.mockClear();
+    onCaughtError(err, { componentStack: "" });
+    expect(String(errorSpy.mock.calls[0][2])).toBe("The above error occurred in one of your React components.");
     // A PluginBoundary's catch is skipped: it logs the error itself, once.
     errorSpy.mockClear();
     onCaughtError(err, { errorBoundary: new PluginBoundary({ what: "x", source: {}, fallback: null, children: null }) });
@@ -310,6 +338,26 @@ describe("plugin parts", () => {
     const importer = importerFor({ "login.js": (lq) => lq.registerPart("login", () => h("main", { "data-testid": "x-login" })) });
     render(<App store={store} api={api} plugins={{ registry, importer }} />);
     expect(await screen.findByTestId("x-login")).toBeTruthy();
+  });
+});
+
+describe("the app error screen", () => {
+  it("an error nothing else caught shows a themed screen with Reload and safe mode, not a blank page", async () => {
+    history.replaceState(null, "", "/chat?x=1#t=abc");
+    const api = fakeApi(defaultConfig({ hide: 5 as never }));
+    const store = createAppStore(api, { pageQuery: () => ({}) });
+    const { container } = render(<App store={store} api={api} />, { onCaughtError });
+    const alert = await screen.findByRole("alert");
+    expect(alert.closest('[data-lq-part~="app"]')).not.toBeNull();
+    expect(screen.getByRole("heading", { name: "Something went wrong." })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Reload" })).toBeTruthy();
+    expect(screen.getByRole("link", { name: "Open in safe mode" }).getAttribute("href")).toBe("/chat?x=1&safe=1#t=abc");
+    expect(container.querySelector(".lq-fatal")).not.toBeNull();
+  });
+
+  it("safeModeHref keeps the path, query and hash", () => {
+    expect(safeModeHref({ pathname: "/", search: "", hash: "" })).toBe("/?safe=1");
+    expect(safeModeHref({ pathname: "/a/", search: "?safe=0&t=x", hash: "#t=1" })).toBe("/a/?safe=1&t=x#t=1");
   });
 });
 
@@ -524,7 +572,12 @@ describe("the lq object", () => {
   it("lq.React is the app React", () => {
     const lq = createLq(readyStore(), createPluginRegistry());
     expect(lq.React).toBe(React);
-    expect(lq.ReactDOM).toBe(ReactDOM);
+    // The app's react-dom, plus createRoot and hydrateRoot from react-dom/client.
+    expect(lq.ReactDOM.createPortal).toBe(ReactDOM.createPortal);
+    expect(lq.ReactDOM.flushSync).toBe(ReactDOM.flushSync);
+    expect(typeof lq.ReactDOM.createRoot).toBe("function");
+    expect(typeof lq.ReactDOM.hydrateRoot).toBe("function");
+    expect(Object.isFrozen(lq.ReactDOM)).toBe(true);
     expect(lq.version).toBe("1.0.0");
     expect(Object.isFrozen(lq)).toBe(true);
   });

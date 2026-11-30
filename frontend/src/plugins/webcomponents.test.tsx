@@ -10,7 +10,7 @@ import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpe
 import type { WidgetItem } from "../widgets/registry";
 import { createLq, createPluginRegistry, isCustomElementName, PluginContext, type HeaderAction, type Lq, type PluginRegistry } from "./api";
 import type { Importer } from "./loader";
-import { onCaughtError, Slot } from "./Slot";
+import { CustomElement, onCaughtError, Slot } from "./Slot";
 
 vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
 
@@ -160,6 +160,7 @@ describe("custom element widgets", () => {
   it("shows Pending until the element is defined, then the element", async () => {
     const tag = nextTag("late-card");
     const registry = createPluginRegistry();
+    registry.setLoading(true);
     createLq(readyStore(), registry).registerWidget("order_card", tag);
     const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
     expect(container.querySelector(tag)).toBeNull();
@@ -176,6 +177,25 @@ describe("custom element widgets", () => {
     // Assigned after the upgrade: the element's own setters ran.
     expect(el.sets).toEqual(expect.arrayContaining(["args", "answer", "interactive"]));
     expect(container.querySelector(".lq-widget-pending")).toBeNull();
+  });
+
+  it("a tag still undefined once plugins have loaded shows the fallback, warns once, and renders when defined", async () => {
+    const tag = nextTag("never-card");
+    const registry = createPluginRegistry();
+    registry.setLoading(true);
+    createLq(readyStore(), registry).registerWidget("order_card", tag);
+    const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem(), pluginItem({ id: "call-2" })]);
+    expect(container.querySelectorAll(".lq-widget-pending")).toHaveLength(2);
+    act(() => registry.setLoading(false));
+    expect(container.querySelectorAll(".lq-widget-fallback")).toHaveLength(2);
+    const warned = warnSpy.mock.calls.filter((c) => String(c[0]).includes(`<${tag}> is not defined`));
+    expect(warned).toHaveLength(1);
+    expect(String(warned[0][0])).toContain('widget "order_card"');
+    await act(async () => {
+      defineProbe(tag);
+      await customElements.whenDefined(tag);
+    });
+    await waitFor(() => expect(container.querySelectorAll(tag)).toHaveLength(2));
   });
 
   it("an element that throws while its properties are set falls back, logged once and only once", () => {
@@ -211,6 +231,26 @@ describe("custom element parts", () => {
     expect(typeof el.actions![1].onClick).toBe("function");
     // Replace mode: no built-in children.
     expect(el.children).toHaveLength(0);
+  });
+
+  it("an action that throws through el.actions is logged, never thrown into the element", async () => {
+    const tag = nextTag("my-header");
+    defineProbe(tag);
+    const err = new Error("action boom");
+    const { container } = await renderApp((lq) => {
+      lq.addHeaderAction({ id: "bad", label: "Bad", onClick: () => { throw err; } });
+      lq.registerPart("header", tag);
+    });
+    const el = (await waitFor(() => {
+      const found = container.querySelector(tag);
+      expect(found).not.toBeNull();
+      return found;
+    })) as Probe;
+    const bad = el.actions!.find((a) => a.id === "bad")!;
+    expect(() => bad.onClick()).not.toThrow();
+    expect(errorSpy).toHaveBeenCalledWith('[loquent] header action "bad" failed', err);
+    expect(Object.isFrozen(el.actions)).toBe(true);
+    expect(Object.isFrozen(bad)).toBe(true);
   });
 
   it("the actions open the panel from a custom element header", async () => {
@@ -275,6 +315,39 @@ describe("custom element parts", () => {
     expect(screen.getByTestId("default")).toBeTruthy();
     expect(errorSpy).toHaveBeenCalledTimes(1);
     expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin part "composer" failed');
+  });
+});
+
+describe("the property bridge", () => {
+  it("a property no longer passed is cleared", () => {
+    const tag = nextTag("bridge-el");
+    defineProbe(tag);
+    const { container, rerender } = render(<CustomElement tag={tag} properties={{ args: { a: 1 }, actions: ["x"] }} />);
+    const el = container.querySelector(tag) as Probe;
+    expect(el.actions).toEqual(["x"]);
+    rerender(<CustomElement tag={tag} properties={{ args: { a: 1 } }} />);
+    expect(el.actions).toBeUndefined();
+    expect(el.args).toEqual({ a: 1 });
+  });
+
+  it("a tag change on the same mount moves the listener and assigns every property afresh", () => {
+    const [a, b] = [nextTag("first-el"), nextTag("second-el")];
+    defineProbe(a);
+    defineProbe(b);
+    const onAnswer = vi.fn();
+    const props = { args: { a: 1 }, interactive: true };
+    const { container, rerender } = render(<CustomElement tag={a} properties={props} onAnswer={onAnswer} />);
+    const first = container.querySelector(a) as Probe;
+    rerender(<CustomElement tag={b} properties={props} onAnswer={onAnswer} />);
+    const second = container.querySelector(b) as Probe;
+    expect(second).not.toBeNull();
+    // Same values, new element: assigned again, not skipped as unchanged.
+    expect(second.sets.sort()).toEqual(["args", "interactive"]);
+    expect(second.args).toBe(props.args);
+    first.dispatchEvent(new CustomEvent("lq-answer", { detail: "old" }));
+    expect(onAnswer).not.toHaveBeenCalled();
+    second.dispatchEvent(new CustomEvent("lq-answer", { detail: "new" }));
+    expect(onAnswer).toHaveBeenCalledWith("new");
   });
 });
 
