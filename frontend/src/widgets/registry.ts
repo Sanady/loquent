@@ -37,8 +37,9 @@ function WidgetHost({ item, interactive }: { item: WidgetItem; interactive: bool
   if (!args || message === undefined) return fallback;
 
   const tool = widgetTool(item);
-  const C = plugins.widget(tool);
-  if (C) return createElement(PluginWidget, { item, tool, args, C, interactive, fallback });
+  // Keyed by registration: a plugin that registers again gets a fresh widget and error boundary.
+  const entry = plugins.widget(tool);
+  if (entry) return createElement(PluginWidget, { key: entry.id, item, tool, args, entry, interactive, fallback });
 
   switch (item.widget) {
     case "confirm":

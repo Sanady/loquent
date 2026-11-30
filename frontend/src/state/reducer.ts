@@ -51,6 +51,11 @@ export function setPluginWidgetTools(names: readonly string[]): void {
   pluginWidgets = new Set(names.filter((n) => !(n in WIDGETS)));
 }
 
+/** True for a widget tool the server offers: a built-in, or a plugin's (`plugin_widgets`). */
+export function isWidgetTool(name: string): boolean {
+  return name in WIDGETS || pluginWidgets.has(name);
+}
+
 export function emptyView(): ThreadView {
   return { items: [], run: "idle", lastSeq: 0 };
 }

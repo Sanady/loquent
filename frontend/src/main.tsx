@@ -29,6 +29,7 @@ import "./styles/components/appearance.css";
 import "katex/dist/katex.min.css";
 import { App } from "./App";
 import { api } from "./api/client";
+import { onCaughtError } from "./plugins/Slot";
 import { bootPrefs, watchPrefs } from "./state/appearance";
 
 // First paint: the cached prefs and user CSS, before React renders, when the cache names its
@@ -37,7 +38,8 @@ import { bootPrefs, watchPrefs } from "./state/appearance";
 // win. watchPrefs refetches whenever the page is shown again.
 bootPrefs();
 
-createRoot(document.getElementById("root")!).render(
+// onCaughtError: plugin errors caught by a PluginBoundary are logged once there, not again by React.
+createRoot(document.getElementById("root")!, { onCaughtError }).render(
   <StrictMode>
     <App />
   </StrictMode>,

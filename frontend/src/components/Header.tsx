@@ -1,6 +1,6 @@
-import type { ReactNode, Ref } from "react";
+import { useMemo, type ReactNode, type Ref } from "react";
 import { part } from "../parts";
-import { usePlugins } from "../plugins/api";
+import { usePlugins, type HeaderAction } from "../plugins/api";
 import { PluginAction, Slot } from "../plugins/Slot";
 import { useApp } from "../storeContext";
 import { plainTitle } from "../text";
@@ -35,7 +35,8 @@ export function Header({
   const logout = useApp((s) => s.logout);
   const newThread = useApp((s) => s.newThread);
 
-  const pluginActions = usePlugins().actions();
+  const plugins = usePlugins();
+  const pluginActions = plugins.actions();
 
   const navToggle = navId ? (
     <button
@@ -62,7 +63,8 @@ export function Header({
         </button>
       )}
       {pluginActions.map((a) => (
-        <PluginAction key={a.id} action={a} />
+        // Keyed by registration: a re-registered action gets a fresh error boundary.
+        <PluginAction key={`${a.id}:${plugins.actionId(a)}`} action={a} />
       ))}
       {onAppearance && (
         <button
@@ -86,7 +88,20 @@ export function Header({
     </>
   );
 
-  return <Slot name="header" Default={HeaderView} props={{ title, actions, navToggle }} />;
+  // The same buttons as data, for a custom element header (`el.actions`), which cannot render
+  // React nodes: built in ("new-chat", "appearance", "sign-out") and plugin actions, in order.
+  const actionList = useMemo<readonly HeaderAction[]>(
+    () =>
+      Object.freeze([
+        ...(!navId ? [{ id: "new-chat", label: "New chat", onClick: newThread }] : []),
+        ...pluginActions,
+        ...(onAppearance ? [{ id: "appearance", label: "Appearance", onClick: onAppearance }] : []),
+        ...(canLogout ? [{ id: "sign-out", label: "Sign out", onClick: () => void logout() }] : []),
+      ]),
+    [navId, newThread, pluginActions, onAppearance, canLogout, logout],
+  );
+
+  return <Slot name="header" Default={HeaderView} props={{ title, actions, navToggle }} elementProps={{ actions: actionList }} />;
 }
 
 /** The `header` part's props, for a plugin that replaces or wraps it. */

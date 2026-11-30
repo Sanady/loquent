@@ -12,7 +12,7 @@ import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpe
 import type { WidgetItem } from "../widgets/registry";
 import { createLq, createPluginRegistry, PluginContext, SLOT_PARTS, type Lq, type PluginRegistry, type WidgetProps } from "./api";
 import { loadPluginCss, loadPlugins, pluginUrl, type Importer } from "./loader";
-import { Slot } from "./Slot";
+import { onCaughtError, PluginBoundary, Slot } from "./Slot";
 
 vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
 
@@ -35,7 +35,7 @@ async function renderApp(mods: Record<string, Setup | { default?: unknown }>, co
   const store = createAppStore(api, { pageQuery: () => ({}) });
   const registry = createPluginRegistry();
   const importer = importerFor(mods);
-  const utils = render(<App store={store} api={api} plugins={{ registry, importer }} />);
+  const utils = render(<App store={store} api={api} plugins={{ registry, importer }} />, { onCaughtError });
   await screen.findByRole("form", { name: /message/i });
   if (files.length && !new URLSearchParams(window.location.search).has("safe")) await waitFor(() => expect(registry.loading()).toBe(false));
   return { ...utils, store, api, registry, importer };
@@ -109,7 +109,89 @@ describe("plugin parts", () => {
     expect(seen[seen.length - 1]).toEqual({ a: 1 });
     lq.registerPart("composer", Spy, { mode: "wrap" });
     r.rerender(slot());
-    expect(seen[seen.length - 1]).toEqual({ a: 1, Default });
+    const { Default: given, ...rest } = seen[seen.length - 1];
+    expect(rest).toEqual({ a: 1 });
+    // Default is the built-in part (guarded, so its own errors are not blamed on the plugin).
+    expect(typeof given).toBe("function");
+    expect((given as { displayName?: string }).displayName).toBe("Default");
+  });
+
+  it("wrap mode's Default renders the built-in part, the same component on every render", () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    const got: unknown[] = [];
+    lq.registerPart(
+      "composer",
+      ({ Default, ...p }: { Default: React.ComponentType<{ a: number }>; a: number }) => (got.push(Default), h(Default, p)),
+      { mode: "wrap" },
+    );
+    const Default = ({ a }: { a: number }) => h("p", { "data-testid": "built-in" }, `a=${a}`);
+    const slot = (a: number) => (
+      <PluginContext.Provider value={registry}>
+        <Slot name="composer" props={{ a }} Default={Default} />
+      </PluginContext.Provider>
+    );
+    const r = render(slot(1));
+    expect(screen.getByTestId("built-in").textContent).toBe("a=1");
+    r.rerender(slot(2));
+    expect(screen.getByTestId("built-in").textContent).toBe("a=2");
+    expect(got[0]).toBe(got[got.length - 1]);
+  });
+
+  it("in wrap mode a throwing built-in Default is not logged as a plugin failure", () => {
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerPart("composer", ({ Default }: { Default: React.ComponentType }) => h("div", null, h(Default)), {
+      mode: "wrap",
+    });
+    const err = new Error("built-in boom");
+    const Default = () => {
+      throw err;
+    };
+    const caught: unknown[] = [];
+    class Outer extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+      state = { failed: false };
+      static getDerivedStateFromError() {
+        return { failed: true };
+      }
+      componentDidCatch(e: unknown) {
+        caught.push(e);
+      }
+      render() {
+        return this.state.failed ? h("p", { "data-testid": "outer" }) : this.props.children;
+      }
+    }
+    render(
+      <Outer>
+        <PluginContext.Provider value={registry}>
+          <Slot name="composer" props={{}} Default={Default} />
+        </PluginContext.Provider>
+      </Outer>,
+      { onCaughtError },
+    );
+    // The error goes on to the app's own boundary, as without the plugin, logged as React does.
+    expect(screen.getByTestId("outer")).toBeTruthy();
+    expect(caught).toEqual([err]);
+    expect(pluginErrors()).toHaveLength(0);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][1]).toBe(err);
+  });
+
+  it("re-registering a part gives it a fresh error boundary", () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    lq.registerPart("composer", () => {
+      throw new Error("first");
+    });
+    const slot = () => (
+      <PluginContext.Provider value={registry}>
+        <Slot name="composer" props={{}} Default={() => h("p", { "data-testid": "default" })} />
+      </PluginContext.Provider>
+    );
+    const r = render(slot(), { onCaughtError });
+    expect(screen.getByTestId("default")).toBeTruthy();
+    act(() => lq.registerPart("composer", () => h("p", { "data-testid": "fixed" })));
+    r.rerender(slot());
+    expect(screen.getByTestId("fixed")).toBeTruthy();
   });
 
   it("a message replacement that throws renders the built-in message instead, logging once", async () => {
@@ -125,11 +207,38 @@ describe("plugin parts", () => {
           <MessageList />
         </StoreProvider>
       </PluginContext.Provider>,
+      { onCaughtError },
     );
     expect(screen.getByText("first")).toBeTruthy();
     expect(screen.getByText("second")).toBeTruthy();
-    const logged = pluginErrors().filter((c) => String(c[0]).includes('part "message"'));
-    expect(logged).toHaveLength(1);
+    // Every console.error, not only [loquent] lines: React's own caught-error log is skipped
+    // for plugin errors (main.tsx passes onCaughtError to createRoot).
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin part "message" failed');
+  });
+
+  it("onCaughtError logs every other caught error as React does", () => {
+    const err = new Error("app boom");
+    class AppBoundary extends React.Component<{ children: React.ReactNode }, { failed: boolean }> {
+      state = { failed: false };
+      static getDerivedStateFromError() {
+        return { failed: true };
+      }
+      render() {
+        return this.state.failed ? null : this.props.children;
+      }
+    }
+    const Boom = () => {
+      throw err;
+    };
+    render(<AppBoundary>{h(Boom)}</AppBoundary>, { onCaughtError });
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][1]).toBe(err);
+    expect(String(errorSpy.mock.calls[0][3])).toContain("AppBoundary");
+    // A PluginBoundary's catch is skipped: it logs the error itself, once.
+    errorSpy.mockClear();
+    onCaughtError(err, { errorBoundary: new PluginBoundary({ what: "x", source: {}, fallback: null, children: null }) });
+    expect(errorSpy).not.toHaveBeenCalled();
   });
 
   it("registerPart with an unknown name throws a clear error", () => {
@@ -147,10 +256,13 @@ describe("plugin parts", () => {
     expect(() => lq.registerPart("appearance-panel", () => null)).toThrow("appearance-panel cannot be replaced");
   });
 
-  it("a string component is not supported yet", () => {
-    const lq = createLq(readyStore(), createPluginRegistry());
-    expect(() => lq.registerPart("header", "my-header")).toThrow("Web Component parts arrive in Task 13");
-    expect(() => lq.registerWidget("order_card", "order-card")).toThrow("Web Component parts arrive in Task 13");
+  it("a string component is a custom element tag", () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    lq.registerPart("header", "my-header");
+    lq.registerWidget("order_card", "order-card");
+    expect(registry.part("header")!.C).toBe("my-header");
+    expect(registry.widget("order_card")!.C).toBe("order-card");
   });
 
   it("a bad mode or component is refused", () => {
@@ -359,6 +471,7 @@ describe("header actions", () => {
     await renderApp({ "act.js": (lq) => lq.addHeaderAction({ id: "help", label: "Help", icon: h("svg", { "data-testid": "icon" }), onClick }) });
     const btn = await screen.findByRole("button", { name: "Help" });
     expect(btn.closest('[data-lq-part~="header-actions"]')).not.toBeNull();
+    expect(errorSpy).not.toHaveBeenCalled();
     expect(btn.querySelector('[data-testid="icon"]')).not.toBeNull();
     fireEvent.click(btn);
     expect(onClick).toHaveBeenCalledTimes(1);
@@ -381,6 +494,18 @@ describe("header actions", () => {
     expect(screen.queryByRole("button", { name: "Appearance" })).toBeNull();
     fireEvent.keyDown(window, { code: "Period", key: ">", shiftKey: true, ctrlKey: true });
     expect(await screen.findByRole("dialog")).toBeTruthy();
+  });
+
+  it("re-registering an action gives it a fresh error boundary", async () => {
+    let lqRef: Lq | null = null;
+    const Boom = () => {
+      throw new Error("icon boom");
+    };
+    await renderApp({ "act.js": (lq) => ((lqRef = lq), lq.addHeaderAction({ id: "x", label: "X", icon: h(Boom), onClick() {} })) });
+    expect(screen.queryByRole("button", { name: "X" })).toBeNull();
+    expect(pluginErrors()).toHaveLength(1);
+    act(() => lqRef!.addHeaderAction({ id: "x", label: "X", onClick() {} }));
+    expect(await screen.findByRole("button", { name: "X" })).toBeTruthy();
   });
 
   it("a duplicate action id replaces the earlier one, with a warning", () => {
@@ -456,6 +581,75 @@ describe("the lq object", () => {
     // Nothing that mutates the store is reachable from the lq object.
     for (const k of ["store", "send", "answer", "getState", "setState"]) expect(k in lq).toBe(false);
   });
+
+  it("items and config are deep-frozen in development builds", () => {
+    expect(import.meta.env.DEV).toBe(true);
+    const store = readyStore({ view: view([userMsg("u1", "hello")]) });
+    const lq = createLq(store, createPluginRegistry());
+    let cfg: ReturnType<Lq["useConfig"]> | null = null;
+    let thread: ReturnType<Lq["useThread"]> | null = null;
+    function Probe() {
+      cfg = lq.useConfig();
+      thread = lq.useThread();
+      return null;
+    }
+    render(<Probe />);
+    expect(Object.isFrozen(thread!.items)).toBe(true);
+    expect(Object.isFrozen(thread!.items[0])).toBe(true);
+    expect(Object.isFrozen(cfg!.config)).toBe(true);
+    expect(Object.isFrozen(cfg!.config!.themes)).toBe(true);
+    expect(() => {
+      (thread!.items as Item[]).push(userMsg("u2", "x"));
+    }).toThrow(TypeError);
+    // The app keeps working on its own (immutable) updates.
+    act(() => store.setState({ view: view([...store.getState().view.items, userMsg("u2", "more")]) }));
+    expect(thread!.items).toHaveLength(2);
+  });
+
+  it("useTheme().tokens follow stylesheets that load later and the end of plugin loading", async () => {
+    let lqRef: Lq | null = null;
+    let release!: () => void;
+    const gate = new Promise<void>((r) => (release = r));
+    const files = ["t.js"];
+    const api = fakeApi(defaultConfig({ plugins: files }));
+    const store = createAppStore(api, { pageQuery: () => ({}) });
+    const registry = createPluginRegistry();
+    const importer: Importer = async () => {
+      await gate;
+      return {
+        default: (lq: Lq) => {
+          lqRef = lq;
+          lq.registerPart("empty-state", () => h("div", { "data-testid": "accent" }, lq.useTheme().tokens.accent));
+        },
+      };
+    };
+    render(<App store={store} api={api} plugins={{ registry, importer }} />, { onCaughtError });
+    await screen.findByRole("form", { name: /message/i });
+    // A plugin's setup changes a token while plugins load: re-read once loading ends.
+    document.documentElement.style.setProperty("--lq-accent", "#111111");
+    await act(async () => {
+      release();
+      await gate;
+    });
+    await waitFor(() => expect(registry.loading()).toBe(false));
+    expect(lqRef).not.toBeNull();
+    expect((await screen.findByTestId("accent")).textContent).toBe("#111111");
+    // A stylesheet link (custom.css, plugin CSS) firing load re-reads them too.
+    document.documentElement.style.setProperty("--lq-accent", "#222222");
+    const link = document.createElement("link");
+    link.rel = "stylesheet";
+    link.setAttribute("data-lq-plugin-css", "late.css");
+    document.body.append(link);
+    act(() => void link.dispatchEvent(new Event("load")));
+    await waitFor(() => expect(screen.getByTestId("accent").textContent).toBe("#222222"));
+    // Other loads (an image) do not count.
+    document.documentElement.style.setProperty("--lq-accent", "#333333");
+    const img = document.createElement("img");
+    document.body.append(img);
+    act(() => void img.dispatchEvent(new Event("load")));
+    expect(screen.getByTestId("accent").textContent).toBe("#222222");
+    img.remove();
+  });
 });
 
 describe("plugin widgets", () => {
@@ -479,6 +673,7 @@ describe("plugin widgets", () => {
           <MessageList />
         </StoreProvider>
       </PluginContext.Provider>,
+      { onCaughtError },
     );
     return { store, answer, ...utils };
   }
@@ -565,7 +760,44 @@ describe("plugin widgets", () => {
     });
     const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
     expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("2 x widget");
-    expect(pluginErrors().filter((c) => String(c[0]).includes('widget "order_card"'))).toHaveLength(1);
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin widget "order_card" failed');
+  });
+
+  it("re-registering a widget gives it a fresh error boundary", () => {
+    const registry = createPluginRegistry();
+    const lq = createLq(readyStore(), registry);
+    lq.registerWidget("order_card", () => {
+      throw new Error("widget boom");
+    });
+    const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    expect(container.querySelector(".lq-widget-fallback")).not.toBeNull();
+    act(() => lq.registerWidget("order_card", () => h("div", { "data-testid": "card" })));
+    expect(screen.getByTestId("card")).toBeTruthy();
+    expect(container.querySelector(".lq-widget-fallback")).toBeNull();
+  });
+
+  it("the plugin widget wrapper has the lq-widget class", () => {
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", () => h("div", { "data-testid": "card" }));
+    renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    const wrapper = screen.getByTestId("card").parentElement!;
+    expect(wrapper.classList.contains("lq-widget")).toBe(true);
+    expect(wrapper.getAttribute("data-lq-part")).toBe("widget");
+  });
+
+  it("registerWidget for a tool the server does not offer warns once", () => {
+    setPluginWidgetTools(["order_card"]);
+    const lq = createLq(readyStore(), createPluginRegistry());
+    const unknown = () => warnSpy.mock.calls.filter((c) => String(c[0]).includes("offers no widget tool"));
+    lq.registerWidget("order_card", () => null);
+    lq.registerWidget("loquent_confirm", () => null);
+    expect(unknown()).toHaveLength(0);
+    lq.registerWidget("odrer_card", () => null);
+    lq.registerWidget("odrer_card", () => null);
+    expect(unknown()).toHaveLength(1);
+    expect(String(unknown()[0][0])).toContain('lq.registerWidget("odrer_card")');
+    expect(String(unknown()[0][0])).toContain(".tools.json");
   });
 
   it("an unregistered plugin widget shows Pending while plugins load, then Fallback", () => {

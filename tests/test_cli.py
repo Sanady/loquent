@@ -227,3 +227,51 @@ def test_cli_no_widgets_flag(captured):
     assert captured["kw"]["widgets"] is False
     assert cli.main(["serve", "http://x/agent"]) == 0
     assert "widgets" not in captured["kw"]  # unset: env/default decides
+
+
+def test_cli_plugins_dir(tmp_path, captured):
+    assert cli.main(["serve", "http://x/v1", "--plugins-dir", str(tmp_path)]) == 0
+    assert captured["kw"]["plugins_dir"] == str(tmp_path)
+
+
+def test_cli_plugins_dir_unset_does_not_override(captured):
+    assert cli.main(["serve", "http://x/v1"]) == 0
+    assert "plugins_dir" not in captured["kw"]
+
+
+def test_cli_plugins_dir_reaches_settings(tmp_path, monkeypatch):
+    seen = {}
+    monkeypatch.setattr(cli, "run", lambda app, settings: seen.setdefault("s", settings))
+    (tmp_path / "a.js").write_text("export default () => {}")
+    agent = tmp_path / "agent.py"
+    agent.write_text(AGENT)
+    rc = cli.main(
+        [
+            "serve",
+            f"{agent}:agent",
+            "--plugins-dir",
+            str(tmp_path),
+            "--store",
+            f"sqlite:///{tmp_path / 'x.db'}",
+        ]
+    )
+    assert rc == 0
+    assert seen["s"].plugins_dir == tmp_path
+
+
+def test_cli_bad_plugins_dir_is_a_usage_error(tmp_path, capsys):
+    agent = tmp_path / "agent.py"
+    agent.write_text(AGENT)
+    missing = tmp_path / "nope"
+    rc = cli.main(
+        [
+            "serve",
+            f"{agent}:agent",
+            "--plugins-dir",
+            str(missing),
+            "--store",
+            f"sqlite:///{tmp_path / 'x.db'}",
+        ]
+    )
+    assert rc == 2
+    assert "nope" in capsys.readouterr().err

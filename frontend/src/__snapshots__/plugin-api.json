@@ -1,0 +1,5 @@
+{
+  "version": "1.0.0",
+  "parts": ["header", "sidebar", "empty-state", "message", "composer", "login"],
+  "lq": ["React", "ReactDOM", "addHeaderAction", "registerPart", "registerWidget", "tokens", "useConfig", "useTheme", "useThread", "version"]
+}

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { api as defaultApi } from "./api/client";
 import { AppearancePanel, SafeModeBanner, type PanelSection } from "./components/AppearancePanel";
 import { Composer } from "./components/Composer";
@@ -363,6 +363,23 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
       prev.id === next.id && prev.scheme === next.scheme && prev.prefs === next.prefs && sameTokens(prev.tokens, next.tokens) ? prev : next,
     );
   }, [shown, config, brand, dark, theme, safe]);
+  // Stylesheets that arrive later change the tokens too: the developer's branding/custom.css and
+  // the plugin CSS (re-read when a stylesheet link fires load), and plugins (when loading ends).
+  const [cssLoads, setCssLoads] = useState(0);
+  useEffect(() => {
+    const onLoad = (e: Event) => {
+      if (e.target instanceof HTMLLinkElement && e.target.rel === "stylesheet") setCssLoads((n) => n + 1);
+    };
+    // load does not bubble; a capturing listener on the document sees it for every link.
+    document.addEventListener("load", onLoad, true);
+    return () => document.removeEventListener("load", onLoad, true);
+  }, []);
+  const pluginsLoading = useSyncExternalStore(registry.subscribe, registry.loading, registry.loading);
+  useLayoutEffect(() => {
+    if (pluginsLoading) return;
+    const tokens = readTokens(document.documentElement);
+    setThemeState((prev) => (sameTokens(prev.tokens, tokens) ? prev : { ...prev, tokens }));
+  }, [cssLoads, pluginsLoading]);
   useEffect(() => {
     if (config?.app_name) document.title = config.app_name;
   }, [config?.app_name]);

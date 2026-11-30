@@ -611,6 +611,38 @@ look:
 - **`custom_css_path`** set to a missing file is a 404 (with a startup warning); unset, the
   stylesheet is empty.
 
+## Plugins
+
+A plugin is a JavaScript module that changes the chat UI: it can add header buttons, replace
+or wrap parts of the page (the header, sidebar, empty state, messages, composer and login),
+and draw its own widgets for tools the agent calls. Point Loquent at a folder of them:
+
+```bash
+loquent serve agent.py:agent --plugins-dir ./plugins
+```
+
+`loquent serve --plugins-dir` sets `plugins_dir`. Loquent serves each `.js` or `.mjs` file
+in the folder at `/plugins/<file>` and loads them in the browser after the page renders, in
+name order. A `<name>.css` beside a plugin is linked too, and a `<name>.tools.json` declares
+widget tools the agent may call, with the answer schema the server checks.
+
+Plugins come in two flavours, and neither needs a build step:
+
+- **React**: register components built with the app's own React (`lq.React`), as
+  `header-badge.js` does.
+- **Web Components**: register a custom element tag. Loquent sets the widget's `args`,
+  `answer` and `interactive` as properties and listens for an `lq-answer` event, as
+  `order-card.js` does. Theme tokens reach its shadow DOM, so it follows every theme.
+
+The [example plugins](https://github.com/Sanady/loquent/tree/main/examples/plugins) include
+both, and a Vite setup for plugins written in JSX. The plugin API is in
+[DESIGN.md](https://github.com/Sanady/loquent/blob/main/DESIGN.md#plugins).
+
+Plugins are trusted code: they run with full access to the page, so they can read what the
+user sees, block keyboard shortcuts or hide parts of the UI. Only install plugins you would
+ship in Loquent itself, and never put secrets in `plugins_dir`, which is served publicly. If
+a plugin breaks the page, add `?safe=1` to the address to load it with no plugins.
+
 ## Settings
 
 Every setting can be passed as a keyword argument to `loquent.serve` or `App`, or set as an
@@ -644,7 +676,7 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `allow_user_prefs` | `LOQUENT_ALLOW_USER_PREFS` |  | `true` | Let chat users change their appearance (theme, accent, text size, density and, with `allow_user_css`, their own CSS). `false` hides the Appearance panel. |
 | `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]`. |
 | `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). |
-| `plugins_dir` | `LOQUENT_PLUGINS_DIR` |  | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. Widget tool names, descriptions and schemas in `.tools.json` are sent to the model as written, so treat plugin files as trusted code. |
+| `plugins_dir` | `LOQUENT_PLUGINS_DIR` | `--plugins-dir` | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. Widget tool names, descriptions and schemas in `.tools.json` are sent to the model as written, so treat plugin files as trusted code. |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
 | `widgets` | `LOQUENT_WIDGETS` | `--no-widgets` | `true` | Offer the widget tools to the agent. Turn off for backends that reject tools. |
 | `model` | `LOQUENT_MODEL` | `--model` | unset | With a URL target: the model name, which selects the OpenAI-compatible adapter. |

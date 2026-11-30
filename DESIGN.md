@@ -430,28 +430,37 @@ button and the panel are not rendered.
   `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
   before sending.
 
-### Plugins (React)
+### Plugins
 
-A developer can ship JavaScript plugins in `plugins_dir`. The full guide comes later; this is
-the API as it stands. Each `.js` / `.mjs` file default-exports `function setup(lq)`. Plugins
-load after the first render, one at a time in name order, from `plugins/<file>` relative to
-the page's base (so sub-path hosting works). `lq` is also on `window.lq`.
+A developer can ship JavaScript plugins in `plugins_dir` (`loquent serve --plugins-dir`). The
+full guide comes later; this is the API as it stands. Each `.js` / `.mjs` file default-exports
+`function setup(lq)`. Plugins load after the first render, one at a time in name order, from
+`plugins/<file>` relative to the page's base (so sub-path hosting works). `lq` is also on
+`window.lq`. Examples, with no build step, are in `examples/plugins/`: `header-badge.js` (React)
+and `order-card.js` (a Web Component widget), plus `jsx/`, a Vite library-mode setup for
+plugins written in JSX.
+
+**Plugins are trusted code.** A plugin runs in the page with the same access as Loquent itself:
+it can read everything the user sees, make requests as the user, block keyboard shortcuts
+(even Ctrl/Cmd+Shift+.) and hide or cover any part of the UI. Install only plugins you would
+ship in Loquent, and never put secrets in `plugins_dir`: it is served publicly. **`?safe=1`
+is the recovery path**: it loads the page with no plugin JS or CSS at all.
 
 | `lq.` | What it does |
 |---|---|
-| `version` | `"1.0.0"`, semver'd with the styling contract. |
+| `version` | `"1.0.0"`, semver'd with the styling contract. The plugin API surface (`SLOT_PARTS` and the keys of `lq`) is pinned in `src/__snapshots__/plugin-api.json`; changing it means bumping `lq.version`. |
 | `React`, `ReactDOM` | The app's own instances: use these, never a second copy. |
-| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar`, `empty-state`, `message`, `composer`, `login`. A replacement gets the part's props; a wrapper also gets `Default`, the built-in component, to render inside. Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
-| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. `C` gets `{args, answer, interactive, submit}`. `interactive` is false while a run is starting or running, or once answered. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. |
+| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar`, `empty-state`, `message`, `composer`, `login`. A replacement gets the part's props; a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
+| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`. `interactive` is false while a run is starting or running, or once answered. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. |
 | `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. A repeated `id` replaces the earlier action. |
 | `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. |
 | `useConfig()` | Read-only: `{config, user}`. `user` is `undefined` while not yet known and `null` when nobody is signed in. |
-| `useTheme()` | `{id, scheme, tokens}` for the theme the page shows, following the Appearance panel. |
+| `useTheme()` | `{id, scheme, tokens}` for the theme the page shows, following the Appearance panel, and re-read when `branding/custom.css` or a plugin stylesheet finishes loading and when plugin loading ends. |
 | `tokens()` | The computed `--lq-*` values now, keyed by contract token name (`accent`, `space-4`). |
 
-String components (custom elements) are part of the signature, but they are not rendered yet:
-they throw until the Web Component flavour lands.
-
+- **Read-only state.** `useThread().items` and `useConfig().config` are the app's live objects,
+  shared with the rest of the UI. Read them; never mutate them. Development builds deep-freeze
+  them, so a mutation throws there instead of corrupting the UI in production.
 - **`props.actions`.** The header's buttons (the built-in New chat, Appearance and Sign out,
   plus the plugin actions) reach a header replacement or wrapper as `props.actions`, with
   `props.title` and `props.navToggle` (the show/hide chats button, or null). A plugin that
@@ -467,10 +476,43 @@ they throw until the Web Component flavour lands.
   is not a function, or whose `setup` throws is logged as
   `[loquent] plugin <file> failed` and skipped; the others still load. A replacement or
   wrapper that throws while rendering gives way to the built-in part, a widget to the
-  built-in fallback, and a header action to nothing; each is logged once. A throwing
-  `onClick` is logged.
+  built-in fallback, and a header action to nothing; each is logged once, and React does not
+  log it again. Registering again (a fixed component) starts over with a fresh boundary. A
+  throwing `onClick` is logged. In wrap mode, an error thrown by the built-in `Default` is not
+  the plugin's: it is not logged as a plugin failure and goes on to the app's own handling, as
+  it would without the plugin.
 - **Late registration.** Registering from async code after `setup` returns still works: the UI
   re-renders whenever a plugin registers something.
+
+#### The Web Component flavour
+
+`registerPart` and `registerWidget` also take a custom element tag name instead of a
+component. The plugin defines the element itself with `customElements.define`. The tag must be
+a valid custom element name: lowercase, starting with a letter and containing a hyphen, such
+as `order-card`; anything else throws a clear error. Until the element is defined (Loquent
+waits with `customElements.whenDefined`), a part shows its built-in `Default` and a widget
+shows "Preparing…". Errors are isolated as above.
+
+- **Widgets.** Loquent renders `<tag>` inside the widget wrapper (`class="lq-widget"`,
+  `data-lq-part="widget"`, `data-widget="<tool>"`) and assigns three **properties** (not
+  attributes), assigning each again whenever it changes: `el.args` (the call's arguments,
+  `{message, key?}`), `el.answer` (the stored answer, or `undefined`) and `el.interactive`
+  (false while a run is going or once answered; render the controls disabled then). To answer,
+  the element dispatches an **`lq-answer`** `CustomEvent` whose `detail` is the answer, such as
+  `{values: {decision: "approve"}}`. It may be dispatched from inside the shadow root with
+  `bubbles: true, composed: true`. Loquent submits it like `submit(value)`; an answer while
+  not interactive is ignored, and the server validates it against the tool's schema.
+- **Parts.** A replacement element gets `el.props`, the part's props object. For `header` it
+  also gets `el.actions`: the header's buttons as data, `[{id, label, onClick}]` in order
+  (plugin actions and the built-in `new-chat`, `appearance` and `sign-out` that apply), since
+  an element cannot render React nodes. In wrap mode the built-in part is rendered as the
+  element's light-DOM children: show it with a `<slot>`.
+- **Theme tokens.** `--lq-*` tokens are CSS custom properties, which inherit into shadow DOM:
+  `var(--lq-accent)`, `var(--lq-surface)`, `var(--lq-font-body)` and the rest work inside the
+  shadow root with no extra step, and follow every theme, the user's accent and text size.
+  Page CSS cannot reach inside the shadow root otherwise; an element exposes what may be
+  styled with `part="…"`. The example's `part="card"` is reachable as
+  `order-card::part(card)`.
 
 ### Internal variables are not API
 

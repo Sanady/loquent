@@ -1,0 +1,295 @@
+import { act, render, screen, waitFor } from "@testing-library/react";
+import * as React from "react";
+import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
+import { App } from "../App";
+import { MessageList } from "../components/MessageList";
+import { setPluginWidgetTools, type Item } from "../state/reducer";
+import { createAppStore } from "../state/store";
+import { StoreProvider } from "../storeContext";
+import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpers";
+import type { WidgetItem } from "../widgets/registry";
+import { createLq, createPluginRegistry, isCustomElementName, PluginContext, type HeaderAction, type Lq, type PluginRegistry } from "./api";
+import type { Importer } from "./loader";
+import { onCaughtError, Slot } from "./Slot";
+
+vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
+
+const h = React.createElement;
+
+/** Each test defines its own tags: custom element definitions last for the whole file. */
+let n = 0;
+const nextTag = (base: string) => `${base}-${++n}`;
+
+type Probe = HTMLElement & { args?: unknown; answer?: unknown; interactive?: boolean; props?: Record<string, unknown>; actions?: readonly HeaderAction[]; sets: string[] };
+
+/** A custom element recording which properties were set (through accessors, as a real element would). */
+function defineProbe(tag: string, opts: { throwOn?: string } = {}) {
+  class P extends HTMLElement {
+    sets: string[] = [];
+    v: Record<string, unknown> = {};
+    constructor() {
+      super();
+      this.attachShadow({ mode: "open" }).innerHTML = `<div part="card"><slot></slot></div>`;
+    }
+  }
+  for (const k of ["args", "answer", "interactive", "props", "actions"]) {
+    Object.defineProperty(P.prototype, k, {
+      get(this: P) {
+        return this.v[k];
+      },
+      set(this: P, v: unknown) {
+        if (opts.throwOn === k) throw new Error(`setter ${k} boom`);
+        this.sets.push(k);
+        this.v[k] = v;
+      },
+    });
+  }
+  customElements.define(tag, P);
+}
+
+const pluginItem = (over: Partial<WidgetItem> = {}): WidgetItem => ({
+  kind: "widget",
+  id: "call-1",
+  widget: "plugin",
+  tool: "order_card",
+  args: { message: "2 x widget", key: "ord" },
+  argsComplete: true,
+  ...over,
+});
+
+function renderWidgets(registry: PluginRegistry, items: Item[], state: Parameters<typeof readyStore>[0] = {}) {
+  const store = readyStore({ view: view(items), ...state });
+  const answer = vi.fn(async (_id: string, _v: unknown) => true);
+  store.setState({ answer });
+  const utils = render(
+    <PluginContext.Provider value={registry}>
+      <StoreProvider store={store}>
+        <MessageList />
+      </StoreProvider>
+    </PluginContext.Provider>,
+    { onCaughtError },
+  );
+  return { store, answer, ...utils };
+}
+
+async function renderApp(setup: (lq: Lq) => unknown) {
+  const api = fakeApi(defaultConfig({ plugins: ["p.js"] }));
+  const store = createAppStore(api, { pageQuery: () => ({}) });
+  const registry = createPluginRegistry();
+  const importer: Importer = async () => ({ default: setup });
+  const utils = render(<App store={store} api={api} plugins={{ registry, importer }} />, { onCaughtError });
+  await screen.findByRole("form", { name: /message/i });
+  await waitFor(() => expect(registry.loading()).toBe(false));
+  return { ...utils, store, registry };
+}
+
+let errorSpy: MockInstance<typeof console.error>;
+let warnSpy: MockInstance<typeof console.warn>;
+beforeEach(() => {
+  errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+  warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+  setPluginWidgetTools(["order_card"]);
+});
+afterEach(() => {
+  errorSpy.mockRestore();
+  warnSpy.mockRestore();
+  setPluginWidgetTools([]);
+  delete (window as { lq?: Lq }).lq;
+});
+
+describe("custom element widgets", () => {
+  it("custom element widget receives args as properties", () => {
+    const tag = nextTag("order-card");
+    defineProbe(tag);
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", tag);
+    const item = pluginItem();
+    const { store, container } = renderWidgets(registry, [userMsg("u1", "order"), item]);
+    const el = container.querySelector(tag) as Probe;
+    expect(el).not.toBeNull();
+    expect(el.args).toEqual({ message: "2 x widget", key: "ord" });
+    expect(el.interactive).toBe(true);
+    expect(el.answer).toBeUndefined();
+    // Properties, not attributes.
+    expect(el.getAttribute("args")).toBeNull();
+    expect(el.closest('[data-lq-part~="widget"]')!.getAttribute("data-widget")).toBe("order_card");
+
+    // Re-assigned on change: answered, it is no longer interactive.
+    const before = el.sets.length;
+    act(() => store.setState({ view: view([userMsg("u1", "order"), { ...item, answer: { values: { decision: "approve" } } }]) }));
+    expect(container.querySelector(tag)).toBe(el);
+    expect(el.answer).toEqual({ values: { decision: "approve" } });
+    expect(el.interactive).toBe(false);
+    expect(el.sets.slice(before).sort()).toEqual(["answer", "interactive"]);
+  });
+
+  it("lq-answer event submits", async () => {
+    const tag = nextTag("order-card");
+    defineProbe(tag);
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", tag);
+    const { answer, container, unmount } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    const el = container.querySelector(tag) as Probe;
+    // Dispatched from inside the shadow root, as an element's button handler would.
+    const inner = el.shadowRoot!.querySelector("div")!;
+    await act(async () => {
+      inner.dispatchEvent(new CustomEvent("lq-answer", { detail: { values: { decision: "approve" } }, bubbles: true, composed: true }));
+    });
+    expect(answer).toHaveBeenCalledWith("call-1", { values: { decision: "approve" } });
+    expect(answer).toHaveBeenCalledTimes(1);
+    // The listener goes with the widget.
+    unmount();
+    el.dispatchEvent(new CustomEvent("lq-answer", { detail: { values: { decision: "reject" } } }));
+    expect(answer).toHaveBeenCalledTimes(1);
+  });
+
+  it("an lq-answer while not interactive is refused", async () => {
+    const tag = nextTag("order-card");
+    defineProbe(tag);
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", tag);
+    const { answer, container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()], { busy: true });
+    const el = container.querySelector(tag) as Probe;
+    expect(el.interactive).toBe(false);
+    await act(async () => {
+      el.dispatchEvent(new CustomEvent("lq-answer", { detail: { values: { decision: "approve" } } }));
+    });
+    expect(answer).not.toHaveBeenCalled();
+  });
+
+  it("shows Pending until the element is defined, then the element", async () => {
+    const tag = nextTag("late-card");
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", tag);
+    const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    expect(container.querySelector(tag)).toBeNull();
+    expect(container.querySelector(".lq-widget-pending")!.textContent).toContain("Preparing");
+    await act(async () => {
+      defineProbe(tag);
+      await customElements.whenDefined(tag);
+    });
+    const el = (await waitFor(() => {
+      const found = container.querySelector(tag);
+      expect(found).not.toBeNull();
+      return found;
+    })) as Probe;
+    // Assigned after the upgrade: the element's own setters ran.
+    expect(el.sets).toEqual(expect.arrayContaining(["args", "answer", "interactive"]));
+    expect(container.querySelector(".lq-widget-pending")).toBeNull();
+  });
+
+  it("an element that throws while its properties are set falls back, logged once and only once", () => {
+    const tag = nextTag("bad-card");
+    defineProbe(tag, { throwOn: "args" });
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerWidget("order_card", tag);
+    const { container } = renderWidgets(registry, [userMsg("u1", "order"), pluginItem()]);
+    expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("2 x widget");
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin widget "order_card" failed');
+  });
+});
+
+describe("custom element parts", () => {
+  it("custom element part replacement renders", async () => {
+    const tag = nextTag("my-header");
+    defineProbe(tag);
+    const { container } = await renderApp((lq) => {
+      lq.addHeaderAction({ id: "help", label: "Help", onClick() {} });
+      lq.registerPart("header", tag);
+    });
+    const el = (await waitFor(() => {
+      const found = container.querySelector(tag);
+      expect(found).not.toBeNull();
+      return found;
+    })) as Probe;
+    expect(container.querySelector(".lq-header")).toBeNull();
+    expect(el.props!.title).toBe("Chat");
+    // The header's buttons as data: plugin actions and the built-ins, in order.
+    expect(el.actions!.map((a) => a.id)).toEqual(["help", "appearance"]);
+    expect(el.actions!.map((a) => a.label)).toEqual(["Help", "Appearance"]);
+    expect(typeof el.actions![1].onClick).toBe("function");
+    // Replace mode: no built-in children.
+    expect(el.children).toHaveLength(0);
+  });
+
+  it("the actions open the panel from a custom element header", async () => {
+    const tag = nextTag("my-header");
+    defineProbe(tag);
+    const { container } = await renderApp((lq) => lq.registerPart("header", tag));
+    const el = (await waitFor(() => {
+      const found = container.querySelector(tag);
+      expect(found).not.toBeNull();
+      return found;
+    })) as Probe;
+    act(() => el.actions!.find((a) => a.id === "appearance")!.onClick());
+    expect(await screen.findByRole("dialog")).toBeTruthy();
+  });
+
+  it("a custom element wrapper gets the built-in part as light-DOM children", () => {
+    const tag = nextTag("my-wrap");
+    defineProbe(tag);
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerPart("composer", tag, { mode: "wrap" });
+    const Default = ({ a }: { a: number }) => h("p", { "data-testid": "default" }, `a=${a}`);
+    const { container } = render(
+      <PluginContext.Provider value={registry}>
+        <Slot name="composer" props={{ a: 1 }} Default={Default} />
+      </PluginContext.Provider>,
+    );
+    const el = container.querySelector(tag) as Probe;
+    expect(el.props).toEqual({ a: 1 });
+    expect(el.querySelector('[data-testid="default"]')!.textContent).toBe("a=1");
+  });
+
+  it("shows Default until the element is defined", async () => {
+    const tag = nextTag("late-part");
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerPart("composer", tag);
+    const Default = () => h("p", { "data-testid": "default" }, "built in");
+    const { container } = render(
+      <PluginContext.Provider value={registry}>
+        <Slot name="composer" props={{}} Default={Default} />
+      </PluginContext.Provider>,
+    );
+    expect(screen.getByTestId("default")).toBeTruthy();
+    await act(async () => {
+      defineProbe(tag);
+      await customElements.whenDefined(tag);
+    });
+    await waitFor(() => expect(container.querySelector(tag)).not.toBeNull());
+    expect(screen.queryByTestId("default")).toBeNull();
+  });
+
+  it("an element that throws falls back to Default", () => {
+    const tag = nextTag("bad-part");
+    defineProbe(tag, { throwOn: "props" });
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerPart("composer", tag);
+    render(
+      <PluginContext.Provider value={registry}>
+        <Slot name="composer" props={{}} Default={() => h("p", { "data-testid": "default" })} />
+      </PluginContext.Provider>,
+      { onCaughtError },
+    );
+    expect(screen.getByTestId("default")).toBeTruthy();
+    expect(errorSpy).toHaveBeenCalledTimes(1);
+    expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin part "composer" failed');
+  });
+});
+
+describe("custom element names", () => {
+  it("valid names are lowercase with a hyphen", () => {
+    for (const ok of ["order-card", "x-y", "my-el.v2", "a-", "my_el-1"]) expect(isCustomElementName(ok), ok).toBe(true);
+    for (const bad of ["ordercard", "OrderCard", "Order-card", "order-Card", "1-card", "-card", "order card", "font-face", "annotation-xml", ""]) {
+      expect(isCustomElementName(bad), bad).toBe(false);
+    }
+  });
+
+  it("registerPart and registerWidget refuse an invalid tag with a clear error", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    expect(() => lq.registerWidget("order_card", "OrderCard")).toThrow(/"OrderCard" is not a valid custom element name.*hyphen.*"order-card"/);
+    expect(() => lq.registerPart("header", "header")).toThrow(/lq.registerPart: "header" is not a valid custom element name/);
+    expect(() => lq.registerPart("header", "font-face")).toThrow(/not a valid custom element name/);
+  });
+});
