@@ -725,7 +725,7 @@ export function SafeModeBanner({ api }: { api: PrefsApi }) {
         <IconShield />
       </span>
       <p className="lq-safe-text">
-        <span>Safe mode: your custom appearance is off for this page</span>
+        <span>Safe mode: your custom appearance and plugins are off for this page</span>
         {/* Always present, so a screen reader announces the text when it changes. */}
         <span className="lq-ap-status" role="status">
           {note?.kind === "ok" ? note.text : ""}

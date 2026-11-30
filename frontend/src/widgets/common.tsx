@@ -16,11 +16,11 @@ export function argsObject(item: WidgetItem): Record<string, unknown> | null {
   return a && typeof a === "object" && !Array.isArray(a) ? (a as Record<string, unknown>) : null;
 }
 
-export function Fallback({ message }: { message?: string }) {
+export function Fallback({ message, note = "This form can't be displayed." }: { message?: string; note?: string }) {
   return (
     <div className="lq-widget lq-widget-fallback" {...part("widget")}>
       {message ? <p className="lq-widget-message">{message}</p> : null}
-      <p className="lq-widget-pending">This form can't be displayed.</p>
+      <p className="lq-widget-pending">{note}</p>
     </div>
   );
 }

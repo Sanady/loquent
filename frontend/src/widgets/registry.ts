@@ -1,6 +1,7 @@
 import { createElement, type ReactNode } from "react";
 import { usePlugins } from "../plugins/api";
 import { PluginWidget } from "../plugins/Slot";
+import { isSafeMode } from "../state/appearance";
 import type { Item } from "../state/reducer";
 import { Confirm, validConfirm } from "./Confirm";
 import { Fallback, Pending, argsObject } from "./common";
@@ -53,6 +54,8 @@ function WidgetHost({ item, interactive }: { item: WidgetItem; interactive: bool
       return fields ? createElement(Form, { item, args, fields, interactive }) : fallback;
     }
     case "plugin":
+      // Safe mode loads no plugins: say so, rather than suggest the widget is broken.
+      if (isSafeMode()) return createElement(Fallback, { message, note: "This plugin widget is off in safe mode." });
       return plugins.loading() ? createElement(Pending) : fallback;
     default:
       return fallback;

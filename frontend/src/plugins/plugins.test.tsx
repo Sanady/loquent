@@ -860,6 +860,8 @@ describe("plugin widgets", () => {
     expect(container.querySelector(".lq-widget-pending")!.textContent).toContain("Preparing");
     act(() => registry.setLoading(false));
     expect(container.querySelector(".lq-widget-fallback")).not.toBeNull();
+    // Outside safe mode the plain fallback copy.
+    expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("can't be displayed");
   });
 
   it("safe mode renders plugin widget tool calls as the built-in Fallback", async () => {
@@ -886,6 +888,8 @@ describe("plugin widgets", () => {
     });
     await waitFor(() => expect(container.querySelector(".lq-widget-fallback")).not.toBeNull());
     expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("2 x widget");
+    expect(container.querySelector(".lq-widget-fallback")!.textContent).toContain("This plugin widget is off in safe mode.");
+    expect(container.querySelector(".lq-widget-fallback")!.textContent).not.toContain("can't be displayed");
     expect(screen.queryByTestId("card")).toBeNull();
     expect(importer).not.toHaveBeenCalled();
   });

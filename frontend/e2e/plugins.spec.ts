@@ -124,7 +124,7 @@ test("safe mode: no badge, and the order card shows the built-in fallback", asyn
   const fallback = log(page).locator(".lq-widget-fallback");
   await expect(fallback).toBeVisible();
   await expect(fallback).toContainText("2 x Widget, $18.00");
-  await expect(fallback).toContainText("can't be displayed");
+  await expect(fallback).toContainText("This plugin widget is off in safe mode.");
   await expect(page.locator(".hb-badge")).toHaveCount(0);
   await expect(page.locator("order-card")).toHaveCount(0);
   await expect(page.locator("link[data-lq-plugin-css]")).toHaveCount(0);
