@@ -15,7 +15,8 @@ export default defineConfig({
   build: { outDir: "../src/loquent/server/static", emptyOutDir: true, assetsInlineLimit: 0 },
   // fs.allow: this folder, plus the plugin JSX kit, which src/plugins/jsxkit.test.ts imports.
   server: {
-    proxy: { "/api": "http://127.0.0.1:8000", "/branding": "http://127.0.0.1:8000" },
+    // The dev server proxies what the Python server serves: the API, branding and plugin files.
+    proxy: { "/api": "http://127.0.0.1:8000", "/branding": "http://127.0.0.1:8000", "/plugins": "http://127.0.0.1:8000" },
     fs: { allow: [".", "../examples/plugins/jsx"] },
   },
   // css.include: theme tests read the real src/styles/**/*.css and src/fonts/*.css (?raw) to check
