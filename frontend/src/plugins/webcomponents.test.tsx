@@ -285,11 +285,11 @@ describe("custom element parts", () => {
   it("shows Default until the element is defined", async () => {
     const tag = nextTag("late-part");
     const registry = createPluginRegistry();
-    createLq(readyStore(), registry).registerPart("composer", tag);
+    createLq(readyStore(), registry).registerPart("sidebar", tag);
     const Default = () => h("p", { "data-testid": "default" }, "built in");
     const { container } = render(
       <PluginContext.Provider value={registry}>
-        <Slot name="composer" props={{}} Default={Default} />
+        <Slot name="sidebar" props={{}} Default={Default} />
       </PluginContext.Provider>,
     );
     expect(screen.getByTestId("default")).toBeTruthy();
@@ -305,16 +305,16 @@ describe("custom element parts", () => {
     const tag = nextTag("bad-part");
     defineProbe(tag, { throwOn: "props" });
     const registry = createPluginRegistry();
-    createLq(readyStore(), registry).registerPart("composer", tag);
+    createLq(readyStore(), registry).registerPart("sidebar", tag);
     render(
       <PluginContext.Provider value={registry}>
-        <Slot name="composer" props={{}} Default={() => h("p", { "data-testid": "default" })} />
+        <Slot name="sidebar" props={{}} Default={() => h("p", { "data-testid": "default" })} />
       </PluginContext.Provider>,
       { onCaughtError },
     );
     expect(screen.getByTestId("default")).toBeTruthy();
     expect(errorSpy).toHaveBeenCalledTimes(1);
-    expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin part "composer" failed');
+    expect(errorSpy.mock.calls[0][0]).toBe('[loquent] plugin part "sidebar" failed');
   });
 });
 

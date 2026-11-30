@@ -1,11 +1,30 @@
 import type { ReactNode } from "react";
+import { sourceItem, type PluginItem } from "../plugins/items";
 import type { Item } from "../state/reducer";
+import { useApp } from "../storeContext";
 import { part } from "../parts";
 import { AttachmentChip } from "./AttachmentChip";
 import { CopyButton } from "./CopyButton";
 import { Markdown } from "./Markdown";
 
 type Msg = Extract<Item, { kind: "message" }>;
+
+/**
+ * The `message` part's Default: the built-in message for `props.item`, a PluginItem. A wrapper
+ * may pass Default a changed copy (say, other text): its role and text win over the stored
+ * message, which still supplies what the projection leaves out (attachments).
+ */
+export function MessagePart({ item, actions }: { item: PluginItem; actions?: ReactNode }) {
+  const source = sourceItem(item);
+  const stored = useApp((s) => (source ? undefined : s.view.items.find((x) => x.kind === "message" && x.id === item.id)));
+  const base = (source ?? stored) as Item | undefined;
+  const role = item.role === "user" ? "user" : "assistant";
+  const text = typeof item.text === "string" ? item.text : "";
+  let msg: Msg;
+  if (base?.kind === "message") msg = base.role === role && base.text === text ? base : { ...base, role, text };
+  else msg = { kind: "message", id: item.id, role, text, attachments: [], streaming: item.state === "streaming" };
+  return <Message item={msg} actions={actions} />;
+}
 
 export function Message({ item, actions }: { item: Msg; actions?: ReactNode }) {
   if (item.role === "user") {

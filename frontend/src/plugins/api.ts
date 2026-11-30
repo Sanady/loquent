@@ -13,10 +13,13 @@ import { createContext, useContext, useMemo, useSyncExternalStore, type Componen
 import { useStore } from "zustand";
 import type { AppConfig, User } from "../api/client";
 import { CONTRACT_TOKENS, STYLE_CONTRACT_VERSION } from "../parts";
-import { isWidgetTool, type Item, type RunState } from "../state/reducer";
+import { isWidgetTool, type RunState } from "../state/reducer";
 import type { AppStore } from "../state/store";
 import { plainTitle } from "../text";
 import { useThemeInfo } from "../themeContext";
+import { toPluginItems, type PluginItem } from "./items";
+
+export { PLUGIN_ITEM_KEYS, type PluginItem } from "./items";
 
 /**
  * `lq.ReactDOM`: the app's react-dom, plus `createRoot` and `hydrateRoot` from react-dom/client
@@ -29,6 +32,19 @@ export const SLOT_PARTS = ["header", "sidebar", "empty-state", "message", "compo
 export type SlotPart = (typeof SLOT_PARTS)[number];
 
 export type PartMode = "replace" | "wrap";
+
+/**
+ * The modes each part allows. `composer`, `login` and `empty-state` are wrap-only in 1.0.0:
+ * their built-ins hold behaviour (sending, signing in, suggestions) with no props API yet.
+ */
+export const PART_MODES: Readonly<Record<SlotPart, readonly PartMode[]>> = Object.freeze({
+  header: Object.freeze(["replace", "wrap"] as const),
+  sidebar: Object.freeze(["replace", "wrap"] as const),
+  "empty-state": Object.freeze(["wrap"] as const),
+  message: Object.freeze(["replace", "wrap"] as const),
+  composer: Object.freeze(["wrap"] as const),
+  login: Object.freeze(["wrap"] as const),
+});
 
 /** What a plugin widget component receives. */
 export interface WidgetProps {
@@ -54,16 +70,30 @@ export interface HeaderAction {
 }
 
 /**
- * Read-only views of the app state. `items` and `config` are the app's live objects, shared
- * with the rest of the UI: read them, never mutate them (development builds deep-freeze them,
- * so a mutation throws there).
+ * A header button as data, for a custom element header (`el.actions`): the built-in
+ * `toggle-nav`, `new-chat`, `appearance` and `sign-out` that apply, and the plugin actions.
+ */
+export interface ElementAction {
+  id: string;
+  label: string;
+  /** A plugin action's icon, when it is a string (a React node cannot be passed on). */
+  icon?: string;
+  /** `toggle-nav` and `appearance`: whether the chat list or the panel is open (aria-expanded). */
+  expanded?: boolean;
+  onClick(): void;
+}
+
+/**
+ * Read-only views of the app state. `items` are PluginItems (a stable projection, frozen);
+ * `config` is the app's live object, shared with the rest of the UI: read it, never mutate it
+ * (development builds deep-freeze both, so a mutation throws there).
  */
 export interface ThreadInfo {
   /** The open thread's id; null for a new chat. */
   id: string | null;
   title: string;
-  /** The thread's items, live and read-only: do not mutate. */
-  items: readonly Item[];
+  /** The thread's items as PluginItems, read-only. Their text and args come from the model: render them as text. */
+  items: readonly PluginItem[];
   run: RunState;
   /** True while a run is starting or running (send and answer would be refused). */
   busy: boolean;
@@ -276,8 +306,12 @@ export function createLq(store: AppStore, registry: PluginRegistry = createPlugi
       if (!(SLOT_PARTS as readonly string[]).includes(name)) {
         throw new Error(`lq.registerPart: unknown part "${String(name)}". Valid parts: ${SLOT_PARTS.join(", ")}.`);
       }
+      const allowed = PART_MODES[name as SlotPart];
       const mode = opts.mode ?? "replace";
       if (mode !== "replace" && mode !== "wrap") throw new Error(`lq.registerPart: mode must be "replace" or "wrap", not "${String(mode)}"`);
+      if (!allowed.includes(mode)) {
+        throw new Error(`lq.registerPart: "${name}" can only be wrapped in lq.version ${STYLE_CONTRACT_VERSION}: pass { mode: "wrap" } and render Default.`);
+      }
       registry.setPart(name as SlotPart, checkComponent("lq.registerPart", C), mode);
     },
 
@@ -312,7 +346,7 @@ export function createLq(store: AppStore, registry: PluginRegistry = createPlugi
         const t = s.currentThreadId ? s.threads.find((x) => x.id === s.currentThreadId) : undefined;
         return t ? plainTitle(t.title) : "";
       });
-      return useMemo(() => Object.freeze({ id, title, items: devFreeze(items), run, busy }), [id, title, items, run, busy]);
+      return useMemo(() => Object.freeze({ id, title, items: devFreeze(toPluginItems(items)), run, busy }), [id, title, items, run, busy]);
     },
 
     useConfig() {

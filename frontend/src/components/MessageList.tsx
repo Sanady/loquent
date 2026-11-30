@@ -1,11 +1,12 @@
 import { part } from "../parts";
+import { toPluginItem } from "../plugins/items";
 import { Slot } from "../plugins/Slot";
 import type { Item } from "../state/reducer";
 import { useApp } from "../storeContext";
 import { renderWidget } from "../widgets/registry";
 import { StepRow, ToolRow } from "./ActivityRow";
 import { IconAlert, IconRefresh } from "./icons";
-import { Message, Typing } from "./Message";
+import { MessagePart, Typing } from "./Message";
 
 function lastAssistantIndex(items: Item[]): number {
   for (let i = items.length - 1; i >= 0; i--) {
@@ -97,9 +98,9 @@ export function MessageList() {
               <Slot
                 key={`m-${it.id}`}
                 name="message"
-                Default={Message}
+                Default={MessagePart}
                 props={{
-                  item: it,
+                  item: toPluginItem(it, i),
                   actions:
                     i === regenAt ? (
                       <button type="button" className="lq-action" onClick={() => void regenerate()} disabled={busy} aria-label="Regenerate response" title="Regenerate">

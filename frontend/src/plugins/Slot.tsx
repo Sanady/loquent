@@ -104,6 +104,9 @@ export function runAction(action: HeaderAction): void {
 /** Custom element tags a widget waited for in vain, warned about once each. */
 const neverDefined = new Set<string>();
 
+/** The event a custom element dispatches to answer its widget (`detail` is the answer). */
+export const ANSWER_EVENT = "lq-answer";
+
 const guardedDefaults = new WeakMap<object, ComponentType<object>>();
 
 /** `Default` for a wrapper: the built-in part, whose own errors are never blamed on the plugin. */
@@ -184,8 +187,8 @@ export function CustomElement({
     const el = ref.current;
     if (!el) return;
     const on = (e: Event) => answer.current?.((e as CustomEvent).detail);
-    el.addEventListener("lq-answer", on);
-    return () => el.removeEventListener("lq-answer", on);
+    el.addEventListener(ANSWER_EVENT, on);
+    return () => el.removeEventListener(ANSWER_EVENT, on);
   }, [tag]);
   return createElement(tag, { ref }, children);
 }

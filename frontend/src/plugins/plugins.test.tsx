@@ -10,7 +10,7 @@ import { createAppStore } from "../state/store";
 import { StoreProvider } from "../storeContext";
 import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpers";
 import type { WidgetItem } from "../widgets/registry";
-import { createLq, createPluginRegistry, PluginContext, SLOT_PARTS, type Lq, type PluginRegistry, type WidgetProps } from "./api";
+import { createLq, createPluginRegistry, PART_MODES, PLUGIN_ITEM_KEYS, PluginContext, SLOT_PARTS, type Lq, type PluginItem, type PluginRegistry, type WidgetProps } from "./api";
 import { loadPluginCss, loadPlugins, pluginUrl, type Importer } from "./loader";
 import { onCaughtError, PluginBoundary, Slot } from "./Slot";
 
@@ -101,13 +101,13 @@ describe("plugin parts", () => {
     const Default = () => null;
     const slot = () => (
       <PluginContext.Provider value={registry}>
-        <Slot name="composer" props={{ a: 1 }} Default={Default} />
+        <Slot name="sidebar" props={{ a: 1 }} Default={Default} />
       </PluginContext.Provider>
     );
-    lq.registerPart("composer", Spy);
+    lq.registerPart("sidebar", Spy);
     const r = render(slot());
     expect(seen[seen.length - 1]).toEqual({ a: 1 });
-    lq.registerPart("composer", Spy, { mode: "wrap" });
+    lq.registerPart("sidebar", Spy, { mode: "wrap" });
     r.rerender(slot());
     const { Default: given, ...rest } = seen[seen.length - 1];
     expect(rest).toEqual({ a: 1 });
@@ -202,17 +202,17 @@ describe("plugin parts", () => {
   it("re-registering a part gives it a fresh error boundary", () => {
     const registry = createPluginRegistry();
     const lq = createLq(readyStore(), registry);
-    lq.registerPart("composer", () => {
+    lq.registerPart("sidebar", () => {
       throw new Error("first");
     });
     const slot = () => (
       <PluginContext.Provider value={registry}>
-        <Slot name="composer" props={{}} Default={() => h("p", { "data-testid": "default" })} />
+        <Slot name="sidebar" props={{}} Default={() => h("p", { "data-testid": "default" })} />
       </PluginContext.Provider>
     );
     const r = render(slot(), { onCaughtError });
     expect(screen.getByTestId("default")).toBeTruthy();
-    act(() => lq.registerPart("composer", () => h("p", { "data-testid": "fixed" })));
+    act(() => lq.registerPart("sidebar", () => h("p", { "data-testid": "fixed" })));
     r.rerender(slot());
     expect(screen.getByTestId("fixed")).toBeTruthy();
   });
@@ -316,17 +316,19 @@ describe("plugin parts", () => {
     }
   });
 
-  it("every slot part can be replaced", async () => {
+  it("every slot part can be replaced or wrapped", async () => {
     const mods: Record<string, Setup> = {
       "all.js": (lq) => {
-        for (const p of ["sidebar", "header", "empty-state", "composer"] as const) lq.registerPart(p, () => h("div", { "data-testid": `x-${p}` }));
+        for (const p of ["sidebar", "header"] as const) lq.registerPart(p, () => h("div", { "data-testid": `x-${p}` }));
+        // Wrap-only in 1.0.0: a wrapper that leaves out Default still takes the part's place.
+        for (const p of ["empty-state", "composer"] as const) lq.registerPart(p, () => h("div", { "data-testid": `x-${p}` }), { mode: "wrap" });
       },
     };
     await renderApp(mods);
     for (const p of ["sidebar", "header", "empty-state", "composer"]) expect(await screen.findByTestId(`x-${p}`)).toBeTruthy();
   });
 
-  it("the login part can be replaced", async () => {
+  it("the login part can be wrapped", async () => {
     const api = fakeApi(defaultConfig({ auth: "password", plugins: ["login.js"] }), {
       me: vi.fn(async () => {
         const { ApiError } = await import("../api/client");
@@ -335,7 +337,7 @@ describe("plugin parts", () => {
     });
     const store = createAppStore(api, { pageQuery: () => ({}) });
     const registry = createPluginRegistry();
-    const importer = importerFor({ "login.js": (lq) => lq.registerPart("login", () => h("main", { "data-testid": "x-login" })) });
+    const importer = importerFor({ "login.js": (lq) => lq.registerPart("login", () => h("main", { "data-testid": "x-login" }), { mode: "wrap" }) });
     render(<App store={store} api={api} plugins={{ registry, importer }} />);
     expect(await screen.findByTestId("x-login")).toBeTruthy();
   });
@@ -447,7 +449,7 @@ describe("plugin loading", () => {
     expect(screen.queryByRole("button", { name: "Late" })).toBeNull();
     act(() => lqRef!.addHeaderAction({ id: "late", label: "Late", onClick() {} }));
     expect(await screen.findByRole("button", { name: "Late" })).toBeTruthy();
-    act(() => lqRef!.registerPart("empty-state", () => h("div", { "data-testid": "late-empty" })));
+    act(() => lqRef!.registerPart("empty-state", () => h("div", { "data-testid": "late-empty" }), { mode: "wrap" }));
     expect(await screen.findByTestId("late-empty")).toBeTruthy();
   });
 
@@ -600,7 +602,7 @@ describe("the lq object", () => {
           const t = lq.useTheme();
           seen.push(t);
           return h("div", { "data-testid": "theme" }, `${t.id}/${t.scheme}`);
-        }),
+        }, { mode: "wrap" }),
     });
     expect((await screen.findByTestId("theme")).textContent).toBe("graphite/light");
     expect(typeof seen[seen.length - 1].tokens).toBe("object");
@@ -672,7 +674,7 @@ describe("the lq object", () => {
       return {
         default: (lq: Lq) => {
           lqRef = lq;
-          lq.registerPart("empty-state", () => h("div", { "data-testid": "accent" }, lq.useTheme().tokens.accent));
+          lq.registerPart("empty-state", () => h("div", { "data-testid": "accent" }, lq.useTheme().tokens.accent), { mode: "wrap" });
         },
       };
     };
@@ -892,5 +894,114 @@ describe("plugin widgets", () => {
     expect(container.querySelector(".lq-widget-fallback")!.textContent).not.toContain("can't be displayed");
     expect(screen.queryByTestId("card")).toBeNull();
     expect(importer).not.toHaveBeenCalled();
+  });
+});
+
+describe("PluginItem: the stable projection plugins see (Ruling Q47)", () => {
+  const items: Item[] = [
+    userMsg("u1", "hello", { attachments: [{ id: "f1", name: "a.txt", content_type: "text/plain", size: 1 }] }),
+    { kind: "message", id: "a1", role: "assistant", text: "partial", attachments: [], streaming: true },
+    { kind: "step", name: "Thinking", status: "done" },
+    { kind: "tool", id: "t1", name: "search", args: '{"q":"x"}', result: "ok", status: "done" },
+    { kind: "tool", id: "t2", name: "search", args: '{"q":', status: "running" },
+    { kind: "widget", id: "w1", widget: "plugin", tool: "order_card", args: { message: "2 x widget" }, answer: { values: { decision: "approve" } }, argsComplete: true },
+    { kind: "widget", id: "w2", widget: "confirm", args: '{"mess', argsComplete: false },
+    { kind: "widget", id: "w3", widget: "select", args: { message: "Pick" }, argsComplete: true },
+    { kind: "error", message: "boom", code: "x" },
+  ];
+
+  it("useThread().items are PluginItems, never the reducer's items", () => {
+    const lq = createLq(readyStore({ view: view(items) }), createPluginRegistry());
+    let got: readonly PluginItem[] = [];
+    function Probe() {
+      got = lq.useThread().items;
+      return null;
+    }
+    render(<Probe />);
+    expect(got).toEqual([
+      { id: "u1", kind: "message", role: "user", text: "hello", state: "done" },
+      { id: "a1", kind: "message", role: "assistant", text: "partial", state: "streaming" },
+      { id: "step-2", kind: "activity", text: "Thinking", state: "done" },
+      { id: "t1", kind: "activity", tool: "search", args: { q: "x" }, state: "done" },
+      { id: "t2", kind: "activity", tool: "search", args: null, state: "running" },
+      { id: "w1", kind: "widget", tool: "order_card", args: { message: "2 x widget" }, answer: { values: { decision: "approve" } }, state: "answered" },
+      { id: "w2", kind: "widget", tool: "loquent_confirm", args: null, state: "streaming" },
+      { id: "w3", kind: "widget", tool: "loquent_select", args: { message: "Pick" }, state: "pending" },
+      { id: "error-8", kind: "error", text: "boom" },
+    ]);
+    for (const it of got) {
+      for (const k of Object.keys(it)) expect(PLUGIN_ITEM_KEYS, k).toContain(k);
+      expect(Object.isFrozen(it)).toBe(true);
+    }
+    expect(Object.isFrozen(got)).toBe(true);
+  });
+
+  it("an unchanged item keeps its PluginItem across updates", () => {
+    const store = readyStore({ view: view(items.slice(0, 2)) });
+    const lq = createLq(store, createPluginRegistry());
+    let got: readonly PluginItem[] = [];
+    function Probe() {
+      got = lq.useThread().items;
+      return null;
+    }
+    render(<Probe />);
+    const first = got[0];
+    act(() => store.setState({ view: view([...store.getState().view.items, userMsg("u2", "more")]) }));
+    expect(got).toHaveLength(3);
+    expect(got[0]).toBe(first);
+  });
+
+  it("the message part gets props.item as a PluginItem", async () => {
+    const seen: unknown[] = [];
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerPart("message", ({ item }: { item: PluginItem }) => (seen.push(item), h("p", { "data-testid": "msg" }, item.text)));
+    const store = readyStore({ view: view([userMsg("u1", "first", { attachments: [{ id: "f1", name: "a.txt", content_type: "text/plain", size: 1 }] })]) });
+    render(
+      <PluginContext.Provider value={registry}>
+        <StoreProvider store={store}>
+          <MessageList />
+        </StoreProvider>
+      </PluginContext.Provider>,
+    );
+    expect(screen.getByTestId("msg").textContent).toBe("first");
+    expect(seen[0]).toEqual({ id: "u1", kind: "message", role: "user", text: "first", state: "done" });
+  });
+
+  it("a message wrapper may pass a changed copy of props.item into Default", () => {
+    const registry = createPluginRegistry();
+    createLq(readyStore(), registry).registerPart(
+      "message",
+      ({ Default, item, ...rest }: { Default: React.ComponentType<{ item: PluginItem }>; item: PluginItem }) =>
+        h("div", { "data-testid": "wrap" }, h(Default, { ...rest, item: { ...item, text: item.text!.toUpperCase() } })),
+      { mode: "wrap" },
+    );
+    const store = readyStore({ view: view([userMsg("u1", "first", { attachments: [{ id: "f1", name: "a.txt", content_type: "text/plain", size: 1 }] })]) });
+    render(
+      <PluginContext.Provider value={registry}>
+        <StoreProvider store={store}>
+          <MessageList />
+        </StoreProvider>
+      </PluginContext.Provider>,
+    );
+    const wrap = screen.getByTestId("wrap");
+    expect(wrap.textContent).toContain("FIRST");
+    // The built-in message still has what the projection leaves out (the attachment).
+    expect(wrap.textContent).toContain("a.txt");
+  });
+});
+
+describe("part modes (Ruling Q47)", () => {
+  it("composer, login and empty-state are wrap-only in 1.0.0", () => {
+    const lq = createLq(readyStore(), createPluginRegistry());
+    for (const p of ["composer", "login", "empty-state"] as const) {
+      expect(() => lq.registerPart(p, () => null)).toThrow(new RegExp(`"${p}" can only be wrapped.*mode: "wrap"`));
+      expect(() => lq.registerPart(p, () => null, { mode: "replace" })).toThrow(/can only be wrapped/);
+      expect(() => lq.registerPart(p, "my-el", { mode: "replace" })).toThrow(/can only be wrapped/);
+      expect(() => lq.registerPart(p, () => null, { mode: "wrap" })).not.toThrow();
+    }
+    for (const p of ["header", "sidebar", "message"] as const) {
+      expect(() => lq.registerPart(p, () => null)).not.toThrow();
+      expect(PART_MODES[p]).toEqual(["replace", "wrap"]);
+    }
   });
 });
