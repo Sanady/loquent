@@ -643,6 +643,17 @@ user sees, block keyboard shortcuts or hide parts of the UI. Only install plugin
 ship in Loquent itself, and never put secrets in `plugins_dir`, which is served publicly. If
 a plugin breaks the page, add `?safe=1` to the address to load it with no plugins.
 
+What a plugin is given is untrusted, though. A widget's `args`, a message part's `props.item`
+and `useThread().items` come from the model, so a prompt injection can put HTML in them.
+Render them as text (React's escaping, or `textContent`), never with `innerHTML`; a plugin
+that must render markup from them owns sanitising it. The page's Content-Security-Policy
+(`default-src 'self'`, with `form-action 'self'` and `base-uri 'self'`) stops injected markup
+from loading scripts, posting a form off-site or changing the page's base URL, but not from
+being drawn. Give plugin tools distinctive, prefixed names (`acme_order_card`), so they never
+clash with the agent's own tools.
+
+In 1.0.0 the composer, login and empty state can only be wrapped, not replaced.
+
 ## Settings
 
 Every setting can be passed as a keyword argument to `loquent.serve` or `App`, or set as an

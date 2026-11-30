@@ -436,9 +436,10 @@ A developer can ship JavaScript plugins in `plugins_dir` (`loquent serve --plugi
 full guide comes later; this is the API as it stands. Each `.js` / `.mjs` file default-exports
 `function setup(lq)`. Plugins load after the first render, one at a time in name order, from
 `plugins/<file>` relative to the page's base (so sub-path hosting works). `lq` is also on
-`window.lq`. Examples, with no build step, are in `examples/plugins/`: `header-badge.js` (React)
-and `order-card.js` (a Web Component widget), plus `jsx/`, a Vite library-mode setup for
-plugins written in JSX, whose two shims (`lq-react-shim.js`, `lq-react-dom-shim.js`) map
+`window.lq`. Examples, with no build step, are in `examples/plugins/`: `header-badge.js` (React:
+a header wrapper and a "Say hello" header action) and `order-card.js` (a Web Component
+widget), plus `jsx/`, a Vite library-mode setup for plugins written in JSX (`npm install`,
+`npm run build`), whose two shims (`lq-react-shim.js`, `lq-react-dom-shim.js`) map
 `react`, the JSX runtime, `react-dom` and `react-dom/client` to `lq.React` and `lq.ReactDOM`.
 
 **Plugins are trusted code.** A plugin runs in the page with the same access as Loquent itself:
@@ -447,32 +448,69 @@ it can read everything the user sees, make requests as the user, block keyboard 
 ship in Loquent, and never put secrets in `plugins_dir`: it is served publicly. **`?safe=1`
 is the recovery path**: it loads the page with no plugin JS or CSS at all.
 
+**Model output is untrusted.** A widget's `args` (`el.args`), a message part's `props.item`
+and `useThread().items` come from the model, and a prompt injection can put anything in them.
+Render them as text: React's escaping (`{item.text}`) or `textContent`, never `innerHTML`,
+`dangerouslySetInnerHTML` or `insertAdjacentHTML`. A plugin that must render markup from them
+owns sanitising it. The page CSP limits the damage when one gets this wrong (no off-site
+scripts, requests or form posts, no `<base>` change) but cannot stop markup drawn in the page:
+
+```
+default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:;
+connect-src 'self'; form-action 'self'; base-uri 'self'; frame-ancestors 'none'
+```
+
+(`frame-ancestors` lists the `frame_ancestors` setting when it is set.)
+
 | `lq.` | What it does |
 |---|---|
-| `version` | `"1.0.0"`, semver'd with the styling contract. The plugin API surface (`SLOT_PARTS` and the keys of `lq`) is pinned in `src/__snapshots__/plugin-api.json`; changing it means bumping `lq.version`. |
+| `version` | `"1.0.0"`, semver'd with the styling contract. The plugin API surface is pinned in `src/__snapshots__/plugin-api.json`: the parts and the modes each allows, the keys of `lq`, the widget props, the `PluginItem` keys, the custom element property names (`args`, `answer`, `interactive`, `props`, `actions`) and the `lq-answer` event. Changing any of it means bumping `lq.version`. |
 | `React`, `ReactDOM` | The app's own instances: use these, never a second copy. `ReactDOM` is react-dom plus `createRoot` and `hydrateRoot` from react-dom/client (for a plugin that renders React into its own element's shadow root). |
-| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar`, `empty-state`, `message`, `composer`, `login`. A replacement gets the part's props; a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
-| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`. `interactive` is false while a run is starting or running, or once answered. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. |
-| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. A repeated `id` replaces the earlier action. |
-| `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. |
+| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar` and `message` (replace or wrap), and `empty-state`, `composer` and `login`, which are **wrap-only in 1.0.0** (their built-ins hold the sending, signing in and suggestions, with no props API yet): replacing one throws an error that says to pass `{mode: "wrap"}`. A replacement gets the part's props (below); a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
+| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only the latest unanswered widget is interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
+| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. `label` is its accessible name and tooltip; `icon` is a React node or a string (a custom element header only gets a string icon). A repeated `id` replaces the earlier action. |
+| `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. `items` are `PluginItem`s (below). |
 | `useConfig()` | Read-only: `{config, user}`. `user` is `undefined` while not yet known and `null` when nobody is signed in. |
 | `useTheme()` | `{id, scheme, tokens}` for the theme the page shows, following the Appearance panel, and re-read when `branding/custom.css` or a plugin stylesheet finishes loading and when plugin loading ends. |
 | `tokens()` | The computed `--lq-*` values now, keyed by contract token name (`accent`, `space-4`). |
 
-- **Read-only state.** `useThread().items` and `useConfig().config` are the app's live objects,
-  shared with the rest of the UI. Read them; never mutate them. Development builds deep-freeze
-  them, so a mutation throws there instead of corrupting the UI in production.
-- **`props.actions`.** The header's buttons (the built-in New chat, Appearance and Sign out,
-  plus the plugin actions) reach a header replacement or wrapper as `props.actions`, with
-  `props.title` and `props.navToggle` (the show/hide chats button, or null). A plugin that
-  replaces `header` must render `props.actions`, or the Appearance button is gone. The
-  **Ctrl/Cmd+Shift+.** shortcut still opens the panel at Reset, because it never depends on
-  plugin DOM.
+- **Read-only state.** `useThread().items` are frozen `PluginItem`s; `useConfig().config` is
+  the app's live object, shared with the rest of the UI. Read them; never mutate them.
+  Development builds deep-freeze them, so a mutation throws there instead of corrupting the
+  UI in production.
+- **`PluginItem`.** A stable, minimal view of one thread item, never the app's internal
+  state: `{id, kind, role?, text?, tool?, args?, answer?, state?}`. `kind` is `"message"`,
+  `"activity"` (a step, or a tool call the agent ran), `"widget"` or `"error"`. `id` is the
+  message or tool call id (`step-<n>` and `error-<n>` otherwise). `role` (`"user"` or
+  `"assistant"`) is set on messages. `text` is a message's text, a step's name or an error's
+  message. `tool` is a tool call's or widget's tool name (`loquent_confirm` for a built-in).
+  `args` is the parsed arguments object, or `null` while they stream or when malformed.
+  `answer` is a widget's stored answer. `state` is `"streaming"` or `"done"` for a message,
+  `"running"` or `"done"` for an activity, and `"streaming"`, `"pending"` or `"answered"` for
+  a widget. An unchanged item keeps the same object. Everything but `id`, `kind` and `state`
+  comes from the model: render it as text.
+- **Part props.** What a replacement gets (a wrapper gets the same plus `Default`; a custom
+  element gets them as `el.props`):
+
+  | Part | Modes | Props |
+  |---|---|---|
+  | `header` | replace, wrap | `title` (the open thread's title, or the app name); `actions` (the header's buttons: the built-in New chat, Appearance and Sign out that apply, and the plugin actions); `navToggle` (the show/hide chats button, or null when the chat list is hidden). |
+  | `sidebar` | replace, wrap | `id` (put it on the root element: the toggle's `aria-controls`); `onNavigate()` (call after opening a chat: closes the narrow drawer); `onClose` (closes the narrow drawer; undefined when wide). |
+  | `message` | replace, wrap | `item` (a `PluginItem`, `kind: "message"`); `actions` (the Regenerate button on the last assistant message, else undefined). A wrapper may pass `Default` a changed copy of `item` (other text, say). |
+  | `empty-state` | wrap | none |
+  | `composer` | wrap | none |
+  | `login` | wrap | none |
+
+  A plugin that replaces `header` must render `props.actions`, or the Appearance button is
+  gone. The **Ctrl/Cmd+Shift+.** shortcut still opens the panel at Reset, because it never
+  depends on plugin DOM.
 - **Plugin CSS.** A `<stem>.css` beside a plugin is linked unlayered, like `custom.css`, after
   the app CSS and `branding/custom.css` and before `<style id="lq-user-css">`. User CSS
   stays last in `<body>` and wins.
 - **Safe mode.** With `?safe=1`, no plugin JS or CSS loads at all, and `window.lq` is not set.
-  A plugin widget's tool call then shows the built-in "can't be displayed" fallback.
+  The banner says "Safe mode: your custom appearance and plugins are off for this page", and
+  a plugin widget's tool call shows the built-in fallback with "This plugin widget is off in
+  safe mode."
 - **Error isolation.** A plugin whose import fails (a 404, a syntax error), whose default export
   is not a function, or whose `setup` throws is logged as
   `[loquent] plugin <file> failed` and skipped; the others still load. A replacement or
@@ -499,13 +537,16 @@ component. The plugin defines the element itself with `customElements.define`. T
 a valid custom element name: lowercase, starting with a letter and containing a hyphen, such
 as `order-card`; anything else throws a clear error. Until the element is defined (Loquent
 waits with `customElements.whenDefined`), a part shows its built-in `Default` and a widget
-shows "Preparing…". Errors are isolated as above.
+shows "Preparing…". A tag still undefined once plugins have loaded logs a one-time console
+warning. Errors are isolated as above.
 
 - **Widgets.** Loquent renders `<tag>` inside the widget wrapper (`class="lq-widget"`,
   `data-lq-part="widget"`, `data-widget="<tool>"`) and assigns three **properties** (not
   attributes), assigning each again whenever it changes: `el.args` (the call's arguments,
-  `{message, key?}`), `el.answer` (the stored answer, or `undefined`) and `el.interactive`
-  (false while a run is going or once answered; render the controls disabled then). To answer,
+  `{message, key?}`, from the model: set it with `textContent`, never `innerHTML`), `el.answer`
+  (the stored answer, or `undefined`) and `el.interactive` (false while a run is going or once
+  answered, and only the latest unanswered widget is interactive; render the controls
+  disabled then). To answer,
   the element dispatches an **`lq-answer`** `CustomEvent` whose `detail` is the answer, such as
   `{values: {decision: "approve"}}`. It may be dispatched from inside the shadow root with
   `bubbles: true, composed: true`. Loquent submits it like `submit(value)`; an answer while
@@ -516,12 +557,18 @@ shows "Preparing…". Errors are isolated as above.
   connected the element, so `connectedCallback` runs before `args` is set: render from
   property setters (as `order-card.js` does), not from `connectedCallback`. A property no
   longer passed is set to `undefined`.
-- **Parts.** A replacement element gets `el.props`, the part's props object. For `header` it
-  also gets `el.actions`: the header's buttons as data, `[{id, label, onClick}]` in order
-  (plugin actions and the built-in `new-chat`, `appearance` and `sign-out` that apply), since
-  an element cannot render React nodes. Each `onClick` logs a failure instead of throwing
-  into the element's code. In wrap mode the built-in part is rendered as the
-  element's light-DOM children: show it with a `<slot>`.
+- **Parts.** A replacement element gets `el.props`, the part's props object (above). For
+  `header` it also gets `el.actions`: the header's buttons as data,
+  `[{id, label, icon?, expanded?, onClick}]` in order, since an element cannot render React
+  nodes. They are the built-in `toggle-nav` (when the chat list is shown: its `label` is
+  "Show chats" or "Hide chats" and `expanded` says whether the list is open; render it with
+  `aria-expanded`, or a narrow screen has no way to open the chat list), `new-chat` (when it
+  is hidden), the plugin actions (with `icon` when it is a string), `appearance` (with
+  `expanded` while the panel is open) and `sign-out`, those that apply. Each `onClick` logs a
+  failure instead of throwing into the element's code. Update the buttons in place, keyed by
+  `id`, when `el.actions` changes: focus returns to the button that opened the chat drawer or
+  the Appearance panel when it closes (the composer when that button is gone). In wrap mode
+  the built-in part is rendered as the element's light-DOM children: show it with a `<slot>`.
 - **Theme tokens.** `--lq-*` tokens are CSS custom properties, which inherit into shadow DOM:
   `var(--lq-accent)`, `var(--lq-surface)`, `var(--lq-font-body)` and the rest work inside the
   shadow root with no extra step, and follow every theme, the user's accent and text size.
