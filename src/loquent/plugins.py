@@ -202,6 +202,32 @@ def _no_constants(value: str) -> Any:
     raise ValueError(f"{value} is not allowed")
 
 
+MAX_TOOLS_JSON_DEPTH = 32
+"""Deepest array/object nesting a ``.tools.json`` may have (a real one is about 5 deep)."""
+
+
+def _nesting_depth(text: str) -> int:
+    """The deepest ``[``/``{`` nesting in JSON ``text``, ignoring brackets inside strings."""
+    depth = deepest = 0
+    in_string = escaped = False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif ch in "]}":
+            depth -= 1
+    return deepest
+
+
 def _no_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict:
     out: dict = {}
     for k, v in pairs:
@@ -217,8 +243,13 @@ def _load_tools(path: Path, target: Path, registry: WidgetRegistry) -> None:
     if size > MAX_TOOLS_JSON_BYTES:
         raise PluginError(f"{path}: {size} bytes is over the 16 KB limit for widget tools")
     try:
+        text = target.read_bytes().decode("utf-8")
+        if _nesting_depth(text) > MAX_TOOLS_JSON_DEPTH:
+            # Checked up front: whether json.loads overflows the stack on deep input
+            # differs between Python versions (3.14 rejects it as plain invalid JSON).
+            raise RecursionError
         data = json.loads(
-            target.read_bytes().decode("utf-8"),
+            text,
             parse_constant=_no_constants,  # NaN, Infinity, -Infinity
             object_pairs_hook=_no_duplicate_keys,
         )

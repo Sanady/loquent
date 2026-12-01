@@ -40,13 +40,13 @@ ORDER_TOOL = {
 def plugins_dir(tmp_path):
     d = tmp_path / "plugins"
     d.mkdir()
-    (d / "order-card.js").write_text(JS)
-    (d / "order-card.css").write_text("order-card { color: var(--lq-accent) }")
-    (d / "order-card.tools.json").write_text(json.dumps([ORDER_TOOL]))
-    (d / "badge.mjs").write_text(JS)
-    (d / "notes.txt").write_text("not a plugin")
-    (d / ".secret.js").write_text("hidden")
-    (tmp_path / "outside.js").write_text("outside the plugins dir")
+    (d / "order-card.js").write_text(JS, newline="\n")
+    (d / "order-card.css").write_text("order-card { color: var(--lq-accent) }", newline="\n")
+    (d / "order-card.tools.json").write_text(json.dumps([ORDER_TOOL]), newline="\n")
+    (d / "badge.mjs").write_text(JS, newline="\n")
+    (d / "notes.txt").write_text("not a plugin", newline="\n")
+    (d / ".secret.js").write_text("hidden", newline="\n")
+    (tmp_path / "outside.js").write_text("outside the plugins dir", newline="\n")
     return d
 
 
@@ -193,20 +193,20 @@ async def test_head_and_etag_revalidation(plugins_dir):
         r = await c.get("/plugins/order-card.js", headers={"If-None-Match": etag})
         assert r.status_code == 304 and r.content == b""
         assert r.headers["cache-control"] == "no-cache"
-        (plugins_dir / "order-card.js").write_text(JS + "// v2\n")
+        (plugins_dir / "order-card.js").write_text(JS + "// v2\n", newline="\n")
         r = await c.get("/plugins/order-card.js", headers={"If-None-Match": etag})
         assert r.status_code == 200 and r.text.endswith("// v2\n")
 
 
 async def test_file_added_after_startup_is_not_served(plugins_dir):
     async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
-        (plugins_dir / "late.js").write_text(JS)
+        (plugins_dir / "late.js").write_text(JS, newline="\n")
         assert (await c.get("/plugins/late.js")).status_code == 404
         assert "late.js" not in (await c.get("/api/config")).json()["plugins"]
 
 
 async def test_config_lists_plugins_sorted(plugins_dir):
-    (plugins_dir / "aardvark.js").write_text(JS)
+    (plugins_dir / "aardvark.js").write_text(JS, newline="\n")
     async with make_client(settings=Settings(plugins_dir=plugins_dir)) as c:
         body = (await c.get("/api/config")).json()
         assert body["plugins"] == ["aardvark.js", "badge.mjs", "order-card.js"]
@@ -352,7 +352,7 @@ async def test_app_holds_its_plugin_set(plugins_dir, tmp_path):
 
 
 async def test_broken_tools_json_fails_app_construction_naming_the_file(plugins_dir, tmp_path):
-    (plugins_dir / "order-card.tools.json").write_text("[{]")
+    (plugins_dir / "order-card.tools.json").write_text("[{]", newline="\n")
     with pytest.raises(PluginError, match="order-card.tools.json"):
         App(order_agent, settings=app_settings(tmp_path, plugins_dir=plugins_dir))
 
