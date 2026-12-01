@@ -52,6 +52,7 @@ async def test_config_has_no_secrets():
             "app_name", "logo_url", "theme", "hide", "auth", "widgets", "attachments",
             "max_upload_mb", "allowed_upload_types", "default_theme", "themes",
             "allow_user_css", "allow_user_prefs", "lock_tokens", "max_user_css_kb",
+            "plugins", "plugin_css", "plugin_widgets",
         }  # fmt: skip
         assert body["app_name"] == "Acme Help"
         assert body["logo_url"] is None
@@ -97,7 +98,8 @@ async def test_security_headers_present():
             r = await c.get(path)
             assert r.headers["content-security-policy"] == (
                 "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: blob:; connect-src 'self'; frame-ancestors 'none'"
+                "img-src 'self' data: blob:; connect-src 'self'; form-action 'self'; base-uri 'self'; "
+                "frame-ancestors 'none'"
             )
             assert r.headers["x-content-type-options"] == "nosniff"
             assert r.headers["referrer-policy"] == "same-origin"

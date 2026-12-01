@@ -47,6 +47,36 @@ uv run ruff format --check .
 - Only squash merges are enabled.
 - Add or update tests with your change, and run the suites above.
 
+## Styling contract
+
+The parts, tokens, states and root attributes (`frontend/src/parts.ts`, `frontend/src/themes.ts`)
+and the plugin API (`lq` in `frontend/src/plugins/api.ts`) are a public contract: developers'
+CSS, users' CSS and plugins depend on them. A change to any of them must, in the same PR:
+
+1. Update the snapshot: `frontend/src/__snapshots__/contract.json` and, for the plugin API,
+   `frontend/src/__snapshots__/plugin-api.json`. The contract tests fail until you do.
+2. Bump `STYLE_CONTRACT_VERSION` in `parts.ts` (it is also `lq.version`) per semver:
+   **removing or renaming** a part, token, state, root attribute value or plugin API name is a
+   **major** bump; adding one is a minor bump.
+3. Regenerate `DESIGN.md` with `npm --prefix frontend run gen:design`, and update the README
+   guides when they mention what changed.
+
+Variables starting with `--lqi-` and the `lq-*` class names are internal and outside the
+contract.
+
+## Bundle budget
+
+CI builds the UI and runs `npm --prefix frontend run budget` (`scripts/bundle_budget.mjs`): the
+initial JS must stay at or under 300 KB gzip, each theme's fonts for Latin text at or under
+250 KB, and KaTeX and highlight.js out of the initial JS (Markdown loads them on first use).
+Put large, rarely needed code behind a dynamic `import()`.
+
+The font budget counts only the faces whose `unicode-range` covers basic Latin: the
+`latin-ext` faces are excluded, because a browser fetches them only for characters in their
+range. The script prints the all-subsets total in brackets; Editorial is about 277 KB across
+all subsets (Newsreader, Inter and JetBrains Mono, each with latin-ext), against 143 KB for
+Latin text.
+
 ## Maintainers
 
 ### Bumping `googleapis/release-please-action`

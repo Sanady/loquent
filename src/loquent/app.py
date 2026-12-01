@@ -18,6 +18,7 @@ from loquent.auth import (
     check_secret_key,
 )
 from loquent.files import FileStore, LocalFileStore
+from loquent.plugins import load_plugins
 from loquent.server.app import create_app
 from loquent.server.deps import RateLimiter
 from loquent.settings import Settings
@@ -88,6 +89,8 @@ class App:
             settings = Settings.model_validate({**settings.model_dump(), **overrides})
         check_secret_key(settings)
         self.settings = settings
+        # Read once, here: a broken plugin tools file stops startup with its name.
+        self.plugins = load_plugins(settings.plugins_dir)
         adapter = resolve_agent(
             agent,
             model=settings.model,
@@ -111,6 +114,7 @@ class App:
             file_store,
             authenticator,
             rate_limiter,  # type: ignore[arg-type]
+            plugins=self.plugins,
         )
 
     @asynccontextmanager

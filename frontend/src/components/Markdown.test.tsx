@@ -1,5 +1,5 @@
-import { fireEvent, render } from "@testing-library/react";
-import { describe, expect, it } from "vitest";
+import { act, fireEvent, render, waitFor } from "@testing-library/react";
+import { describe, expect, it, vi } from "vitest";
 import { Markdown, safeUrl } from "./Markdown";
 
 describe("Markdown", () => {
@@ -66,14 +66,14 @@ describe("Markdown", () => {
     expect(safeUrl("irc://x")).toBe("");
   });
 
-  it("code blocks highlighted and math rendered", () => {
+  it("code blocks highlighted and math rendered (once the lazy libraries load)", async () => {
     const md = "```python\ndef f(x):\n    return x\n```\n\nInline $a^2 + b^2$ and block:\n\n$$\n\\int_0^1 x\\,dx\n$$\n";
     const { container } = render(<Markdown text={md} />);
+    await waitFor(() => expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(2));
+    await waitFor(() => expect(container.querySelector("pre code")?.className).toContain("hljs"));
     const code = container.querySelector("pre code");
-    expect(code).not.toBeNull();
-    expect(code!.className).toContain("hljs");
     expect(code!.querySelector(".hljs-keyword")?.textContent).toBe("def");
-    expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(2);
+    expect(container.querySelector(".lq-math-pending")).toBeNull();
   });
 
   it("renders GFM tables and opens links in a new tab safely", () => {
@@ -90,5 +90,88 @@ describe("Markdown", () => {
     fireEvent.error(img);
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector(".lq-img-blocked")?.textContent).toBe("quarterly chart");
+  });
+});
+
+describe("Markdown lazy math and code", () => {
+  // A fresh module graph per test: richText.ts keeps what has loaded at module level.
+  async function fresh() {
+    vi.resetModules();
+    const [{ Markdown }, rich] = await Promise.all([import("./Markdown"), import("./richText")]);
+    return { Markdown, rich };
+  }
+
+  it("renders plain text and code first, then math and highlighting after the awaited import", async () => {
+    const { Markdown, rich } = await fresh();
+    const md = "```js\nconst a = 1;\n```\n\nInline $x^2$ and\n\n$$\ny = mx + b\n$$\n";
+    const { container } = render(<Markdown text={md} />);
+    // Before the libraries arrive: the code block with its plain source, TeX as plain text.
+    const block = container.querySelector('[data-lq-part~="code-block"]');
+    expect(block?.querySelector(".lq-code-lang")?.textContent).toBe("js");
+    expect(block?.querySelector("pre code")?.textContent).toBe("const a = 1;\n");
+    expect(container.querySelector(".katex")).toBeNull();
+    expect(container.querySelector("code.math-inline")?.textContent).toBe("x^2");
+    expect(container.querySelector(".lq-math-pending")?.textContent).toBe("y = mx + b");
+    expect(container.querySelectorAll('[data-lq-part~="code-block"]')).toHaveLength(1); // math is not a code block
+
+    await act(() => Promise.all([rich.loadRich("math"), rich.loadRich("code")]));
+    expect(rich.richLoaded("math") && rich.richLoaded("code")).toBe(true);
+    expect(container.querySelectorAll(".katex")).toHaveLength(2);
+    expect(container.querySelector(".katex-display")).not.toBeNull();
+    expect(container.querySelector(".lq-math-pending")).toBeNull();
+    expect(container.querySelector("pre code.hljs .hljs-keyword")?.textContent).toBe("const");
+  });
+
+  it("a failed load keeps the plain text, warns, and throws nothing", async () => {
+    vi.resetModules();
+    vi.doMock("./richText/math", () => {
+      throw new Error("offline");
+    });
+    vi.doMock("./richText/code", () => {
+      throw new Error("offline");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const [{ Markdown }, rich] = await Promise.all([import("./Markdown"), import("./richText")]);
+      const { container } = render(<Markdown text={"Inline $x^2$\n\n```js\nconst a = 1;\n```"} />);
+      await act(() => Promise.all([rich.loadRich("math"), rich.loadRich("code")]));
+      await act(async () => {});
+      expect(rich.richLoaded("math") || rich.richLoaded("code")).toBe(false);
+      expect(container.querySelector("code.math-inline")?.textContent).toBe("x^2");
+      expect(container.querySelector("pre code")?.textContent).toBe("const a = 1;\n");
+      expect(container.querySelector(".katex, .hljs")).toBeNull();
+      const messages = warn.mock.calls.map((c) => String(c[0]));
+      expect(messages).toContain("[loquent] could not load math rendering");
+      expect(messages).toContain("[loquent] could not load code highlighting");
+    } finally {
+      warn.mockRestore();
+      vi.doUnmock("./richText/math");
+      vi.doUnmock("./richText/code");
+    }
+  });
+
+  it("loads neither library for a message without math or a fenced code block", async () => {
+    const { Markdown, rich } = await fresh();
+    render(<Markdown text={"Just **text**, `inline code`, $42 and an indented\n\n    block"} />);
+    await act(async () => {});
+    expect(rich.richLoaded("math")).toBe(false);
+    expect(rich.richLoaded("code")).toBe(false);
+  });
+
+  it("loads only what a message needs, after it renders", async () => {
+    const { Markdown, rich } = await fresh();
+    const { container } = render(<Markdown text={"```python\nprint(1)\n```"} />);
+    await waitFor(() => expect(container.querySelector("pre code.hljs")).not.toBeNull());
+    expect(rich.richLoaded("code")).toBe(true);
+    expect(rich.richLoaded("math")).toBe(false);
+  });
+
+  it("a math fence is never highlighted as code while KaTeX loads", async () => {
+    const { Markdown, rich } = await fresh();
+    await rich.loadRich("code");
+    const { container } = render(<Markdown text={"```math\na + b\n```"} />);
+    expect(container.querySelector(".lq-math-pending")?.textContent).toBe("a + b\n");
+    expect(container.querySelector(".hljs")).toBeNull();
+    await waitFor(() => expect(container.querySelector(".katex-display")).not.toBeNull());
   });
 });

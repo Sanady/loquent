@@ -9,7 +9,7 @@ from typing import Any
 
 from ag_ui.core import AssistantMessage, Message, ToolMessage
 
-from loquent.ui import is_widget_tool
+from loquent.ui import REGISTRY, WidgetRegistry
 
 
 @dataclass(frozen=True)
@@ -51,6 +51,8 @@ class RunContext:
     messages: list[Message] = field(default_factory=list)
     forwarded_props: dict = field(default_factory=dict)
     files: list[FileRef] = field(default_factory=list)
+    # The app's widget tools (built-ins plus its plugins' tools).
+    widget_registry: WidgetRegistry = field(default_factory=lambda: REGISTRY, repr=False)
 
     @property
     def answer(self) -> WidgetAnswer | None:
@@ -62,7 +64,7 @@ class RunContext:
                 continue
             for call in m.tool_calls or []:
                 if call.id == last.tool_call_id:
-                    if not is_widget_tool(call.function.name):
+                    if not self.widget_registry.is_widget(call.function.name):
                         return None
                     args = _loads(call.function.arguments)
                     key = args.get("key") if isinstance(args, dict) else None

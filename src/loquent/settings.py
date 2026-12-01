@@ -92,6 +92,9 @@ class Settings(BaseSettings):
     # css_too_large reason rather than a bare invalid_input.
     max_user_css_kb: int = Field(default=64, gt=0, le=512)
 
+    # developer UI plugins: .js/.mjs files served at /plugins/<file>, read at startup
+    plugins_dir: Path | None = None
+
     # agent
     widgets: bool = True  # advertise the widget tools to the agent
     forward_headers: list[str] = []

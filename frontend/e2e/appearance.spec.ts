@@ -70,7 +70,7 @@ test("theme and personal css persist; the shortcut and ?safe=1 recover; Reset cl
   await expect(header(page)).toBeVisible();
   await expect(html).not.toHaveAttribute("data-lq-theme", "midnight");
   const banner = page.getByRole("region", { name: "Safe mode" });
-  await expect(banner).toContainText("Safe mode: your custom appearance is off for this page");
+  await expect(banner).toContainText("Safe mode: your custom appearance and plugins are off for this page");
 
   // 7. Reset from the banner, reload: the default theme and no user CSS.
   await banner.getByRole("button", { name: "Reset appearance" }).click();

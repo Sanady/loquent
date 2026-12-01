@@ -1,10 +1,12 @@
 import { part } from "../parts";
+import { toPluginItem } from "../plugins/items";
+import { Slot } from "../plugins/Slot";
 import type { Item } from "../state/reducer";
 import { useApp } from "../storeContext";
 import { renderWidget } from "../widgets/registry";
 import { StepRow, ToolRow } from "./ActivityRow";
 import { IconAlert, IconRefresh } from "./icons";
-import { Message, Typing } from "./Message";
+import { MessagePart, Typing } from "./Message";
 
 function lastAssistantIndex(items: Item[]): number {
   for (let i = items.length - 1; i >= 0; i--) {
@@ -66,7 +68,7 @@ export function MessageList() {
   const { items, run } = view;
   const running = run === "running";
 
-  if (items.length === 0 && !starting && !running) return <EmptyState />;
+  if (items.length === 0 && !starting && !running) return <Slot name="empty-state" Default={EmptyState} props={{}} />;
 
   const idle = !starting && (run === "idle" || run === "cancelled");
   const regenAt = idle ? lastAssistantIndex(items) : -1;
@@ -93,16 +95,19 @@ export function MessageList() {
         switch (it.kind) {
           case "message":
             return (
-              <Message
+              <Slot
                 key={`m-${it.id}`}
-                item={it}
-                actions={
-                  i === regenAt ? (
-                    <button type="button" className="lq-action" onClick={() => void regenerate()} disabled={busy} aria-label="Regenerate response" title="Regenerate">
-                      <IconRefresh />
-                    </button>
-                  ) : undefined
-                }
+                name="message"
+                Default={MessagePart}
+                props={{
+                  item: toPluginItem(it, i),
+                  actions:
+                    i === regenAt ? (
+                      <button type="button" className="lq-action" onClick={() => void regenerate()} disabled={busy} aria-label="Regenerate response" title="Regenerate">
+                        <IconRefresh />
+                      </button>
+                    ) : undefined,
+                }}
               />
             );
           case "step":

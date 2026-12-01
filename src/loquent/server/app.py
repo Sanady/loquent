@@ -17,6 +17,7 @@ from starlette.routing import BaseRoute, Mount
 from loquent.adapters.base import Adapter
 from loquent.auth import Authenticator, SessionManager
 from loquent.files import FileStore
+from loquent.plugins import PluginSet, load_plugins
 from loquent.settings import Settings
 from loquent.store.base import Store
 
@@ -58,7 +59,11 @@ def create_app(
     file_store: FileStore | None,
     authenticator: Authenticator,
     rate_limiter: RateLimiter | None = None,
+    plugins: PluginSet | None = None,
 ) -> Starlette:
+    """Build the Starlette app. ``plugins`` defaults to loading ``settings.plugins_dir``."""
+    if plugins is None:
+        plugins = load_plugins(settings.plugins_dir)
     root_path = _normalize_root_path(settings.root_path)
     sessions = getattr(authenticator, "sessions", None)
     if not isinstance(sessions, SessionManager):
@@ -72,6 +77,7 @@ def create_app(
         sessions=sessions,
         rate_limiter=rate_limiter,
         cookie_path=root_path or "/",
+        plugins=plugins,
     )
 
     routes: list[BaseRoute] = [
@@ -83,7 +89,7 @@ def create_app(
     ]
     if file_store is not None:
         routes.extend(routes_files.routes(deps))  # without a store: 404 not_found
-    routes.extend(static.routes(settings))  # last: /api and /healthz keep priority
+    routes.extend(static.routes(settings, plugins))  # last: /api and /healthz keep priority
     if root_path:
         routes = [Mount(root_path, routes=routes)]
 

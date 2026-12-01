@@ -10,7 +10,7 @@ import {
   type ThreadSummary,
   type User,
 } from "../api/client";
-import { applyEvent, applyEvents, emptyView, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
+import { applyEvent, applyEvents, emptyView, setPluginWidgetTools, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
 
 const POLL_MS = 1000;
 const POLL_MAX_MS = 10000;
@@ -155,6 +155,8 @@ export function createAppStore(
   let busyToken: number | null = null;
 
   const store = createStore<AppState>()((set, get) => {
+    // Never mutate view, its items or config in place: always set new objects. Plugins read
+    // them (lq.useThread, lq.useConfig), and development builds deep-freeze what they see.
     const setView = (fn: (v: ThreadView) => ThreadView) => set((s) => ({ view: fn(s.view) }));
     const pushError = (message: string, code?: string) =>
       setView((v) => ({ ...v, items: [...v.items, code ? { kind: "error", message, code } : { kind: "error", message }] }));
@@ -389,6 +391,8 @@ export function createAppStore(
       async init() {
         try {
           const config = await api.config();
+          setPluginWidgetTools(config.plugin_widgets ?? []);
+          // Never mutated after this (plugins may see it deep-frozen in development builds).
           set({ config });
           const me = await api.me();
           set({ user: me.user });

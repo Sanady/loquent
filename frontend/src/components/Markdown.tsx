@@ -1,12 +1,11 @@
 import { memo, useState, type ImgHTMLAttributes } from "react";
 import ReactMarkdown, { type Components } from "react-markdown";
-import rehypeHighlight from "rehype-highlight";
-import rehypeKatex from "rehype-katex";
 import remarkGfm from "remark-gfm";
 import remarkMath from "remark-math";
 import type { Element, ElementContent } from "hast";
 import { part } from "../parts";
 import { CopyButton } from "./CopyButton";
+import { rehypeRich, useRichText } from "./richText";
 
 const SAFE_PROTOCOL = /^(https?|mailto)$/i;
 
@@ -30,11 +29,14 @@ function hastText(node: ElementContent | Element): string {
   return "";
 }
 
-function codeLanguage(pre: Element | undefined): string | null {
+function codeClasses(pre: Element | undefined): string[] {
   const code = pre?.children.find((c): c is Element => c.type === "element" && c.tagName === "code");
   const cls: unknown = code?.properties?.className;
-  const list: string[] = Array.isArray(cls) ? cls.map(String) : typeof cls === "string" ? cls.split(" ") : [];
-  const lang = list.find((c) => c.startsWith("language-"));
+  return Array.isArray(cls) ? cls.map(String) : typeof cls === "string" ? cls.split(" ") : [];
+}
+
+function codeLanguage(pre: Element | undefined): string | null {
+  const lang = codeClasses(pre).find((c) => c.startsWith("language-"));
   return lang ? lang.slice("language-".length) : null;
 }
 
@@ -53,6 +55,9 @@ const components: Components = {
   ),
   img: ({ node: _node, ...rest }) => <SafeImage {...rest} />,
   pre: ({ node, children }) => {
+    // Display math while KaTeX loads (it replaces this element once loaded): its TeX source as
+    // plain text where the formula will be, not a code block.
+    if (codeClasses(node).includes("language-math")) return <div className="lq-math-pending">{children}</div>;
     const lang = codeLanguage(node);
     return (
       <div className="lq-code" {...part("code-block")}>
@@ -72,15 +77,18 @@ const components: Components = {
 };
 
 const remarkPlugins = [remarkGfm, remarkMath];
-const rehypePlugins = [rehypeKatex, rehypeHighlight];
 
-/** Agent markdown. Raw HTML is dropped (skipHtml) and URLs are restricted; never add rehype-raw here. */
+/**
+ * Agent markdown. Raw HTML is dropped (skipHtml) and URLs are restricted; never add rehype-raw here.
+ * Math (KaTeX) and code highlighting load on first use (./richText.ts).
+ */
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
+  const needs = useRichText();
   return (
     <div className="lq-md" {...part("markdown")}>
       <ReactMarkdown
         remarkPlugins={remarkPlugins}
-        rehypePlugins={rehypePlugins}
+        rehypePlugins={[[rehypeRich, needs]]}
         skipHtml
         urlTransform={safeUrl}
         components={components}

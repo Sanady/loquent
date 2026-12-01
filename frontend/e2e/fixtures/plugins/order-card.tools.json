@@ -1,0 +1,17 @@
+[
+  {
+    "name": "order_card",
+    "description": "Show an order to the user and ask them to approve or reject it. Put a one-line summary of the order (items and total) in message.",
+    "parameters": {
+      "message": "A one-line summary of the order, such as \"2 x Widget, $18.00\".",
+      "key": "An id for the order, returned with the answer.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "decision": { "type": "string", "title": "Decision", "enum": ["approve", "reject"] }
+        },
+        "required": ["decision"]
+      }
+    }
+  }
+]

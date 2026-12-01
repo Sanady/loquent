@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
+import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { api as defaultApi } from "./api/client";
 import { AppearancePanel, SafeModeBanner, type PanelSection } from "./components/AppearancePanel";
 import { Composer } from "./components/Composer";
@@ -8,10 +8,21 @@ import { Login } from "./components/Login";
 import { MessageList } from "./components/MessageList";
 import { ThreadList } from "./components/ThreadList";
 import { part } from "./parts";
+import { createLq, createPluginRegistry, PluginContext, readTokens, type Lq, type PluginRegistry } from "./plugins/api";
+import { loadPluginCss, loadPlugins, type Importer } from "./plugins/loader";
+import { Slot } from "./plugins/Slot";
 import { appStore, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
 import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
 import { allowedThemes, previewTheme, useSystemDark } from "./theme";
+import { ThemeContext, type ThemeState } from "./themeContext";
+
+declare global {
+  interface Window {
+    /** The plugin API, also passed to each plugin's default export. Absent in safe mode. */
+    lq?: Lq;
+  }
+}
 
 const NAV_ID = "lq-nav";
 const NARROW = "(max-width: 720px)";
@@ -61,6 +72,26 @@ function Notice() {
   );
 }
 
+/** The focused element, looking inside open shadow roots (a custom element's own button). */
+function deepActiveElement(): HTMLElement | null {
+  let a: Element | null = document.activeElement;
+  while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+  return a instanceof HTMLElement ? a : null;
+}
+
+/** Where focus goes when there is nothing to return it to: the composer, else the conversation. */
+function focusFallback() {
+  const box = document.querySelector<HTMLTextAreaElement>('[data-lq-part~="composer"] textarea');
+  if (box && !box.disabled) {
+    box.focus();
+    return;
+  }
+  const main = document.querySelector<HTMLElement>('[data-lq-part~="conversation"]');
+  if (!main) return;
+  if (!main.hasAttribute("tabindex")) main.setAttribute("tabindex", "-1");
+  main.focus();
+}
+
 /** True for the Appearance shortcut, Ctrl/Cmd+Shift+. : the physical key (e.code), so it works on any layout. */
 export function isAppearanceShortcut(e: KeyboardEvent): boolean {
   return e.code === "Period" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey;
@@ -84,6 +115,10 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   const navOpen = showThreads && (narrow ? drawerOpen : !collapsed);
   const drawerModal = showThreads && narrow && drawerOpen;
   const toggleRef = useRef<HTMLButtonElement>(null);
+  // Stable, so a custom element header's el.actions keeps its identity while a run streams.
+  const onToggleNav = useCallback(() => (narrow ? setDrawerOpen((o) => !o) : setCollapsed((c) => !c)), [narrow]);
+  // What opened the drawer: the built-in toggle, or a custom element header's own button.
+  const navOpener = useRef<HTMLElement | null>(null);
   const wasModal = useRef(false);
 
   const scroller = useRef<HTMLElement>(null);
@@ -136,14 +171,22 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   }, [following, onScroll]);
 
   // Narrow drawer is modal: focus moves into it on open, Escape closes it, and focus returns
-  // to the toggle on close. (The rest of the page is inert meanwhile, see below.)
+  // to the toggle on close (a custom element header's own button when it opened the drawer).
+  // (The rest of the page is inert meanwhile, see below.)
   useEffect(() => {
     if (!drawerModal) {
-      if (wasModal.current) toggleRef.current?.focus();
+      if (wasModal.current) {
+        const back = toggleRef.current ?? navOpener.current;
+        if (back?.isConnected) back.focus();
+        // Nothing to return to (or it could not take focus): never leave focus in the closed drawer.
+        const now = document.activeElement;
+        if (!now || now === document.body || now.closest(`#${NAV_ID}`)) focusFallback();
+      }
       wasModal.current = false;
       return;
     }
     wasModal.current = true;
+    navOpener.current = deepActiveElement();
     document.querySelector<HTMLElement>(`#${NAV_ID} button`)?.focus();
     // An Escape something else already handled (the Appearance panel) leaves the drawer open.
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && setDrawerOpen(false);
@@ -159,10 +202,10 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
     <div className={layout} inert={inert}>
       {showThreads && (
         <div className="lq-nav-wrap" inert={!navOpen} {...(narrow && drawerOpen ? part("drawer") : {})}>
-          <ThreadList
-            id={NAV_ID}
-            onNavigate={() => narrow && setDrawerOpen(false)}
-            onClose={narrow ? () => setDrawerOpen(false) : undefined}
+          <Slot
+            name="sidebar"
+            Default={ThreadList}
+            props={{ id: NAV_ID, onNavigate: () => narrow && setDrawerOpen(false), onClose: narrow ? () => setDrawerOpen(false) : undefined }}
           />
         </div>
       )}
@@ -172,7 +215,7 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
           toggleRef={toggleRef}
           navId={showThreads ? NAV_ID : null}
           navOpen={navOpen}
-          onToggleNav={() => (narrow ? setDrawerOpen((o) => !o) : setCollapsed((c) => !c))}
+          onToggleNav={onToggleNav}
           appearanceRef={appearance.ref}
           appearanceOpen={appearance.open}
           onAppearance={appearance.onOpen}
@@ -191,7 +234,7 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
             </button>
           )}
           <div className="lq-column">
-            <Composer />
+            <Slot name="composer" Default={Composer} props={{}} />
           </div>
         </div>
       </div>
@@ -199,8 +242,30 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   );
 }
 
-function Shell({ api }: { api: PrefsApi }) {
+const sameTokens = (a: Readonly<Record<string, string>>, b: Readonly<Record<string, string>>) => {
+  const ka = Object.keys(a);
+  return ka.length === Object.keys(b).length && ka.every((k) => a[k] === b[k]);
+};
+
+/** Load the configured plugins once per page, after the first render (never in safe mode). */
+function usePluginLoader(store: AppStore, registry: PluginRegistry, importer: Importer | undefined) {
+  const config = useApp((s) => s.config);
+  useEffect(() => {
+    if (!config || registry.started || isSafeMode()) return;
+    registry.started = true;
+    loadPluginCss(config.plugin_css ?? []);
+    const files = config.plugins ?? [];
+    if (!files.length) return;
+    const lq = createLq(store, registry);
+    window.lq = lq;
+    registry.setLoading(true);
+    void loadPlugins(files, lq, importer).finally(() => registry.setLoading(false));
+  }, [config, store, registry, importer]);
+}
+
+function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginRegistry; importer?: Importer }) {
   const store = useAppStore();
+  usePluginLoader(store, registry, importer);
   const config = useApp((s) => s.config);
   // Only a user known to be nobody (null) gets the login screen; while the user is unknown
   // (undefined, before init has asked) the boot screen shows and the cached prefs stay.
@@ -256,11 +321,12 @@ function Shell({ api }: { api: PrefsApi }) {
 
   const openPanel = useCallback((at: PanelSection) => {
     if (!(document.activeElement instanceof HTMLElement && document.activeElement.closest('[role="dialog"]'))) {
-      returnTo.current = document.activeElement as HTMLElement | null;
+      returnTo.current = deepActiveElement();
     }
     setPanel((p) => ({ at, nonce: (p?.nonce ?? 0) + 1 }));
     if (at === "reset" || isSafeMode()) setCssPaused(true);
   }, []);
+  const openPanelTop = useCallback(() => openPanel("top"), [openPanel]);
   const closePanel = useCallback(() => {
     setPanel(null);
     setDraft(null);
@@ -282,7 +348,8 @@ function Shell({ api }: { api: PrefsApi }) {
   }, [canAppearance, openPanel]);
 
   // Closed: focus goes back to the Appearance button, or where it was when the button is
-  // hidden (user CSS) or the shortcut opened the panel from elsewhere.
+  // hidden (user CSS), the shortcut opened the panel from elsewhere, or a custom element header
+  // opened it (its own button, inside its shadow root). When that is gone too, the composer.
   useEffect(() => {
     if (panel) {
       wasOpen.current = true;
@@ -293,7 +360,11 @@ function Shell({ api }: { api: PrefsApi }) {
     const btn = appearanceRef.current;
     const visible = !!btn && (typeof btn.checkVisibility !== "function" || btn.checkVisibility());
     if (visible) btn.focus();
-    else returnTo.current?.focus();
+    else {
+      const back = returnTo.current;
+      if (back?.isConnected) back.focus();
+      if (!document.activeElement || document.activeElement === document.body) focusFallback();
+    }
   }, [panel]);
 
   // Signed out or prefs turned off: the panel goes.
@@ -314,7 +385,39 @@ function Shell({ api }: { api: PrefsApi }) {
   const shown = useMemo(() => (cssPaused && visible?.css ? { ...visible, css: undefined } : visible), [cssPaused, visible]);
   const theme = prefsThemeId(shown, config, brand, { dark });
   // Prefs, user CSS, brand and locks (safe mode drops the prefs and user CSS; applyPrefs knows).
-  useLayoutEffect(() => applyPrefs(shown, config, brand, { dark }), [shown, config, brand, dark]);
+  // Then the result goes into ThemeContext (lq.useTheme): the scheme and tokens are read back
+  // from the page once applied, which re-renders before paint when they changed.
+  const [themeState, setThemeState] = useState<ThemeState>(() => ({ id: theme, scheme: "light", prefs: null, tokens: {} }));
+  useLayoutEffect(() => {
+    applyPrefs(shown, config, brand, { dark });
+    const root = document.documentElement;
+    const next: ThemeState = {
+      id: root.getAttribute("data-lq-theme") ?? theme,
+      scheme: root.getAttribute("data-lq-scheme") === "dark" ? "dark" : "light",
+      prefs: safe ? null : shown,
+      tokens: readTokens(root),
+    };
+    setThemeState((prev) =>
+      prev.id === next.id && prev.scheme === next.scheme && prev.prefs === next.prefs && sameTokens(prev.tokens, next.tokens) ? prev : next,
+    );
+  }, [shown, config, brand, dark, theme, safe]);
+  // Stylesheets that arrive later change the tokens too: the developer's branding/custom.css and
+  // the plugin CSS (re-read when a stylesheet link fires load), and plugins (when loading ends).
+  const [cssLoads, setCssLoads] = useState(0);
+  useEffect(() => {
+    const onLoad = (e: Event) => {
+      if (e.target instanceof HTMLLinkElement && e.target.rel === "stylesheet") setCssLoads((n) => n + 1);
+    };
+    // load does not bubble; a capturing listener on the document sees it for every link.
+    document.addEventListener("load", onLoad, true);
+    return () => document.removeEventListener("load", onLoad, true);
+  }, []);
+  const pluginsLoading = useSyncExternalStore(registry.subscribe, registry.loading, registry.loading);
+  useLayoutEffect(() => {
+    if (pluginsLoading) return;
+    const tokens = readTokens(document.documentElement);
+    setThemeState((prev) => (sameTokens(prev.tokens, tokens) ? prev : { ...prev, tokens }));
+  }, [cssLoads, pluginsLoading]);
   useEffect(() => {
     if (config?.app_name) document.title = config.app_name;
   }, [config?.app_name]);
@@ -335,45 +438,97 @@ function Shell({ api }: { api: PrefsApi }) {
   } else if (!userKnown) {
     body = <div className="lq-boot" aria-busy="true" />;
   } else if (needsLogin) {
-    body = <Login />;
+    body = <Slot name="login" Default={Login} props={{}} />;
   } else {
     body = (
       <Chat
         inert={!!panel}
-        appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? () => openPanel("top") : null }}
+        appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? openPanelTop : null }}
         safeBanner={safe ? <SafeModeBanner api={api} /> : null}
       />
     );
   }
 
   return (
-    <div className="lq-root" {...part("app")}>
-      {body}
-      {panel && canAppearance && (
-        <AppearancePanel
-          api={api}
-          config={config}
-          theme={theme}
-          brandAccent={brand?.accent}
-          preview={preview}
-          safe={safe}
-          at={panel.at}
-          nonce={panel.nonce}
-          cssPaused={cssPaused && !!visible?.css}
-          onResumeCss={resumeCss}
-          onPreview={setDraft}
-          onClose={closePanel}
-        />
-      )}
-    </div>
+    <ThemeContext.Provider value={themeState}>
+      <div className="lq-root" {...part("app")}>
+        {body}
+        {panel && canAppearance && (
+          <AppearancePanel
+            api={api}
+            config={config}
+            theme={theme}
+            brandAccent={brand?.accent}
+            preview={preview}
+            safe={safe}
+            at={panel.at}
+            nonce={panel.nonce}
+            cssPaused={cssPaused && !!visible?.css}
+            onResumeCss={resumeCss}
+            onPreview={setDraft}
+            onClose={closePanel}
+          />
+        )}
+      </div>
+    </ThemeContext.Provider>
   );
 }
 
+/** The current address with `?safe=1`: the page without plugins or personal appearance. */
+export function safeModeHref(loc: Pick<Location, "pathname" | "search" | "hash"> = window.location): string {
+  const q = new URLSearchParams(loc.search);
+  q.set("safe", "1");
+  return `${loc.pathname}?${q.toString()}${loc.hash}`;
+}
+
+/**
+ * The last line of defence: an error nothing else caught (a broken built-in, or plugin code
+ * that got past its PluginBoundary) shows a plain screen with a way out, never a blank page.
+ * It is themed by the root's tokens, which stay applied.
+ */
+export class AppErrorBoundary extends Component<{ children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() {
+    return { failed: true };
+  }
+  render() {
+    if (!this.state.failed) return this.props.children;
+    return (
+      <div className="lq-root" {...part("app")}>
+        <main className="lq-fatal" role="alert">
+          <h1>Something went wrong.</h1>
+          <p>Reload the page to try again. If it keeps happening, open it in safe mode, without plugins or your custom appearance.</p>
+          <div className="lq-fatal-actions">
+            <button type="button" className="lq-btn lq-btn-primary" onClick={() => window.location.reload()}>
+              Reload
+            </button>
+            <a className="lq-btn" href={safeModeHref()}>
+              Open in safe mode
+            </a>
+          </div>
+        </main>
+      </div>
+    );
+  }
+}
+
+export interface PluginOptions {
+  /** Where plugins register (default: a new one per App). */
+  registry?: PluginRegistry;
+  /** How a plugin module is imported (default: a native dynamic import). Tests pass a fake. */
+  importer?: Importer;
+}
+
 /** `api` is the prefs API (tests pass a fake one); the store has its own. */
-export function App({ store = appStore, api = defaultApi }: { store?: AppStore; api?: PrefsApi }) {
+export function App({ store = appStore, api = defaultApi, plugins }: { store?: AppStore; api?: PrefsApi; plugins?: PluginOptions }) {
+  const [registry] = useState(() => plugins?.registry ?? createPluginRegistry());
   return (
-    <StoreProvider store={store}>
-      <Shell api={api} />
-    </StoreProvider>
+    <AppErrorBoundary>
+      <StoreProvider store={store}>
+        <PluginContext.Provider value={registry}>
+          <Shell api={api} registry={registry} importer={plugins?.importer} />
+        </PluginContext.Provider>
+      </StoreProvider>
+    </AppErrorBoundary>
   );
 }

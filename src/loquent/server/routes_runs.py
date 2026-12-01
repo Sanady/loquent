@@ -25,7 +25,7 @@ from loquent.context import FileRef, PublicUser, RunContext
 from loquent.protocol import encode_sse, event_to_dict, events_to_messages, new_id
 from loquent.runner import GENERIC_ERROR, STALE_AFTER_S, effective_status, start_run
 from loquent.store.models import Run, RunInProgress, Thread, User
-from loquent.ui import WIDGET_TOOLS, InvalidAnswer, is_widget_tool, validate_answer
+from loquent.ui import InvalidAnswer
 
 from .deps import ApiError, Deps, invalid_input, json_body, not_found, public_user
 
@@ -95,7 +95,8 @@ async def pending_widget_call(
 ) -> tuple[str, dict]:
     """The widget name and args of a call the user may answer now, from stored events only.
 
-    The call must be a ``loquent_*`` TOOL_CALL_START in the thread's last non-superseded run,
+    The call must be a widget tool's TOOL_CALL_START (a built-in ``loquent_*`` widget or a
+    plugin's widget tool, see ``WidgetRegistry.is_widget``) in the thread's last non-superseded run,
     that run must have ended with RUN_FINISHED listing it in ``pendingToolCallIds``, and no
     TOOL_CALL_RESULT for it may exist yet. Anything else is ``invalid_answer``.
     """
@@ -124,7 +125,7 @@ async def pending_widget_call(
             if not isinstance(delta, str):
                 raise invalid_answer()
             parts.append(delta)
-    if not isinstance(name, str) or not is_widget_tool(name):
+    if not isinstance(name, str) or not deps.plugins.registry.is_widget(name):
         raise invalid_answer()
     try:
         args = json.loads("".join(parts))
@@ -162,7 +163,8 @@ def routes(deps: Deps) -> list[Route]:
     adapter = deps.adapter
     settings = deps.settings
     allowed_headers = {h.lower() for h in settings.forward_headers} - _NEVER_FORWARD
-    widget_tools = list(WIDGET_TOOLS) if adapter.supports_widgets and settings.widgets else []
+    registry = deps.plugins.registry
+    widget_tools = registry.tools() if adapter.supports_widgets and settings.widgets else []
 
     def forwarded_props(request: Request, user: User, page_query: dict[str, str]) -> dict:
         headers = {
@@ -237,7 +239,7 @@ def routes(deps: Deps) -> list[Route]:
         elif isinstance(inp, ToolResultInput):
             name, args = await pending_widget_call(deps, thread.id, inp.tool_call_id)
             try:
-                validate_answer(name, args, inp.answer)
+                registry.validate(name, args, inp.answer)
             except InvalidAnswer:
                 raise invalid_answer() from None
             input_events = [
@@ -285,7 +287,7 @@ def routes(deps: Deps) -> list[Route]:
             ctx = RunContext(
                 thread_id=thread.id, run_id=run.id,
                 user=PublicUser(id=user.id, username=user.username), messages=messages,
-                forwarded_props=fp, files=files,
+                forwarded_props=fp, files=files, widget_registry=registry,
             )  # fmt: skip
             handle = start_run(
                 store=store, adapter=adapter, run=run, input=agent_input, ctx=ctx,

@@ -120,6 +120,13 @@ class FunctionAdapter:
                     yield TextMessageEndEvent(message_id=open_id)
                     open_id = None
                 if isinstance(item, WidgetRequest):
+                    if not ctx.widget_registry.is_widget(item.tool_name):
+                        # A PluginWidget whose tool no plugin in plugins_dir declares: the UI
+                        # could never draw it, and the run would not stop for an answer.
+                        raise ValueError(
+                            f"ui.ask: {item.tool_name!r} is not a widget tool of this app; "
+                            "declare it in a <plugin>.tools.json in plugins_dir"
+                        )
                     call_id = new_id()
                     yield ToolCallStartEvent(
                         tool_call_id=call_id,

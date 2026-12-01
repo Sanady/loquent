@@ -82,6 +82,10 @@ jobs:
       - run: npm ci
       - run: npm run typecheck
       - run: npx vitest --run
+      # Build the UI (typecheck already ran) and enforce the bundle budget: initial JS at most
+      # 300 KB gzip, each theme's fonts for Latin text at most 250 KB, KaTeX and highlight.js lazy.
+      - run: npx vite build
+      - run: npm run budget
 
   test:
     name: test (${{ matrix.os }}, py${{ matrix.python }})

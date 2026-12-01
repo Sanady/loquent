@@ -523,7 +523,7 @@ describe("AppearancePanel", () => {
       window.history.replaceState(null, "", "/?safe=1");
       const { api } = await renderApp();
       const banner = screen.getByRole("region", { name: "Safe mode" });
-      expect(banner.textContent).toContain("Safe mode: your custom appearance is off for this page");
+      expect(banner.textContent).toContain("Safe mode: your custom appearance and plugins are off for this page");
       const status = within(banner).getByRole("status");
       expect(status.textContent).toBe("");
       const reset = within(banner).getByRole("button", { name: "Reset appearance" });

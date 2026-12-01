@@ -65,3 +65,19 @@ describe("font assets", () => {
     expect(midnightCss).toContain('--lq-font-body: "Geist Variable", "Geist", ');
   });
 });
+
+describe("theme-fonts.json (read by scripts/bundle_budget.mjs)", () => {
+  it("names every theme, and only fonts with a loader and a src/fonts/<id>.css", async () => {
+    const { THEMES } = await import("./themes");
+    const { FONT_LOADERS, THEME_FONTS } = await import("./fonts");
+    const sheets = import.meta.glob("./fonts/*.css", { query: "?raw" });
+    expect(Object.keys(THEME_FONTS).sort()).toEqual([...THEMES].sort());
+    for (const fonts of Object.values(THEME_FONTS)) {
+      expect(fonts.length).toBeGreaterThan(0);
+      for (const font of fonts) {
+        expect(Object.keys(FONT_LOADERS)).toContain(font);
+        expect(Object.keys(sheets)).toContain(`./fonts/${font}.css`);
+      }
+    }
+  });
+});

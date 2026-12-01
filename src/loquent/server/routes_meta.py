@@ -8,6 +8,7 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 from starlette.routing import Route
 
+from ..ui import REGISTRY
 from .deps import Deps
 
 log = logging.getLogger("loquent.server")
@@ -45,6 +46,13 @@ def routes(deps: Deps) -> list[Route]:
                 "allow_user_prefs": s.allow_user_prefs,
                 "lock_tokens": list(s.lock_tokens),
                 "max_user_css_kb": s.max_user_css_kb,
+                "plugins": list(deps.plugins.files),
+                "plugin_css": list(deps.plugins.css),
+                # The widget tools plugins declare: the UI renders their calls as widgets
+                # (the built-in Fallback when no plugin draws one, e.g. with ?safe=1).
+                "plugin_widgets": sorted(
+                    t.name for t in deps.plugins.registry.tools() if not REGISTRY.is_widget(t.name)
+                ),
             }
         )
 

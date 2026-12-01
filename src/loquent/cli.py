@@ -81,6 +81,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         ("store", "store_url"),
         ("auth", "auth"),
         ("root_path", "root_path"),
+        ("plugins_dir", "plugins_dir"),
     ):
         value = getattr(args, flag)
         if value is not None:
@@ -150,6 +151,11 @@ def _parser() -> argparse.ArgumentParser:
     s.add_argument("--insecure-no-auth", action="store_true")
     s.add_argument("--root-path")
     s.add_argument("--forwarded-allow-ips", metavar="IPS", help="comma-separated trusted proxies")
+    s.add_argument(
+        "--plugins-dir",
+        metavar="PATH",
+        help="folder of UI plugins (.js/.mjs, with optional .css and .tools.json), served publicly",
+    )
     s.add_argument(
         "--no-widgets",
         action="store_true",

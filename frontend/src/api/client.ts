@@ -34,6 +34,12 @@ export interface AppConfig {
   /** Color tokens users may not change (a locked token also locks its derived tokens). */
   lock_tokens: ColorToken[];
   max_user_css_kb: number;
+  /** Plugin module file names (served at `plugins/<file>`), sorted. */
+  plugins: string[];
+  /** The `<stem>.css` files beside those plugins (served at `plugins/<file>`), sorted. */
+  plugin_css: string[];
+  /** The widget tools plugins declare (`<stem>.tools.json`), sorted. */
+  plugin_widgets: string[];
 }
 /** A user's appearance prefs (GET/PUT api/prefs). Every key is optional: unset is the default. */
 export interface Prefs {

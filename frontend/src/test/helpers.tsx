@@ -19,6 +19,9 @@ export const defaultConfig = (over: Partial<AppConfig> = {}): AppConfig => ({
   allow_user_prefs: true,
   lock_tokens: [],
   max_user_css_kb: 64,
+  plugins: [],
+  plugin_css: [],
+  plugin_widgets: [],
   ...over,
 });
 

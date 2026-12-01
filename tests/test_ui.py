@@ -6,6 +6,7 @@ from loquent.ui import (
     WIDGET_TOOLS,
     Form,
     InvalidAnswer,
+    PluginWidget,
     Select,
     ask,
     is_widget_tool,
@@ -210,3 +211,25 @@ def test_validate_answer_accepts_value_from_list_pair():
     validate_answer(
         "loquent_select", {"message": "m", "options": [["pro", "Pro"]]}, {"value": "pro"}
     )
+
+
+def test_plugin_widget_args_and_tool_name():
+    req = ask(PluginWidget("order_card", "2 x Widget, $18.00", key="ord-1"))
+    assert req.tool_name == "order_card"
+    assert req.args_json() == '{"message":"2 x Widget, $18.00","key":"ord-1"}'
+    assert ask(PluginWidget("order_card", "hi")).widget.args() == {"message": "hi"}
+
+
+@pytest.mark.parametrize(
+    ("kwargs", "message"),
+    [
+        ({"tool": "", "message": "m"}, "needs the plugin tool's name"),
+        ({"tool": "loquent_confirm", "message": "m"}, "use Confirm, Select or Form"),
+        ({"tool": "LOQUENT_x", "message": "m"}, "built-in widget tool name"),
+        ({"tool": "order_card", "message": 3}, "message must be a string"),
+        ({"tool": "order_card", "message": "m", "key": 7}, "key must be a string"),
+    ],
+)
+def test_plugin_widget_rejects_bad_arguments(kwargs, message):
+    with pytest.raises(ValueError, match=message):
+        PluginWidget(**kwargs)

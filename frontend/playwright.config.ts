@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
-import { PORT, SHOT_PORT } from "./e2e/ports";
+import { PLUGIN_PORT, PORT, SHOT_PORT } from "./e2e/ports";
 
 // The server runs the built UI from src/loquent/server/static: use `npm run e2e`, which
 // builds first. Each run gets a fresh store and files dir under the OS temp dir (override
@@ -44,6 +44,17 @@ export default defineConfig({
       timeout: 60_000,
       stdout: "ignore",
       stderr: "ignore",
+    },
+    {
+      // The example plugins (copies of examples/plugins) and an agent that asks their
+      // order_card widget, for plugins.spec.ts, on its own port and store.
+      command: `uv run loquent serve e2e/fixtures/plugin_agent.py:agent --port ${PLUGIN_PORT} --plugins-dir e2e/fixtures/plugins --store sqlite:///${join(dir, "plugins.db")}`,
+      env: { LOQUENT_FILES_DIR: join(dir, "plugin-files") },
+      url: `http://127.0.0.1:${PLUGIN_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+      stdout: "ignore",
+      stderr: "pipe",
     },
   ],
 });

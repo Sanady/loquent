@@ -1,4 +1,7 @@
 import { createElement, type ReactNode } from "react";
+import { usePlugins } from "../plugins/api";
+import { PluginWidget } from "../plugins/Slot";
+import { isSafeMode } from "../state/appearance";
 import type { Item } from "../state/reducer";
 import { Confirm, validConfirm } from "./Confirm";
 import { Fallback, Pending, argsObject } from "./common";
@@ -12,14 +15,32 @@ export interface RenderOptions {
   interactive?: boolean;
 }
 
+/** The tool a widget item came from: a plugin tool's own name, or a built-in's `loquent_<kind>`. */
+export function widgetTool(item: WidgetItem): string {
+  return item.widget === "plugin" ? (item.tool ?? "") : `loquent_${item.widget}`;
+}
+
 /** Render a widget item. Keep this export name; MessageList depends on it. */
 export function renderWidget(item: WidgetItem, opts: RenderOptions = {}): ReactNode {
-  const interactive = opts.interactive !== false;
+  return createElement(WidgetHost, { item, interactive: opts.interactive !== false });
+}
+
+/**
+ * A plugin's widget for the tool (looked up by tool name, before the built-ins), else the
+ * built-in one. A plugin tool nobody registered shows Pending while plugins load, then Fallback.
+ */
+function WidgetHost({ item, interactive }: { item: WidgetItem; interactive: boolean }): ReactNode {
+  const plugins = usePlugins();
   if (!item.argsComplete) return createElement(Pending);
   const args = argsObject(item);
   const message = args && typeof args.message === "string" ? args.message : undefined;
   const fallback = createElement(Fallback, { message });
   if (!args || message === undefined) return fallback;
+
+  const tool = widgetTool(item);
+  // Keyed by registration: a plugin that registers again gets a fresh widget and error boundary.
+  const entry = plugins.widget(tool);
+  if (entry) return createElement(PluginWidget, { key: entry.id, item, tool, args, entry, interactive, fallback });
 
   switch (item.widget) {
     case "confirm":
@@ -32,6 +53,10 @@ export function renderWidget(item: WidgetItem, opts: RenderOptions = {}): ReactN
       const fields = parseSchema(args.schema);
       return fields ? createElement(Form, { item, args, fields, interactive }) : fallback;
     }
+    case "plugin":
+      // Safe mode loads no plugins: say so, rather than suggest the widget is broken.
+      if (isSafeMode()) return createElement(Fallback, { message, note: "This plugin widget is off in safe mode." });
+      return plugins.loading() ? createElement(Pending) : fallback;
     default:
       return fallback;
   }

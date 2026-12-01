@@ -1,4 +1,5 @@
 import type { ThemeId } from "./themes";
+import themeFonts from "./theme-fonts.json";
 
 /**
  * Self-hosted theme fonts (SIL OFL; the page CSP is default-src 'self', so no Google Fonts).
@@ -6,21 +7,21 @@ import type { ThemeId } from "./themes";
  * a theme only downloads the fonts it uses. The CSS files declare the latin and latin-ext
  * subsets only, and `font-display: swap` keeps text visible while a face loads.
  */
-type FontId = "inter" | "newsreader" | "geist" | "jetbrains-mono";
+export type FontId = "inter" | "newsreader" | "geist" | "jetbrains-mono";
 
-const FONT_LOADERS: Record<FontId, () => Promise<unknown>> = {
+/** Font id -> its CSS, src/fonts/<id>.css (scripts/bundle_budget.mjs relies on that path). */
+export const FONT_LOADERS: Record<FontId, () => Promise<unknown>> = {
   inter: () => import("./fonts/inter.css"),
   newsreader: () => import("./fonts/newsreader.css"),
   geist: () => import("./fonts/geist.css"),
   "jetbrains-mono": () => import("./fonts/jetbrains-mono.css"),
 };
 
-const THEME_FONTS: Record<ThemeId, readonly FontId[]> = {
-  graphite: ["inter", "jetbrains-mono"],
-  "graphite-dark": ["inter", "jetbrains-mono"],
-  editorial: ["newsreader", "inter", "jetbrains-mono"],
-  midnight: ["geist", "jetbrains-mono"],
-};
+/**
+ * The fonts each theme loads. Kept as JSON so scripts/bundle_budget.mjs can total each theme's
+ * font bytes from the same mapping; fonts.test.ts checks it names every theme and known fonts.
+ */
+export const THEME_FONTS = themeFonts as Record<ThemeId, readonly FontId[]>;
 
 const loading = new Map<FontId, Promise<unknown>>();
 

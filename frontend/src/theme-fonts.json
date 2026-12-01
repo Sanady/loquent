@@ -1,0 +1,6 @@
+{
+  "graphite": ["inter", "jetbrains-mono"],
+  "graphite-dark": ["inter", "jetbrains-mono"],
+  "editorial": ["newsreader", "inter", "jetbrains-mono"],
+  "midnight": ["geist", "jetbrains-mono"]
+}

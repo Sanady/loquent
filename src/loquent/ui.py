@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
@@ -128,7 +129,48 @@ def _check_schema(schema: Any) -> None:
         raise ValueError(f"Form schema requires fields not in 'properties': {missing}")
 
 
-Widget = Confirm | Select | Form
+# Tool names reserved for Loquent's own widgets (plugins may not use them, in any case).
+RESERVED_PREFIX = "loquent_"
+
+
+@dataclass
+class PluginWidget:
+    """A widget drawn by a UI plugin, for a tool declared in a ``<name>.tools.json``.
+
+    ``tool`` must be a widget tool of the app serving the run (a plugin in ``plugins_dir``
+    declares it); the function adapter checks that when the request is yielded. The plugin's
+    widget gets ``{"message": ..., "key": ...}`` as its ``args``, and the answer arrives in
+    ``ctx.answer`` as ``{"values": {...}}``, validated against the tool's declared schema.
+    """
+
+    tool: str
+    message: str
+    key: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tool, str) or not self.tool:
+            raise ValueError("PluginWidget needs the plugin tool's name")
+        if self.tool.casefold().startswith(RESERVED_PREFIX):
+            raise ValueError(
+                f"{self.tool!r} is a built-in widget tool name; use Confirm, Select or Form"
+            )
+        if not isinstance(self.message, str):
+            raise ValueError("PluginWidget message must be a string")  # noqa: TRY004
+        if self.key is not None and not isinstance(self.key, str):
+            raise ValueError("PluginWidget key must be a string")
+
+    @property
+    def tool_name(self) -> str:
+        return self.tool
+
+    def args(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"message": self.message}
+        if self.key is not None:
+            out["key"] = self.key
+        return out
+
+
+Widget = Confirm | Select | Form | PluginWidget
 
 
 @dataclass
@@ -148,7 +190,7 @@ def ask(widget: Widget) -> WidgetRequest:
 
 
 _KEY = {"type": "string"}
-WIDGET_TOOLS: list[Tool] = [
+_CONFIRM, _SELECT, _FORM = [
     Tool(
         name=CONFIRM_TOOL,
         description="Ask the user to approve or reject something.",
@@ -209,12 +251,6 @@ WIDGET_TOOLS: list[Tool] = [
     ),
 ]
 
-_NAMES = {t.name for t in WIDGET_TOOLS}
-
-
-def is_widget_tool(name: str) -> bool:
-    return name in _NAMES
-
 
 def _option_values(options: Any) -> list[str]:
     if not isinstance(options, (list, tuple)):
@@ -261,53 +297,132 @@ def _check_field(name: str, spec: Any, value: Any) -> None:
         raise InvalidAnswer(f"field {name!r} must be of type {t}")
 
 
+def _validate_confirm(args: dict, answer: dict) -> None:
+    if not isinstance(answer.get("confirmed"), bool):
+        raise InvalidAnswer("confirm answer needs boolean 'confirmed'")
+
+
+def _validate_select(args: dict, answer: dict) -> None:
+    allowed = _option_values(args.get("options"))
+    if args.get("multiple") is True:  # exactly as the UI decides it
+        values = answer.get("values")
+        if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
+            raise InvalidAnswer("select answer needs a list 'values'")
+        if len(values) != len(set(values)):
+            raise InvalidAnswer("duplicate selections")
+        if len(values) > len(set(allowed)):
+            raise InvalidAnswer("too many selections")
+        bad = [v for v in values if v not in allowed]
+        if bad:
+            raise InvalidAnswer(f"unknown option(s): {bad}")
+    else:
+        value = answer.get("value")
+        if not isinstance(value, str):
+            raise InvalidAnswer("select answer needs string 'value'")
+        if value not in allowed:
+            raise InvalidAnswer(f"unknown option: {value!r}")
+
+
+def check_form_values(schema: Any, answer: dict) -> None:
+    """The Form rules: ``answer["values"]`` must match the flat ``schema``."""
+    values = answer.get("values")
+    if not isinstance(values, dict):
+        raise InvalidAnswer("form answer needs object 'values'")
+    if not isinstance(schema, dict):
+        raise InvalidAnswer("form schema is malformed")
+    props = schema.get("properties") or {}
+    required = schema.get("required") or []
+    if not isinstance(props, dict) or not isinstance(required, list):
+        raise InvalidAnswer("form schema is malformed")
+    for name in required:
+        if not isinstance(name, str):
+            raise InvalidAnswer("form schema is malformed")
+        if name not in values or values[name] is None:
+            raise InvalidAnswer(f"missing required field {name!r}")
+    for name, value in values.items():
+        if name not in props:
+            raise InvalidAnswer(f"unknown field {name!r}")
+        _check_field(name, props[name], value)
+
+
+def _validate_form(args: dict, answer: dict) -> None:
+    check_form_values(args.get("schema"), answer)
+
+
+Validator = Callable[[dict, Any], None]
+
+
+class WidgetRegistry:
+    """Widget tools by name, each with the validator for its answers.
+
+    ``REGISTRY`` holds the built-ins and is frozen; each app works on its own ``copy()``
+    with its plugin tools added, so apps in one process never share plugin tools.
+    """
+
+    def __init__(self) -> None:
+        self._entries: dict[str, tuple[Tool, Validator]] = {}
+        self._frozen = False
+
+    def register(self, tool: Tool, validator: Validator) -> None:
+        if self._frozen:
+            raise RuntimeError("this widget registry is frozen; register on a copy()")
+        if self.conflicts(tool.name):
+            raise ValueError(f"widget tool name collision: {tool.name}")
+        self._entries[tool.name] = (tool, validator)
+
+    def conflicts(self, name: str) -> bool:
+        """Whether ``name`` matches a registered tool, ignoring case."""
+        folded = name.casefold()
+        return any(n.casefold() == folded for n in self._entries)
+
+    def freeze(self) -> WidgetRegistry:
+        self._frozen = True
+        return self
+
+    def copy(self) -> WidgetRegistry:
+        """An unfrozen registry with the same tools."""
+        out = WidgetRegistry()
+        out._entries = dict(self._entries)
+        return out
+
+    def is_widget(self, name: Any) -> bool:
+        return isinstance(name, str) and name in self._entries
+
+    def tools(self) -> list[Tool]:
+        return [tool for tool, _ in self._entries.values()]
+
+    def validate(self, name: str, args: Any, answer: Any) -> None:
+        """Raise InvalidAnswer (and only InvalidAnswer) unless `answer` is valid for the call."""
+        if not isinstance(answer, dict):
+            raise InvalidAnswer("answer must be an object")
+        if not isinstance(args, dict):
+            raise InvalidAnswer("widget arguments are malformed")
+        entry = self._entries.get(name) if isinstance(name, str) else None
+        if entry is None:
+            raise InvalidAnswer(f"not a widget tool: {name!r}")
+        try:
+            entry[1](args, answer)
+        except InvalidAnswer:
+            raise
+        except Exception as e:  # a validator bug must never let an answer through
+            raise InvalidAnswer("answer could not be validated") from e
+
+
+REGISTRY = WidgetRegistry()
+REGISTRY.register(_CONFIRM, _validate_confirm)
+REGISTRY.register(_SELECT, _validate_select)
+REGISTRY.register(_FORM, _validate_form)
+REGISTRY.freeze()
+
+# Kept for compatibility: the built-in tools, as before.
+WIDGET_TOOLS: list[Tool] = REGISTRY.tools()
+
+
+def is_widget_tool(name: str) -> bool:
+    """Whether ``name`` is a built-in widget tool (apps with plugins use their own registry)."""
+    return REGISTRY.is_widget(name)
+
+
 def validate_answer(tool_name: str, args: dict, answer: Any) -> None:
     """Raise InvalidAnswer (and only InvalidAnswer) unless `answer` is valid for the call."""
-    if not isinstance(answer, dict):
-        raise InvalidAnswer("answer must be an object")
-    if not isinstance(args, dict):
-        raise InvalidAnswer("widget arguments are malformed")
-    if tool_name == CONFIRM_TOOL:
-        if not isinstance(answer.get("confirmed"), bool):
-            raise InvalidAnswer("confirm answer needs boolean 'confirmed'")
-    elif tool_name == SELECT_TOOL:
-        allowed = _option_values(args.get("options"))
-        if args.get("multiple") is True:  # exactly as the UI decides it
-            values = answer.get("values")
-            if not isinstance(values, list) or not all(isinstance(v, str) for v in values):
-                raise InvalidAnswer("select answer needs a list 'values'")
-            if len(values) != len(set(values)):
-                raise InvalidAnswer("duplicate selections")
-            if len(values) > len(set(allowed)):
-                raise InvalidAnswer("too many selections")
-            bad = [v for v in values if v not in allowed]
-            if bad:
-                raise InvalidAnswer(f"unknown option(s): {bad}")
-        else:
-            value = answer.get("value")
-            if not isinstance(value, str):
-                raise InvalidAnswer("select answer needs string 'value'")
-            if value not in allowed:
-                raise InvalidAnswer(f"unknown option: {value!r}")
-    elif tool_name == FORM_TOOL:
-        values = answer.get("values")
-        if not isinstance(values, dict):
-            raise InvalidAnswer("form answer needs object 'values'")
-        schema = args.get("schema")
-        if not isinstance(schema, dict):
-            raise InvalidAnswer("form schema is malformed")
-        props = schema.get("properties") or {}
-        required = schema.get("required") or []
-        if not isinstance(props, dict) or not isinstance(required, list):
-            raise InvalidAnswer("form schema is malformed")
-        for name in required:
-            if not isinstance(name, str):
-                raise InvalidAnswer("form schema is malformed")
-            if name not in values or values[name] is None:
-                raise InvalidAnswer(f"missing required field {name!r}")
-        for name, value in values.items():
-            if name not in props:
-                raise InvalidAnswer(f"unknown field {name!r}")
-            _check_field(name, props[name], value)
-    else:
-        raise InvalidAnswer(f"not a widget tool: {tool_name!r}")
+    REGISTRY.validate(tool_name, args, answer)

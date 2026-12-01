@@ -16,11 +16,11 @@ export function argsObject(item: WidgetItem): Record<string, unknown> | null {
   return a && typeof a === "object" && !Array.isArray(a) ? (a as Record<string, unknown>) : null;
 }
 
-export function Fallback({ message }: { message?: string }) {
+export function Fallback({ message, note = "This form can't be displayed." }: { message?: string; note?: string }) {
   return (
     <div className="lq-widget lq-widget-fallback" {...part("widget")}>
       {message ? <p className="lq-widget-message">{message}</p> : null}
-      <p className="lq-widget-pending">This form can't be displayed.</p>
+      <p className="lq-widget-pending">{note}</p>
     </div>
   );
 }
@@ -65,15 +65,21 @@ export function useAnswer(item: WidgetItem, interactive: boolean) {
   }, []);
 
   const disabled = !interactive || busy || sent;
-  const submit = (value: unknown) => {
-    if (disabled) return;
+  /** Resolves true when the server accepted the answer (once its run is over), false when refused. Never rejects. */
+  const submit = (value: unknown): Promise<boolean> => {
+    if (disabled) return Promise.resolve(false);
     setSent(true);
-    void store
-      .getState()
-      .answer(item.id, value)
+    let answered: Promise<boolean>;
+    try {
+      answered = store.getState().answer(item.id, value);
+    } catch {
+      answered = Promise.resolve(false);
+    }
+    return answered
       .catch(() => false)
-      .then(() => {
+      .then((ok) => {
         if (mounted.current) setSent(false);
+        return ok === true;
       });
   };
   return { disabled, submit };
