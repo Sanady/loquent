@@ -20,6 +20,15 @@ FOREIGN_FLAGS = {
     "--api-key",  # vllm serve
     "--prefix",  # npm --prefix frontend
     "--run",  # npm test -- --run (vitest)
+    # CSS variables of Chainlit's public/theme.json, in the "Moving a Chainlit theme" table.
+    "--primary",
+    "--background",
+    "--foreground",
+    "--muted-foreground",
+    "--muted",
+    "--card",
+    "--radius",
+    "--font-sans",
 }
 RAW_ASSETS = "https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/"
 RAW_SCREENSHOT = RAW_ASSETS + "loquent-chat.png"

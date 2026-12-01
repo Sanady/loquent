@@ -265,10 +265,12 @@ are kept conservative; "—" means we haven't verified it.
 
 ## Interactive widgets
 
-Loquent declares three frontend tools on every run: `loquent_confirm`, `loquent_select` and
-`loquent_form`. Any agent that supports AG-UI frontend tools, an OpenAI-compatible model
-included, can call them like ordinary tools. Plain functions get a shortcut: yield
-`ui.ask(...)`.
+Loquent declares its widget tools as frontend tools on every run: the three built-in ones,
+`loquent_confirm`, `loquent_select` and `loquent_form`, plus any your plugins declare (see
+[Widget tools](#widget-tools) and [Asking a plugin widget from a Python
+agent](#asking-a-plugin-widget-from-a-python-agent)). Any agent that supports AG-UI frontend
+tools, an OpenAI-compatible model included, can call them like ordinary tools. Plain functions
+get a shortcut: yield `ui.ask(...)`.
 
 Some backends reject tools outright (Ollama models without tool support, vLLM without auto
 tool choice). Turn the widget tools off with `--no-widgets` (`LOQUENT_WIDGETS=false`,
@@ -469,6 +471,8 @@ Also:
   under a prefix, for example behind a proxy that forwards `/chat/` unchanged. When you
   mount `App` in FastAPI or Starlette, the mount prefix is picked up automatically.
 
+<a id="theming-and-branding"></a>
+
 ## Themes
 
 The chat UI ships four themes, and carries no Loquent branding. All four meet WCAG AA contrast,
@@ -532,8 +536,9 @@ export LOQUENT_HIDE='["thread_list"]'
   colors adjust light themes only, and dark themes keep their own palette.
 - **`logo_path`**: an image file shown with the app name at the top of the chat list
   sidebar, or in the header when the chat list is hidden (served at `branding/logo`).
-- **`app_name`**: shown at the top of the sidebar (in the header when the chat list is
-  hidden or no chat is open) and in the browser tab. The default is `Chat`.
+- **`app_name`**: shown at the top of the chat list sidebar and in the browser tab. The header
+  shows the open chat's title, and the app name only when no chat is open or the chat has no
+  title yet. The default is `Chat`.
 - **`hide`**: UI parts to hide. `thread_list` removes the chat list sidebar.
 
 To keep your brand color when users personalise their look, lock it with
@@ -563,11 +568,50 @@ at startup.
 
 ### Moving a Chainlit theme
 
-A Chainlit app styled with a `custom_css` stylesheet, or with colors in `public/theme.json`,
-moves over in two steps. Set the brand colors, font and radius as `theme` keys (Loquent derives
-the hover, soft and on-accent shades, and keeps text readable). Then port what is left of the
-stylesheet to the `data-lq-part` selectors above: Loquent's parts are a documented contract, so
-the CSS keeps working across minor releases.
+A Chainlit app sets its colors in `public/theme.json` and can load a `custom_css` stylesheet.
+Move the colors, radius and font to Loquent's `theme` keys:
+
+| Chainlit `theme.json` | Loquent `theme` key |
+|---|---|
+| `--primary` | `accent` |
+| `--background` | `background` |
+| `--foreground` | `text` |
+| `--muted-foreground` | `muted` (Chainlit's `--muted` is a fill, not text) |
+| `--card` | `surface` |
+| `--radius` | `radius` |
+| `custom_fonts` / `--font-sans` | `font`, plus an `@font-face` from a local file in `custom_css_path` (the CSP blocks font CDNs) |
+
+Loquent derives the rest (hover, soft and on-accent shades, borders, raised surfaces) and keeps
+text readable.
+
+- **Wrap each color.** `theme.json` writes bare HSL triplets such as `"222 47% 11%"`, which are
+  not CSS colors. Write `"hsl(222 47% 11%)"`. Loquent ignores a color key it can't read as a
+  color, with a console warning that names the key.
+- **Light and dark.** Chainlit's separate `dark` set has no `theme` key: brand keys apply in
+  every theme. For one palette everywhere, set `background` with the other keys (the page's
+  scheme then follows your background). To keep both sets, leave `background` out of `theme`,
+  so `text`, `muted` and `surface` adjust the light themes only. Then set the backgrounds, and
+  the dark colors, per scheme in your `custom_css_path` stylesheet:
+
+  ```css
+  [data-lq-scheme="light"] { --lq-bg: hsl(0 0% 100%); }
+  [data-lq-scheme="dark"] {
+    --lq-bg: hsl(222 47% 11%);
+    --lq-surface: hsl(217 33% 17%);
+    --lq-text: hsl(210 40% 98%);
+    --lq-text-muted: hsl(215 20% 65%);
+    --lq-accent: hsl(217 91% 60%);
+    --lq-accent-text: hsl(222 47% 11%);
+  }
+  ```
+
+  `data-lq-scheme` follows the active theme only while `theme.background` is unset; with a
+  brand background it follows that background, in every theme.
+
+Then port what is left of the stylesheet to the `data-lq-part` selectors above: Loquent's
+parts are a documented contract, so the CSS keeps working across minor releases.
+
+<a id="users-own-appearance"></a>
 
 ## Let users personalise
 
@@ -779,21 +823,27 @@ it knows. Declare them in `<name>.tools.json` beside the plugin, a list of:
   clash with the agent's own tools.
 - **`description`**: what the model reads to decide when to call the tool.
 - **`parameters`**: `schema` (required) and optional `message` and `key`. `message` and `key`
-  are descriptions of the two arguments the model sends: `message` (required in every call) and
-  `key` (optional, returned with the answer).
+  are description strings for the two arguments the model sends: `message` (required in every
+  call) and `key` (optional, returned with the answer).
+- **No other keys:** an entry may hold only `name`, `description` and `parameters`, and
+  `parameters` only `schema`, `message` and `key`; anything else is refused.
 - **`schema`** describes the **answer**, which arrives as `{"values": {...}}`, like the Form
   widget's. It is a strict flat subset of JSON Schema: at the top level only `type` (which must
   be `"object"`), `properties`, `required`, `title` and `description`; for each field (at most
   64) only `type` (`string`, `number`, `integer` or `boolean`), `title`, `description` and
-  `enum`, a list of unique strings (an `enum` field is a string field). `required` lists field
-  names from `properties`. Constraint keys such as `minimum` or `pattern` are refused:
+  `enum`, a list of unique strings (an `enum` field is a string field). `properties` must not be
+  empty, and field names follow the tool name rule (1 to 64 letters, digits, `_` or `-`,
+  starting with a letter or `_`). `required` lists field names from `properties`, each once.
+  Constraint keys such as `minimum` or `pattern` are refused:
   the server validates every answer against the schema, and a user could never tell why an
   answer the widget allowed was rejected.
 
-Each file may be at most 16 KB. Loquent reads these files once at startup and refuses to start,
-naming the file and the problem, when one is invalid. The tool names and descriptions, with
-the `message` and `key` descriptions, are sent to the model as written; the answer schema stays
-on the server.
+Each file may be at most 16 KB of strict JSON: a duplicate key, `NaN` or `Infinity` makes it
+invalid. Loquent reads these files once at startup and refuses to start, naming the file and
+the problem, when one is invalid. A `<name>.tools.json` with no `<name>.js` or `<name>.mjs`
+beside it is ignored, with a warning in the log. The tool names and descriptions, with the
+`message` and `key` descriptions, are sent to the model as written; the answer schema stays on
+the server.
 
 ### Asking a plugin widget from a Python agent
 
@@ -916,8 +966,8 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `frame_ancestors` | `LOQUENT_FRAME_ANCESTORS` |  | `[]` | CSP `frame-ancestors` sources allowed to embed the UI in an iframe. Empty: `'none'`. |
 | `max_upload_mb` | `LOQUENT_MAX_UPLOAD_MB` |  | `20` | Largest accepted upload, in MB. |
 | `allowed_upload_types` | `LOQUENT_ALLOWED_UPLOAD_TYPES` |  | see below | Accepted upload content types. The UI refuses other files before uploading. |
-| `app_name` | `LOQUENT_APP_NAME` |  | `Chat` | Name shown at the top of the sidebar (in the header when the chat list is hidden or no chat is open) and in the browser tab. |
-| `logo_path` | `LOQUENT_LOGO_PATH` |  | unset | Image file shown as the logo, beside the app name in the sidebar. |
+| `app_name` | `LOQUENT_APP_NAME` |  | `Chat` | Name shown at the top of the chat list sidebar and in the browser tab, and in the header when no chat is open or the open chat has no title yet (the header otherwise shows the chat's title). |
+| `logo_path` | `LOQUENT_LOGO_PATH` |  | unset | Image file shown as the logo, beside the app name in the sidebar, and in the header when the chat list is hidden. |
 | `theme` | `LOQUENT_THEME` |  | `{}` | Brand colors, radius and font; see [Branding](#branding-name-logo-and-colors). |
 | `custom_css_path` | `LOQUENT_CUSTOM_CSS_PATH` |  | unset | Stylesheet loaded after the built-in styles. |
 | `hide` | `LOQUENT_HIDE` |  | `[]` | UI parts to hide. Supported: `thread_list`. |
@@ -973,8 +1023,10 @@ loquent.serve(ShoutAdapter())
 ```
 
 `input` is the AG-UI `RunAgentInput` (with `tools` holding the widget tools when
-`supports_widgets` is true), and `ctx` is the [run context](#the-run-context). A
-`loquent_*` tool call (`TOOL_CALL_START`/`ARGS`/`END`) shows that widget and ends the run.
+`supports_widgets` is true: the three built-in ones plus any your
+[plugins declare](#widget-tools)), and `ctx` is the [run context](#the-run-context). A call to
+a widget tool (`TOOL_CALL_START`/`ARGS`/`END`), built-in `loquent_*` or a plugin's, shows that
+widget and ends the run.
 
 ### Your own store, file store, sign-in and rate limit
 

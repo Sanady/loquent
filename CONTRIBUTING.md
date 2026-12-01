@@ -71,6 +71,12 @@ initial JS must stay at or under 300 KB gzip, each theme's fonts for Latin text 
 250 KB, and KaTeX and highlight.js out of the initial JS (Markdown loads them on first use).
 Put large, rarely needed code behind a dynamic `import()`.
 
+The font budget counts only the faces whose `unicode-range` covers basic Latin: the
+`latin-ext` faces are excluded, because a browser fetches them only for characters in their
+range. The script prints the all-subsets total in brackets; Editorial is about 277 KB across
+all subsets (Newsreader, Inter and JetBrains Mono, each with latin-ext), against 143 KB for
+Latin text.
+
 ## Maintainers
 
 ### Bumping `googleapis/release-please-action`

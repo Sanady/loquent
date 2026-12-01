@@ -90,7 +90,7 @@ try {
   }
   if (which !== "hero") {
     // 960 px wide at a device scale factor of 1: two fit side by side in the README grid, and
-    // the four stay small (each about 40 KB).
+    // the four stay small (about 50 to 55 KB each).
     const page = await browser.newPage({ viewport: { width: 960, height: 720 }, deviceScaleFactor: 1 });
     for (const theme of THEMES) {
       await conversation(page, theme);
