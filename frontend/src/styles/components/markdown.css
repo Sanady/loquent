@@ -162,4 +162,20 @@
     overflow-x: auto;
     overflow-y: hidden;
   }
+
+  /* Until KaTeX has loaded (it loads on first use), math is its TeX source as plain text, in
+     the place the formula will take: inline in the line, display math centred on its own. */
+  [data-lq-part~="markdown"] code.language-math {
+    padding: 0;
+    background: none;
+    outline-color: transparent;
+    font: inherit;
+  }
+  [data-lq-part~="markdown"] .lq-math-pending {
+    margin: 1em 0;
+    padding: var(--lq-space-1) 0;
+    overflow-x: auto;
+    text-align: center;
+    white-space: pre-wrap;
+  }
 }

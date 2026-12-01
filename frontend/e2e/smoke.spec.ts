@@ -31,6 +31,28 @@ test("streams a reply", async ({ page }) => {
   await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
 });
 
+test("math and code highlighting load on first use, under the CSP", async ({ page }) => {
+  const errors: string[] = [];
+  page.on("console", (m) => m.type() === "error" && errors.push(m.text()));
+  page.on("pageerror", (e) => errors.push(e.message));
+  const lazy: string[] = [];
+  page.on("request", (r) => /\/assets\/(math|code)-[^/]+\.(js|css)$/.test(r.url()) && lazy.push(r.url()));
+
+  await send(page, "hi");
+  await expect(log(page).getByText("Hello from Loquent")).toBeVisible();
+  expect(lazy).toEqual([]); // plain text needs neither library
+
+  await send(page, "formula please");
+  await expect(log(page).locator(".katex-display")).toBeVisible();
+  await expect(log(page).locator(".katex")).toHaveCount(2);
+  await expect(log(page).locator("pre code.hljs .hljs-keyword").first()).toHaveText("def");
+  // KaTeX's stylesheet arrived with it (a same-origin CSS chunk the CSP allows).
+  const font = await log(page).locator(".katex").first().evaluate((el) => getComputedStyle(el).fontFamily);
+  expect(font).toContain("KaTeX_Main");
+  expect(lazy.some((u) => u.endsWith(".css"))).toBe(true);
+  expect(errors).toEqual([]);
+});
+
 test("confirm widget round trip", async ({ page }) => {
   await send(page, "refund");
   await expect(log(page).getByText("Refund $42?")).toBeVisible();

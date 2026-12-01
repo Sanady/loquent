@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import mainSrc from "./main.tsx?raw";
+import mathSrc from "./components/richText/math.ts?raw";
 
 // Every stylesheet and component source, read as text. vite.config.ts css.include lets these through.
 const ALL_CSS = import.meta.glob<string>("./styles/**/*.css", { query: "?raw", import: "default", eager: true });
@@ -162,9 +163,11 @@ describe("component css", () => {
   });
 
   it("no unlayered app or decorative third-party css is imported", () => {
-    // Unlayered CSS beats every layer, so only KaTeX's functional stylesheet may stay unlayered.
+    // Unlayered CSS beats every layer, so only KaTeX's functional stylesheet may stay unlayered,
+    // and it loads with KaTeX (components/richText/math.ts), not with the main bundle.
     const imports = [...mainSrc.matchAll(/^import\s+"([^"]+\.css)";/gm)].map((m) => m[1]);
-    expect(imports.filter((p) => !p.startsWith("./styles/"))).toEqual(["katex/dist/katex.min.css"]);
+    expect(imports.filter((p) => !p.startsWith("./styles/"))).toEqual([]);
     expect(mainSrc).not.toContain("highlight.js");
+    expect(mathSrc).toMatch(/^import "katex\/dist\/katex\.min\.css";$/m);
   });
 });

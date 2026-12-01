@@ -1,7 +1,7 @@
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 // Cascade order: the layer statement first, then scale tokens, themes and components (all
-// layered). Third-party CSS below is unlayered.
+// layered). KaTeX's stylesheet (unlayered) loads with KaTeX, on demand (components/richText.ts).
 import "./styles/layers.css";
 import "./styles/tokens.css";
 // Deprecated 0.1 token names, read-only aliases (not part of the contract).
@@ -25,8 +25,6 @@ import "./styles/components/widget.css";
 import "./styles/components/error.css";
 import "./styles/components/attachment.css";
 import "./styles/components/appearance.css";
-// KaTeX's CSS is functional (math layout and fonts), so it stays as shipped.
-import "katex/dist/katex.min.css";
 import { App } from "./App";
 import { api } from "./api/client";
 import { onCaughtError } from "./plugins/Slot";
