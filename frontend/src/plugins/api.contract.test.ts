@@ -7,7 +7,7 @@ import { MessageList } from "../components/MessageList";
 import { setPluginWidgetTools } from "../state/reducer";
 import { StoreProvider } from "../storeContext";
 import { readyStore, userMsg, view } from "../test/helpers";
-import { createLq, createPluginRegistry, PART_MODES, PLUGIN_ITEM_KEYS, PluginContext, SLOT_PARTS, type PluginRegistry } from "./api";
+import { createLq, createPluginRegistry, PART_MODES, PLUGIN_ITEM_KEYS, PLUGIN_ITEM_STATES, PluginContext, SLOT_PARTS, type PluginRegistry } from "./api";
 import { ANSWER_EVENT } from "./Slot";
 
 // A plain JSON comparison on purpose (not toMatchSnapshot), so `vitest -u` cannot rewrite it.
@@ -43,26 +43,29 @@ function widgetPropKeys(): string[] {
 }
 
 let n = 0;
-/** The properties Loquent assigns to a custom element widget and a custom element header. */
-function elementPropertyNames(): string[] {
-  const set = new Set<string>();
-  class Probe extends HTMLElement {}
-  for (const k of ["args", "answer", "interactive", "props", "actions", "item", "submit", "Default", "title"]) {
-    Object.defineProperty(Probe.prototype, k, {
-      set: () => void set.add(k),
-      get: () => undefined,
-    });
-  }
+/**
+ * Everything the bridge assigns to a custom element widget and a custom element header, read
+ * from the elements themselves: a plain element has no accessors, so each assignment leaves an
+ * own property (React's own `__react*` keys aside). A new property fails the snapshot.
+ */
+function bridge(): { elementProperties: string[]; elementActionKeys: string[] } {
   const widgetTag = `contract-widget-${++n}`;
   const headerTag = `contract-header-${n}`;
-  customElements.define(widgetTag, class extends Probe {});
-  customElements.define(headerTag, class extends Probe {});
+  customElements.define(widgetTag, class extends HTMLElement {});
+  customElements.define(headerTag, class extends HTMLElement {});
   const registry = createPluginRegistry();
   const lq = createLq(readyStore(), registry);
   lq.registerWidget("order_card", widgetTag);
   lq.registerPart("header", headerTag);
+  // A plugin action with a string icon, so every optional ElementAction key shows.
+  lq.addHeaderAction({ id: "x", label: "X", icon: "?", onClick() {} });
   renderHost(registry);
-  return [...set].sort();
+  const own = (tag: string) => Object.keys(document.querySelector(tag)!).filter((k) => !k.startsWith("__react"));
+  const actions = (document.querySelector(headerTag) as unknown as { actions: readonly object[] }).actions;
+  return {
+    elementProperties: [...new Set([...own(widgetTag), ...own(headerTag)])].sort(),
+    elementActionKeys: [...new Set(actions.flatMap((a) => Object.keys(a)))].sort(),
+  };
 }
 
 describe("plugin API surface", () => {
@@ -75,7 +78,8 @@ describe("plugin API surface", () => {
       lq: Object.keys(lq).sort(),
       widgetProps: widgetPropKeys(),
       pluginItem: [...PLUGIN_ITEM_KEYS].sort(),
-      elementProperties: elementPropertyNames(),
+      itemStates: Object.fromEntries(Object.entries(PLUGIN_ITEM_STATES).map(([k, v]) => [k, [...v]])),
+      ...bridge(),
       answerEvent: ANSWER_EVENT,
     };
     if (JSON.stringify(current) !== JSON.stringify(snapshot)) {

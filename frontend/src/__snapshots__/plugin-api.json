@@ -12,6 +12,13 @@
   "lq": ["React", "ReactDOM", "addHeaderAction", "registerPart", "registerWidget", "tokens", "useConfig", "useTheme", "useThread", "version"],
   "widgetProps": ["answer", "args", "interactive", "submit"],
   "pluginItem": ["answer", "args", "id", "kind", "role", "state", "text", "tool"],
+  "itemStates": {
+    "message": ["streaming", "done"],
+    "activity": ["running", "done"],
+    "widget": ["streaming", "pending", "answered"],
+    "error": []
+  },
   "elementProperties": ["actions", "answer", "args", "interactive", "props"],
+  "elementActionKeys": ["expanded", "icon", "id", "label", "onClick"],
   "answerEvent": "lq-answer"
 }

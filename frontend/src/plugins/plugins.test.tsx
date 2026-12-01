@@ -10,7 +10,7 @@ import { createAppStore } from "../state/store";
 import { StoreProvider } from "../storeContext";
 import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpers";
 import type { WidgetItem } from "../widgets/registry";
-import { createLq, createPluginRegistry, PART_MODES, PLUGIN_ITEM_KEYS, PluginContext, SLOT_PARTS, type Lq, type PluginItem, type PluginRegistry, type WidgetProps } from "./api";
+import { createLq, createPluginRegistry, PART_MODES, PLUGIN_ITEM_KEYS, PLUGIN_ITEM_STATES, PluginContext, SLOT_PARTS, type Lq, type PluginItem, type PluginRegistry, type WidgetProps } from "./api";
 import { loadPluginCss, loadPlugins, pluginUrl, type Importer } from "./loader";
 import { onCaughtError, PluginBoundary, Slot } from "./Slot";
 
@@ -1003,5 +1003,67 @@ describe("part modes (Ruling Q47)", () => {
       expect(() => lq.registerPart(p, () => null)).not.toThrow();
       expect(PART_MODES[p]).toEqual(["replace", "wrap"]);
     }
+  });
+});
+
+describe("PluginItem copies and states (Ruling Q49)", () => {
+  const project = (items: Item[]) => {
+    const lq = createLq(readyStore({ view: view(items) }), createPluginRegistry());
+    let got: readonly PluginItem[] = [];
+    function Probe() {
+      got = lq.useThread().items;
+      return null;
+    }
+    render(<Probe />);
+    return got;
+  };
+  const end = (args: string): Item => applyEvents(emptyView(), [
+    { type: "TOOL_CALL_START", toolCallId: "w", toolCallName: "loquent_confirm" },
+    ...(args ? [{ type: "TOOL_CALL_ARGS", toolCallId: "w", delta: args }] : []),
+    { type: "TOOL_CALL_END", toolCallId: "w" },
+  ]).items[0];
+
+  it("a widget's args and answer are copies, never the reducer's objects", () => {
+    const args = { message: "m", nested: { a: 1 } };
+    const answer = { values: { decision: "approve" } };
+    const item: Item = { kind: "widget", id: "w1", widget: "plugin", tool: "order_card", args, answer, argsComplete: true };
+    const [p] = project([item]);
+    expect(p.args).toEqual(args);
+    expect(p.args).not.toBe(args);
+    expect((p.args as { nested: object }).nested).not.toBe(args.nested);
+    expect(p.answer).toEqual(answer);
+    expect(p.answer).not.toBe(answer);
+    // The reducer's objects stay unfrozen: the app owns them.
+    expect(Object.isFrozen(args)).toBe(false);
+    expect(Object.isFrozen(answer)).toBe(false);
+  });
+
+  it("malformed widget args are null; empty or {} args are {}", () => {
+    expect(project([end('{"message":')])[0].args).toBeNull();
+    expect(project([end('"a string"')])[0].args).toBeNull();
+    expect(project([end("[1]")])[0].args).toBeNull();
+    expect(project([end("{}")])[0].args).toEqual({});
+    expect(project([end("")])[0].args).toEqual({});
+    expect(project([end('{"message":"ok"}')])[0].args).toEqual({ message: "ok" });
+  });
+
+  it("every state the projection emits is in PLUGIN_ITEM_STATES for its kind", () => {
+    const items: Item[] = [
+      userMsg("u1", "hi"),
+      { kind: "message", id: "a1", role: "assistant", text: "", attachments: [], streaming: true },
+      { kind: "step", name: "s", status: "running" },
+      { kind: "step", name: "s", status: "done" },
+      { kind: "tool", id: "t1", name: "x", args: "", status: "running" },
+      { kind: "widget", id: "w1", widget: "form", args: "", argsComplete: false },
+      { kind: "widget", id: "w2", widget: "form", args: {}, argsComplete: true },
+      { kind: "widget", id: "w3", widget: "form", args: {}, answer: 1, argsComplete: true },
+      { kind: "error", message: "e" },
+    ];
+    for (const p of project(items)) {
+      const allowed: readonly string[] = PLUGIN_ITEM_STATES[p.kind];
+      if (allowed.length === 0) expect("state" in p, p.id).toBe(false);
+      else expect(allowed, p.id).toContain(p.state);
+    }
+    expect(Object.keys(PLUGIN_ITEM_STATES)).toEqual(["message", "activity", "widget", "error"]);
   });
 });

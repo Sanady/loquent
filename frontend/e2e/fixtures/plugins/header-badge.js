@@ -6,7 +6,8 @@
 // too (Ctrl/Cmd+Shift+. still opens the panel).
 //
 // It also adds a header button with lq.addHeaderAction: "Say hello" shows or hides a small
-// notice under the header.
+// notice under the header. Header actions have no pressed state yet (lq.version 1.0.0), so
+// the toggle's state shows in the notice (a status region), not on the button.
 //
 // Styling lives in header-badge.css beside this file, which Loquent links automatically.
 export default function setup(lq) {

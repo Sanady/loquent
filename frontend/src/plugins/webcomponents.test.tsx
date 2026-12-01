@@ -3,7 +3,7 @@ import * as React from "react";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { App } from "../App";
 import { MessageList } from "../components/MessageList";
-import { setPluginWidgetTools, type Item } from "../state/reducer";
+import { applyEvent, setPluginWidgetTools, type Item } from "../state/reducer";
 import { createAppStore } from "../state/store";
 import { StoreProvider } from "../storeContext";
 import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpers";
@@ -524,5 +524,32 @@ describe("a part's custom element that is never defined (M7)", () => {
     expect(screen.getAllByTestId("default")).toHaveLength(2);
     expect(warned()).toHaveLength(1);
     expect(String(warned()[0][0])).toMatch(/part "sidebar".*not defined/);
+  });
+});
+
+describe("el.actions is stable (Ruling Q49)", () => {
+  it("keeps its identity across a streamed delta", async () => {
+    const tag = nextTag("stable-header");
+    defineProbe(tag);
+    const { container, store } = await renderApp((lq) => lq.registerPart("header", tag));
+    const el = (await waitFor(() => {
+      const found = container.querySelector(tag);
+      expect(found).not.toBeNull();
+      return found;
+    })) as Probe;
+    act(() => {
+      store.setState({ view: view([userMsg("u1", "hi"), { kind: "message", id: "a1", role: "assistant", text: "", attachments: [], streaming: true }], "running") });
+    });
+    const before = el.actions;
+    const setsBefore = el.sets.filter((k) => k === "actions").length;
+    act(() => {
+      store.setState({ view: applyEvent(store.getState().view, { type: "TEXT_MESSAGE_CONTENT", messageId: "a1", delta: "Hello" }) });
+    });
+    act(() => {
+      store.setState({ view: applyEvent(store.getState().view, { type: "TEXT_MESSAGE_CONTENT", messageId: "a1", delta: " there" }) });
+    });
+    expect(container.textContent).toContain("Hello there");
+    expect(el.actions).toBe(before);
+    expect(el.sets.filter((k) => k === "actions").length).toBe(setsBefore);
   });
 });

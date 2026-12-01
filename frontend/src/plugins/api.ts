@@ -19,7 +19,7 @@ import { plainTitle } from "../text";
 import { useThemeInfo } from "../themeContext";
 import { toPluginItems, type PluginItem } from "./items";
 
-export { PLUGIN_ITEM_KEYS, type PluginItem } from "./items";
+export { PLUGIN_ITEM_KEYS, PLUGIN_ITEM_STATES, type PluginItem, type PluginItemKind, type PluginItemState } from "./items";
 
 /**
  * `lq.ReactDOM`: the app's react-dom, plus `createRoot` and `hydrateRoot` from react-dom/client

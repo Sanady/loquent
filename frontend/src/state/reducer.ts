@@ -5,8 +5,9 @@ export type Item =
   | { kind: "step"; name: string; status: "running" | "done" }
   | { kind: "tool"; id: string; name: string; args: string; result?: string; status: "running" | "done" }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  // A plugin widget (widget "plugin") also carries its tool name.
-  | { kind: "widget"; id: string; widget: "confirm" | "select" | "form" | "plugin"; tool?: string; args: any; answer?: any; argsComplete: boolean }
+  // A plugin widget (widget "plugin") also carries its tool name. argsInvalid: the streamed
+  // args were not valid JSON (args is then the placeholder {}).
+  | { kind: "widget"; id: string; widget: "confirm" | "select" | "form" | "plugin"; tool?: string; args: any; answer?: any; argsComplete: boolean; argsInvalid?: true }
   | { kind: "error"; message: string; code?: string };
 
 export type RunState = "idle" | "running" | "cancelled" | "failed" | "interrupted";
@@ -154,7 +155,7 @@ export function applyEvent(v: ThreadView, e: AgUiEvent, seq?: number): ThreadVie
         items: mapItem(items, i, (x) => {
           if (x.kind !== "widget") return x;
           const parsed = typeof x.args === "string" ? parseJson(x.args || "{}") : { ok: true as const, value: x.args };
-          return { ...x, args: parsed.ok ? parsed.value : {}, argsComplete: true };
+          return parsed.ok ? { ...x, args: parsed.value, argsComplete: true } : { ...x, args: {}, argsComplete: true, argsInvalid: true as const };
         }),
       };
     }

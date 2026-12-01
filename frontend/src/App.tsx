@@ -115,6 +115,8 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
   const navOpen = showThreads && (narrow ? drawerOpen : !collapsed);
   const drawerModal = showThreads && narrow && drawerOpen;
   const toggleRef = useRef<HTMLButtonElement>(null);
+  // Stable, so a custom element header's el.actions keeps its identity while a run streams.
+  const onToggleNav = useCallback(() => (narrow ? setDrawerOpen((o) => !o) : setCollapsed((c) => !c)), [narrow]);
   // What opened the drawer: the built-in toggle, or a custom element header's own button.
   const navOpener = useRef<HTMLElement | null>(null);
   const wasModal = useRef(false);
@@ -213,7 +215,7 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
           toggleRef={toggleRef}
           navId={showThreads ? NAV_ID : null}
           navOpen={navOpen}
-          onToggleNav={() => (narrow ? setDrawerOpen((o) => !o) : setCollapsed((c) => !c))}
+          onToggleNav={onToggleNav}
           appearanceRef={appearance.ref}
           appearanceOpen={appearance.open}
           onAppearance={appearance.onOpen}
@@ -324,6 +326,7 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     setPanel((p) => ({ at, nonce: (p?.nonce ?? 0) + 1 }));
     if (at === "reset" || isSafeMode()) setCssPaused(true);
   }, []);
+  const openPanelTop = useCallback(() => openPanel("top"), [openPanel]);
   const closePanel = useCallback(() => {
     setPanel(null);
     setDraft(null);
@@ -440,7 +443,7 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     body = (
       <Chat
         inert={!!panel}
-        appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? () => openPanel("top") : null }}
+        appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? openPanelTop : null }}
         safeBanner={safe ? <SafeModeBanner api={api} /> : null}
       />
     );

@@ -8,27 +8,42 @@
  */
 import type { Item } from "../state/reducer";
 
+/**
+ * Each kind of PluginItem and the states it can be in (pinned in src/__snapshots__/plugin-api.json).
+ * message: streaming | done; activity (a step or a tool call the agent ran): running | done;
+ * widget: streaming (args still arriving) | pending (waiting for an answer) | answered;
+ * error: none (an error item has no `state`).
+ */
+export const PLUGIN_ITEM_STATES = Object.freeze({
+  message: Object.freeze(["streaming", "done"] as const),
+  activity: Object.freeze(["running", "done"] as const),
+  widget: Object.freeze(["streaming", "pending", "answered"] as const),
+  error: Object.freeze([] as const),
+});
+
+export type PluginItemKind = keyof typeof PLUGIN_ITEM_STATES;
+export type PluginItemState = (typeof PLUGIN_ITEM_STATES)[PluginItemKind][number];
+
 export interface PluginItem {
   /** Stable for the item's life: the message or tool call id; `step-<n>` / `error-<n>` otherwise. */
   id: string;
   /** "message"; "activity" (a step or a tool call the agent ran); "widget"; "error". */
-  kind: "message" | "activity" | "widget" | "error";
+  kind: PluginItemKind;
   /** Messages only. */
   role?: "user" | "assistant";
   /** A message's text, a step's name, or an error's message. */
   text?: string;
   /** The tool name of a tool call or widget (`loquent_confirm` for a built-in widget). */
   tool?: string;
-  /** A tool call's or widget's arguments: a parsed object, or null while they stream or when malformed. */
-  args?: Record<string, unknown> | null;
-  /** A widget's stored answer, once answered. */
-  answer?: unknown;
   /**
-   * message: "streaming" | "done"; activity: "running" | "done";
-   * widget: "streaming" (args still arriving) | "pending" (waiting for an answer) | "answered".
-   * Errors have none.
+   * A tool call's or widget's arguments, a copy: the parsed object; null while they stream, or
+   * when they are not a JSON object (malformed JSON included). Empty args ("" or "{}") are {}.
    */
-  state?: string;
+  args?: Record<string, unknown> | null;
+  /** A widget's stored answer once answered, a copy. */
+  answer?: unknown;
+  /** One of PLUGIN_ITEM_STATES[kind]; absent for an error. */
+  state?: PluginItemState;
 }
 
 /** Every key a PluginItem may have (pinned in src/__snapshots__/plugin-api.json). */
@@ -49,6 +64,16 @@ function parseArgs(raw: unknown): Record<string, unknown> | null {
   return a && typeof a === "object" && !Array.isArray(a) ? (a as Record<string, unknown>) : null;
 }
 
+/** A deep copy of JSON-like data (args and answers come from JSON). */
+function copy<T>(v: T): T {
+  if (v === null || typeof v !== "object") return v;
+  try {
+    return structuredClone(v);
+  } catch {
+    return JSON.parse(JSON.stringify(v)) as T;
+  }
+}
+
 function project(item: Item, index: number): PluginItem {
   switch (item.kind) {
     case "message":
@@ -62,10 +87,11 @@ function project(item: Item, index: number): PluginItem {
         id: item.id,
         kind: "widget",
         tool: item.widget === "plugin" ? (item.tool ?? "") : `loquent_${item.widget}`,
-        args: item.argsComplete ? parseArgs(item.args) : null,
+        // A copy, so a plugin never holds (or freezes) the reducer's objects.
+        args: item.argsComplete && !item.argsInvalid ? copy(parseArgs(item.args)) : null,
         state: !item.argsComplete ? "streaming" : item.answer !== undefined ? "answered" : "pending",
       };
-      if (item.answer !== undefined) p.answer = item.answer;
+      if (item.answer !== undefined) p.answer = copy(item.answer);
       return p;
     }
     case "error":

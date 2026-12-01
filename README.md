@@ -652,7 +652,9 @@ from loading scripts, posting a form off-site or changing the page's base URL, b
 being drawn. Give plugin tools distinctive, prefixed names (`acme_order_card`), so they never
 clash with the agent's own tools.
 
-In 1.0.0 the composer, login and empty state can only be wrapped, not replaced.
+In 1.0.0 the composer, login and empty state can only be wrapped, not replaced, and a
+header action (`lq.addHeaderAction`) has no pressed state: a toggle like the example's
+"Say hello" shows its state in what it changes, not on the button.
 
 ## Settings
 
