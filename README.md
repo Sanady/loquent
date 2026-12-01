@@ -27,8 +27,12 @@ of a conversation.
   load balancer on a shared MongoDB. It refuses to serve the public without sign-in, keeps
   API keys on the server, and ships a strict Content Security Policy and CSRF protection.
 - **No Node needed.** The wheel contains the prebuilt React UI. Threads, history, stop and
-  regenerate, Markdown with code and math, light and dark themes, optional password
+  regenerate, Markdown with code and math, four light and dark themes, optional password
   sign-in, and file uploads for agents written as Python functions all come with it.
+- **Make it yours without forking.** Brand colors and custom CSS against a documented,
+  versioned set of parts and tokens; an Appearance panel where users pick their own theme,
+  accent and CSS; and plugins, written as React components or Web Components, that add
+  buttons, wrap parts of the page and draw widgets for your agent's tools.
 
 ## Quickstart
 
@@ -107,7 +111,8 @@ not affiliated with Chainlit.
 | `@cl.password_auth_callback` | `loquent serve --auth password`, with users created by `loquent user add` (Argon2 hashes in the store). |
 | Other auth callbacks (header auth, custom logic) | A custom `authenticator=` object (see [Extending Loquent](#extending-loquent)). |
 | Files attached to a message | `ctx.files`, each with `name`, `content_type`, `size` and an async `read()`. |
-| Theme and branding in the config file | `app_name`, `logo_path`, `theme`, `custom_css_path`, `hide` (see [Theming](#theming-and-branding)). |
+| Theme and branding in the config file, `custom_css`, `public/theme.json` | Four built-in [themes](#themes), plus `app_name`, `logo_path`, `theme`, `custom_css_path` and `hide` (see [Moving a Chainlit theme](#moving-a-chainlit-theme)). |
+| Custom elements (JSX in `public/elements`) | [Plugins](#plugins): React components or Web Components in `plugins_dir`, with no build step. |
 
 A step, as a plain function:
 
@@ -464,9 +469,37 @@ Also:
   under a prefix, for example behind a proxy that forwards `/chat/` unchanged. When you
   mount `App` in FastAPI or Starlette, the mount prefix is picked up automatically.
 
-## Theming and branding
+## Themes
 
-The default UI carries no Loquent branding. Make it your own:
+The chat UI ships four themes, and carries no Loquent branding. All four meet WCAG AA contrast,
+load only their own self-hosted fonts, and share one structure, so your CSS works in each.
+
+| Graphite (`graphite`, light, the default) | Graphite Dark (`graphite-dark`) |
+|---|---|
+| ![The Loquent chat UI in the Graphite theme: chalk-white page, warm grey sidebar and an indigo Approve button](https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/theme-graphite.png) | ![The Loquent chat UI in the Graphite Dark theme: charcoal surfaces with a periwinkle accent](https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/theme-graphite-dark.png) |
+| **Editorial** (`editorial`, light) | **Midnight** (`midnight`, dark, the default dark theme) |
+| ![The Loquent chat UI in the Editorial theme: warm paper, serif headings and a terracotta Approve button](https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/theme-editorial.png) | ![The Loquent chat UI in the Midnight theme: deep navy surfaces with an electric-teal accent](https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/theme-midnight.png) |
+
+Pick which themes users may choose, and the one they start with:
+
+```python
+loquent.serve(agent, themes=["graphite", "midnight"], default_theme="system")
+```
+
+- **`themes`** lists the themes users may pick in the Appearance panel, in display order (all
+  four by default).
+- **`default_theme`** is the starting theme. The default, `system`, follows the device's
+  light/dark setting within `themes` (`graphite` and `midnight` by default); with a
+  `theme.background` it follows your background's scheme instead.
+- **Previews:** open `/?theme=editorial` to see a theme without changing any setting. It works
+  only for ids in `themes`, is never stored, and is meant for previews and screenshots.
+
+The [design system](https://github.com/Sanady/loquent/blob/main/DESIGN.md) describes each theme,
+with every color token by name, hex value and role.
+
+### Branding: name, logo and colors
+
+Make the UI your own:
 
 ```python
 loquent.serve(
@@ -487,13 +520,6 @@ export LOQUENT_THEME='{"accent": "#0a7d5a", "radius": "6px"}'
 export LOQUENT_HIDE='["thread_list"]'
 ```
 
-- **Themes:** the UI ships four themes: `graphite`, `graphite-dark`, `editorial` and
-  `midnight`. `themes` lists the ones users may pick, and `default_theme` picks the
-  starting one. The default, `system`, follows the device's light/dark setting within
-  `themes` (`graphite` and `midnight` by default); with a `theme.background` it follows
-  your background's scheme instead. Open `/?theme=editorial` to preview a
-  theme without changing any setting: it works only for ids in `themes`, is never stored,
-  and is meant for previews and screenshots.
 - **`theme`** keys: `accent`, `background`, `surface`, `text`, `muted`, `radius` and `font`.
   They are a brand layer on top of the active theme, setting the CSS variables
   `--lq-accent`, `--lq-bg`, `--lq-surface`, `--lq-text`, `--lq-text-muted`, the
@@ -504,18 +530,21 @@ export LOQUENT_HIDE='["thread_list"]'
   `background`. Then the palette is yours in every theme: any missing `text`, `muted` and
   `surface` are derived from the background for contrast. Without `background`, those
   colors adjust light themes only, and dark themes keep their own palette.
-- **`lock_tokens`**: color tokens users may not change, such as `["accent"]` to keep the
-  brand color. Locking `accent` also locks `accent-hover`, `accent-soft`, `accent-text` and
-  `focus-ring`. A locked token holds against any user CSS, though user CSS can still restyle
-  parts directly (locks bind the token, not the visuals; see DESIGN.md).
 - **`logo_path`**: an image file shown with the app name at the top of the chat list
   sidebar, or in the header when the chat list is hidden (served at `branding/logo`).
-- **`custom_css_path`**: a stylesheet served at `branding/custom.css` and loaded after the
-  built-in styles, so it can override anything. Style the UI through its stable named
-  parts, tokens and states, described in the [design system](https://github.com/Sanady/loquent/blob/main/DESIGN.md).
-- **`hide`**: UI parts to hide. `thread_list` removes the chat list sidebar.
 - **`app_name`**: shown at the top of the sidebar (in the header when the chat list is
   hidden or no chat is open) and in the browser tab. The default is `Chat`.
+- **`hide`**: UI parts to hide. `thread_list` removes the chat list sidebar.
+
+To keep your brand color when users personalise their look, lock it with
+[`lock_tokens`](#locking-brand-tokens).
+
+### Custom CSS for the chat UI
+
+`custom_css_path` names a stylesheet that Loquent serves at `branding/custom.css` and loads after
+its own styles. It is unlayered, so a plain selector beats every built-in style without
+`!important`. Style the UI through its stable named parts, tokens and states (the
+[styling contract](#styling-contract)), not through class names, which are internal.
 
 Every part of the UI carries a `data-lq-part` token list. Select it with `~=`, because one
 element can have several parts:
@@ -524,20 +553,29 @@ element can have several parts:
 /* static/acme.css */
 [data-lq-part~="composer"] { border-radius: var(--lq-radius-xl); }
 [data-lq-part~="activity"][data-lq-state="stopped"] { border-color: var(--lq-danger); }
+[data-lq-theme="midnight"] { --lq-accent: #a78bfa; --lq-accent-text: #0b0618; }
 ```
 
-The [design system](https://github.com/Sanady/loquent/blob/main/DESIGN.md) lists the
-four themes, every color token, all parts and states, and the contract version. Variables
-starting with `--lqi-` are internal: do not depend on them.
+Because of the Content Security Policy, fonts, images and stylesheets must come from the app's
+own origin. A `font` naming a web font works only if `custom_css_path` loads it with
+`@font-face` from a local file. `custom_css_path` set to a missing file is a 404, with a warning
+at startup.
 
-Because of the CSP, fonts, images and stylesheets must come from the app's own origin. A
-`font` naming a web font works only if `custom_css_path` loads it with `@font-face` from a
-local file.
+### Moving a Chainlit theme
 
-### Users' own appearance
+A Chainlit app styled with a `custom_css` stylesheet, or with colors in `public/theme.json`,
+moves over in two steps. Set the brand colors, font and radius as `theme` keys (Loquent derives
+the hover, soft and on-accent shades, and keeps text readable). Then port what is left of the
+stylesheet to the `data-lq-part` selectors above: Loquent's parts are a documented contract, so
+the CSS keeps working across minor releases.
 
-Chat users can make the UI their own with the **Appearance** button in the header (a
-palette icon). The panel offers:
+## Let users personalise
+
+Chat users can make the UI their own with the **Appearance** button in the header (a palette
+icon). Everything they change applies to their own screen only and is saved to their account,
+so it follows them to other devices (in `auth=none` it belongs to the one local user).
+
+The panel offers:
 
 - **Theme:** "System" (the light/dark pair among `themes`) and each allowed theme, shown as a
   small live preview. The thumbnails show the stock themes, without your `theme` brand keys;
@@ -552,9 +590,28 @@ palette icon). The panel offers:
 
 Changes preview live (custom CSS 300 ms after typing stops) and are kept only on **Save**;
 closing the panel without saving goes back to the saved look (Escape or a click outside asks
-first when there are unsaved changes). Prefs are stored per user on
-the server, so they follow the user to other devices (in `auth=none` they belong to the one
-local user). With `allow_user_prefs=False` the button and panel are gone.
+first when there are unsaved changes).
+
+The settings:
+
+- **`allow_user_prefs`** (default on): with `allow_user_prefs=False` the button and panel are
+  gone.
+- **`allow_user_css`** (default on): whether the panel has the Custom CSS editor.
+- **`max_user_css_kb`** (default 64, at most 512): the largest user stylesheet.
+- **`lock_tokens`**: color tokens users may not change ([below](#locking-brand-tokens)).
+
+User CSS comes after your `custom_css_path` stylesheet and your plugins' CSS, so on equal
+specificity the user wins on their own screen.
+
+### Locking brand tokens
+
+`lock_tokens` names color tokens users may not change, such as `["accent"]` to keep the brand
+color. Locking `accent` also locks `accent-hover`, `accent-soft`, `accent-text` and
+`focus-ring`, and hides the accent picker. A locked token holds against any user CSS, though
+user CSS can still restyle parts directly: locks bind the token, not the visuals (see
+[DESIGN.md](https://github.com/Sanady/loquent/blob/main/DESIGN.md#user-css-and-what-locks-hold)).
+
+### Safe mode and the reset shortcut
 
 If personal CSS ever breaks the page:
 
@@ -563,14 +620,16 @@ If personal CSS ever breaks the page:
   layout. Opened this way, the panel pauses the user's CSS while it is open (and says so), so
   CSS that hides or blanks the page, or the panel itself, can't get in the way; the CSS comes
   back when the panel closes, or as soon as the user edits it. Pausing changes nothing stored.
-- **`/?safe=1`** loads the page without the user's prefs and CSS (your brand, locks and
-  `custom_css_path` still apply) and shows a banner with **Reset appearance**. Nothing is
-  cleared until the user resets.
+- **`/?safe=1`** loads the page without the user's prefs and CSS, and without any plugins
+  (your brand, locks and `custom_css_path` still apply), and shows a banner with **Reset
+  appearance**. Nothing is cleared until the user resets.
 
-What user CSS can still reach: the page's Content-Security-Policy allows no off-site requests,
-so a `url()` in it can't load or send anything to another origin. It can load same-origin URLs
-(a `GET` that carries the user's own cookies; Loquent's `GET` routes never change anything)
-and `data:` images. It only ever affects the user's own screen.
+### What user CSS can reach
+
+The page's Content-Security-Policy allows no off-site requests, so a `url()` in user CSS can't
+load or send anything to another origin. It can load same-origin URLs (a `GET` that carries the
+user's own cookies; Loquent's `GET` routes never change anything) and `data:` images. It only
+ever affects the user's own screen.
 
 Stored CSS that later fails the server's checks is not served, but it is not deleted either:
 lowering `max_user_css_kb`, or an upgrade that tightens the CSS rules, stops serving CSS that
@@ -579,7 +638,9 @@ saves new CSS or resets. CSS stored under older rules is checked again on every 
 the user's next save rewrites it (a `GET` never writes); the check is bounded by
 `max_user_css_kb` and runs off the event loop.
 
-The prefs API, used by the panel:
+### The prefs API
+
+The panel uses it; your own client can too.
 
 | Method | Path | Does |
 |---|---|---|
@@ -592,9 +653,230 @@ The prefs API, used by the panel:
 `css_too_large`, `css_forbidden`, `theme_not_allowed`, `prefs_disabled`, `accent_invalid`,
 `accent_locked` or `invalid`. Every answer names its owner in the `X-Loquent-User` header.
 
+## Plugins
+
+A plugin is a JavaScript module that changes the chat UI: it can add header buttons, replace
+or wrap parts of the page (the header, sidebar and messages; the empty state, composer and
+login can be wrapped), and draw its own widgets for tools the agent calls. Plugins are written
+as React components or as Web Components, and neither needs Node or a build step. Point Loquent
+at a folder of them:
+
+```bash
+loquent serve agent.py:agent --plugins-dir ./plugins
+```
+
+`loquent serve --plugins-dir` sets `plugins_dir`. Loquent reads the folder once at startup,
+serves each `.js` or `.mjs` file at `/plugins/<file>`, and loads them in the browser after the
+page renders, in name order. Beside a plugin `<name>.js`:
+
+- `<name>.css` is linked too (unlayered, after `custom_css_path` and before the user's CSS);
+- `<name>.tools.json` declares [widget tools](#widget-tools) the agent may call.
+
+Each plugin default-exports `setup(lq)`. The `lq` object holds the app's own React
+(`lq.React`, `lq.ReactDOM`), `registerPart`, `registerWidget`, `addHeaderAction`, read-only
+hooks (`useThread`, `useConfig`, `useTheme`), `tokens()` and `version`, the plugin API
+version (`"1.0.0"`). The full API is in
+[DESIGN.md](https://github.com/Sanady/loquent/blob/main/DESIGN.md#plugins).
+
+### React chat UI plugins
+
+Use the app's React, `lq.React`, never a second copy. A widget for the `order_card` tool:
+
+```js
+// plugins/order-card.js
+export default function setup(lq) {
+  const h = lq.React.createElement;
+
+  function OrderCard({ args, answer, interactive, submit }) {
+    const decision = answer?.values?.decision;
+    const choose = (value, label) =>
+      h("button", { disabled: !interactive, onClick: () => submit({ values: { decision: value } }) }, label);
+    return h("div", null,
+      h("p", null, String(args.message ?? "")), // from the model: render it as text
+      decision ? h("p", null, decision === "approve" ? "Approved" : "Rejected")
+               : h("div", null, choose("approve", "Approve"), choose("reject", "Reject")));
+  }
+
+  lq.registerWidget("order_card", OrderCard);
+}
+```
+
+A widget gets `args` (the tool call's arguments), `answer` (the stored answer, once there is
+one), `interactive` (false while a run is going, once answered, and for every widget but the
+latest unanswered one) and `submit(value)`. `submit` resolves `true` when the server accepted
+the answer, which in 1.0 is once the run that answer starts has ended, and `false` when it was
+refused; it never throws.
+
+For JSX, the [JSX kit](https://github.com/Sanady/loquent/tree/main/examples/plugins/jsx) builds a
+plugin with Vite's library mode and maps `react` to `lq.React`.
+
+### Web Components
+
+Register a custom element tag instead of a component, and the plugin works with any framework,
+or none. Loquent renders the tag, sets `args`, `answer` and `interactive` as properties (not
+attributes), and listens for an `lq-answer` event:
+
+```js
+// plugins/order-card.js
+class OrderCard extends HTMLElement {
+  constructor() {
+    super();
+    this.attachShadow({ mode: "open" }).innerHTML =
+      `<div part="card"><p class="summary"></p><button value="approve">Approve</button><button value="reject">Reject</button></div>`;
+    this.shadowRoot.addEventListener("click", (e) => {
+      const decision = e.target.closest("button")?.value;
+      if (decision) this.dispatchEvent(new CustomEvent("lq-answer", { detail: { values: { decision } }, bubbles: true, composed: true }));
+    });
+  }
+  set args(v) { this.shadowRoot.querySelector(".summary").textContent = v?.message ?? ""; } // text, never innerHTML
+  set interactive(v) { for (const b of this.shadowRoot.querySelectorAll("button")) b.disabled = !v; }
+  set answer(v) { this.dataset.decision = v?.values?.decision ?? ""; }
+}
+
+export default function setup(lq) {
+  if (!customElements.get("order-card")) customElements.define("order-card", OrderCard);
+  lq.registerWidget("order_card", "order-card");
+}
+```
+
+Render from the property setters: Loquent assigns them after the element is connected. Theme
+tokens are CSS custom properties, which inherit into shadow DOM, so `var(--lq-accent)` and the
+rest follow every theme and the user's accent; `part="card"` lets page CSS reach in with
+`order-card::part(card)`.
+
+The [example plugins](https://github.com/Sanady/loquent/tree/main/examples/plugins) are complete
+versions of both flavours: `header-badge.js` (React: a header wrapper and a header button) and
+`order-card.js` (a Web Component widget, with its `order-card.tools.json`).
+
+### Widget tools
+
+A widget only shows when the agent calls its tool, and the server only offers and accepts tools
+it knows. Declare them in `<name>.tools.json` beside the plugin, a list of:
+
+```json
+[
+  {
+    "name": "order_card",
+    "description": "Show an order to the user and ask them to approve or reject it.",
+    "parameters": {
+      "message": "A one-line summary of the order, such as \"2 x Widget, $18.00\".",
+      "key": "An id for the order, returned with the answer.",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "decision": { "type": "string", "title": "Decision", "enum": ["approve", "reject"] }
+        },
+        "required": ["decision"]
+      }
+    }
+  }
+]
+```
+
+- **`name`**: 1 to 64 letters, digits, `_` or `-`, starting with a letter or `_`. Names starting with `loquent_` (in any case)
+  are reserved for the built-in widgets, and a name that matches another widget tool, ignoring
+  case, is a collision. Give tools distinctive, prefixed names (`acme_order_card`) so they never
+  clash with the agent's own tools.
+- **`description`**: what the model reads to decide when to call the tool.
+- **`parameters`**: `schema` (required) and optional `message` and `key`. `message` and `key`
+  are descriptions of the two arguments the model sends: `message` (required in every call) and
+  `key` (optional, returned with the answer).
+- **`schema`** describes the **answer**, which arrives as `{"values": {...}}`, like the Form
+  widget's. It is a strict flat subset of JSON Schema: at the top level only `type` (which must
+  be `"object"`), `properties`, `required`, `title` and `description`; for each field (at most
+  64) only `type` (`string`, `number`, `integer` or `boolean`), `title`, `description` and
+  `enum`, a list of unique strings (an `enum` field is a string field). `required` lists field
+  names from `properties`. Constraint keys such as `minimum` or `pattern` are refused:
+  the server validates every answer against the schema, and a user could never tell why an
+  answer the widget allowed was rejected.
+
+Each file may be at most 16 KB. Loquent reads these files once at startup and refuses to start,
+naming the file and the problem, when one is invalid. The tool names and descriptions, with
+the `message` and `key` descriptions, are sent to the model as written; the answer schema stays
+on the server.
+
+### Asking a plugin widget from a Python agent
+
+A plain function agent asks a plugin widget like a built-in one, with `ui.ask`:
+
+```python
+from loquent import ui
+from loquent.ui import PluginWidget
+
+
+async def agent(messages, ctx):
+    answer = ctx.answer
+    if answer and answer.tool == "order_card":
+        decision = answer.value["values"]["decision"]  # validated against the schema
+        yield "Order approved." if decision == "approve" else "Order rejected."
+        return
+    yield "Here is your order."
+    yield ui.ask(PluginWidget("order_card", "2 x Widget, $18.00", key="ord-1"))
+```
+
+As with the [built-in widgets](#interactive-widgets), the ask ends the run, and the answer
+arrives in `ctx.answer` on the next call, with `.tool`, `.key` and `.value`. A `PluginWidget`
+for a tool no plugin declares fails the run with a clear error in the server log. Agents behind
+a URL, and custom adapters, call the tool like any other: the run stops at its
+`TOOL_CALL_END`, and the answer comes back as the tool result.
+
+### Plugin security
+
+Plugins are trusted code: they run with full access to the page, so they can read what the user
+sees, block keyboard shortcuts or hide parts of the UI. Only install plugins you would ship in
+Loquent itself.
+
+**Never put secrets in plugins.** `plugins_dir` is served publicly: every file in a plugin,
+and every value it holds, reaches every browser that opens the app, signed in or not. Keep API
+keys on the server, in your agent.
+
+What a plugin is given is untrusted, though. A widget's `args`, a message part's `props.item`
+and `useThread().items` come from the model, so a prompt injection can put HTML in them.
+Render them as text (React's escaping, or `textContent`), never with `innerHTML`; a plugin
+that must render markup from them owns sanitising it. The page's Content-Security-Policy
+(`default-src 'self'`, with `form-action 'self'` and `base-uri 'self'`) stops injected markup
+from loading scripts, posting a form off-site or changing the page's base URL, but not from
+being drawn. Plugins never need the CSP loosened: they load from the app's own origin.
+
+If a plugin breaks the page, add `?safe=1` to the address to load it with no plugins.
+
+### Limits of plugin API 1.0
+
+- The composer, login and empty state can only be wrapped, not replaced.
+- A header action (`lq.addHeaderAction`) has no pressed state: a toggle like the example's
+  "Say hello" shows its state in what it changes, not on the button.
+- `submit()` resolves when the run the answer started has ended, not when the answer is
+  stored.
+
+## Styling contract
+
+Loquent's styling surface is a versioned contract, so custom CSS, user CSS and plugins keep
+working across upgrades. It has five parts, each listed in full in the
+[design system](https://github.com/Sanady/loquent/blob/main/DESIGN.md#6-styling-contract):
+
+- **Parts:** every region of the UI carries a `data-lq-part` name, such as `sidebar`,
+  `message-assistant`, `code-block`, `widget` or `composer`. Select them with
+  `[data-lq-part~="<name>"]`.
+- **Tokens:** `--lq-*` CSS custom properties for color (21 roles per theme), type, space,
+  radius, shadow, motion and layout.
+- **States:** `data-lq-state` (`streaming`, `running`, `done`, `error`, `stopped`),
+  `data-lq-role` and `data-lq-active`.
+- **Root attributes** on `<html>`: `data-lq-theme`, `data-lq-scheme` (`light` or `dark`),
+  `data-lq-density` and `data-lq-text`.
+- **The plugin API** (`lq.version`).
+
+The contract follows semver: removing or renaming anything is a major release, adding is a
+minor one. Variables starting with `--lqi-` and the `lq-*` class names are internal and may
+change in any release: do not depend on them.
+
+Loquent's own CSS lives in cascade layers, and your CSS is unlayered, so it beats Loquent's
+styles without specificity battles. Strongest first: locked tokens (`lock_tokens`); then the
+unlayered stylesheets, where at equal specificity the user's CSS beats plugin CSS, which beats
+your `custom_css_path`; then the user's accent, your `theme` brand keys and the active theme.
+
 ### Upgrading from 0.1
 
-The UI was redesigned around themes and a styling contract, so CSS written for 0.1 needs a
+The UI was redesigned around themes and the styling contract, so CSS written for 0.1 needs a
 look:
 
 - **Token names changed.** `--lq-background`, `--lq-muted`, `--lq-radius`, `--lq-font`,
@@ -606,55 +888,11 @@ look:
 - **Markup changed.** Target the `data-lq-part` parts and `data-lq-state` states, not
   `lq-*` class names, which are internal and may change.
 - **The light/dark toggle is gone**, and with it the `lq-color-mode` browser setting:
-  users pick a theme in the Appearance panel instead. `system` follows the device, or your `theme.background`.
+  users pick a theme in the Appearance panel instead. `system` follows the device, or your
+  `theme.background`.
 - **A brand `background` no longer hides the toggle**: it keeps your palette in every theme.
 - **`custom_css_path`** set to a missing file is a 404 (with a startup warning); unset, the
   stylesheet is empty.
-
-## Plugins
-
-A plugin is a JavaScript module that changes the chat UI: it can add header buttons, replace
-or wrap parts of the page (the header, sidebar, empty state, messages, composer and login),
-and draw its own widgets for tools the agent calls. Point Loquent at a folder of them:
-
-```bash
-loquent serve agent.py:agent --plugins-dir ./plugins
-```
-
-`loquent serve --plugins-dir` sets `plugins_dir`. Loquent serves each `.js` or `.mjs` file
-in the folder at `/plugins/<file>` and loads them in the browser after the page renders, in
-name order. A `<name>.css` beside a plugin is linked too, and a `<name>.tools.json` declares
-widget tools the agent may call, with the answer schema the server checks.
-
-Plugins come in two flavours, and neither needs a build step:
-
-- **React**: register components built with the app's own React (`lq.React`), as
-  `header-badge.js` does.
-- **Web Components**: register a custom element tag. Loquent sets the widget's `args`,
-  `answer` and `interactive` as properties and listens for an `lq-answer` event, as
-  `order-card.js` does. Theme tokens reach its shadow DOM, so it follows every theme.
-
-The [example plugins](https://github.com/Sanady/loquent/tree/main/examples/plugins) include
-both, and a Vite setup for plugins written in JSX. The plugin API is in
-[DESIGN.md](https://github.com/Sanady/loquent/blob/main/DESIGN.md#plugins).
-
-Plugins are trusted code: they run with full access to the page, so they can read what the
-user sees, block keyboard shortcuts or hide parts of the UI. Only install plugins you would
-ship in Loquent itself, and never put secrets in `plugins_dir`, which is served publicly. If
-a plugin breaks the page, add `?safe=1` to the address to load it with no plugins.
-
-What a plugin is given is untrusted, though. A widget's `args`, a message part's `props.item`
-and `useThread().items` come from the model, so a prompt injection can put HTML in them.
-Render them as text (React's escaping, or `textContent`), never with `innerHTML`; a plugin
-that must render markup from them owns sanitising it. The page's Content-Security-Policy
-(`default-src 'self'`, with `form-action 'self'` and `base-uri 'self'`) stops injected markup
-from loading scripts, posting a form off-site or changing the page's base URL, but not from
-being drawn. Give plugin tools distinctive, prefixed names (`acme_order_card`), so they never
-clash with the agent's own tools.
-
-In 1.0.0 the composer, login and empty state can only be wrapped, not replaced, and a
-header action (`lq.addHeaderAction`) has no pressed state: a toggle like the example's
-"Say hello" shows its state in what it changes, not on the button.
 
 ## Settings
 
@@ -680,16 +918,16 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `allowed_upload_types` | `LOQUENT_ALLOWED_UPLOAD_TYPES` |  | see below | Accepted upload content types. The UI refuses other files before uploading. |
 | `app_name` | `LOQUENT_APP_NAME` |  | `Chat` | Name shown at the top of the sidebar (in the header when the chat list is hidden or no chat is open) and in the browser tab. |
 | `logo_path` | `LOQUENT_LOGO_PATH` |  | unset | Image file shown as the logo, beside the app name in the sidebar. |
-| `theme` | `LOQUENT_THEME` |  | `{}` | Design tokens; see [Theming and branding](#theming-and-branding). |
+| `theme` | `LOQUENT_THEME` |  | `{}` | Brand colors, radius and font; see [Branding](#branding-name-logo-and-colors). |
 | `custom_css_path` | `LOQUENT_CUSTOM_CSS_PATH` |  | unset | Stylesheet loaded after the built-in styles. |
 | `hide` | `LOQUENT_HIDE` |  | `[]` | UI parts to hide. Supported: `thread_list`. |
 | `default_theme` | `LOQUENT_DEFAULT_THEME` |  | `system` | Starting theme: `graphite`, `graphite-dark`, `editorial`, `midnight`, or `system` (follows the device's light/dark setting). Must be in `themes` unless `system`. |
 | `themes` | `LOQUENT_THEMES` |  | all four | Themes users may pick, in display order. At least one. |
 | `allow_user_css` | `LOQUENT_ALLOW_USER_CSS` |  | `true` | Let chat users add their own CSS in the Appearance panel. |
 | `allow_user_prefs` | `LOQUENT_ALLOW_USER_PREFS` |  | `true` | Let chat users change their appearance (theme, accent, text size, density and, with `allow_user_css`, their own CSS). `false` hides the Appearance panel. |
-| `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]`. |
+| `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]` (see [Locking brand tokens](#locking-brand-tokens)). |
 | `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). |
-| `plugins_dir` | `LOQUENT_PLUGINS_DIR` | `--plugins-dir` | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. Widget tool names, descriptions and schemas in `.tools.json` are sent to the model as written, so treat plugin files as trusted code. |
+| `plugins_dir` | `LOQUENT_PLUGINS_DIR` | `--plugins-dir` | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. Widget tool names and descriptions in `.tools.json` are sent to the model as written, so treat plugin files as trusted code. See [Plugins](#plugins). |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
 | `widgets` | `LOQUENT_WIDGETS` | `--no-widgets` | `true` | Offer the widget tools to the agent. Turn off for backends that reject tools. |
 | `model` | `LOQUENT_MODEL` | `--model` | unset | With a URL target: the model name, which selects the OpenAI-compatible adapter. |
@@ -848,9 +1086,23 @@ sets the user name), pass your own `authenticator=`. See [Sign-in](#sign-in).
 Yes. `loquent.App` is an ASGI app: mount it with `api.mount("/chat", App(agent))`. See
 [Mounting in FastAPI](#mounting-in-fastapi).
 
+### How do I theme the chat UI or add custom CSS?
+
+Pick from the four built-in [themes](#themes), set brand colors with `theme`, and load your own
+stylesheet with `custom_css_path`. Write it against the `data-lq-part` parts and `--lq-*`
+tokens of the [styling contract](#styling-contract), which stay stable across minor releases.
+Users can also pick their own theme, accent and CSS ([Let users personalise](#let-users-personalise)).
+
+### Can I add my own React components or Web Components?
+
+Yes, as [plugins](#plugins): JavaScript modules in `plugins_dir` that wrap or replace parts of
+the UI, add header buttons and draw widgets for your agent's tools. They use the app's own
+React, or register a custom element, and need no build step.
+
 ### Do I need Node.js or React?
 
-No. You need Node only to work on Loquent's frontend itself.
+No. You need Node only to work on Loquent's frontend itself, or to bundle a plugin written in
+JSX.
 
 ### Does my API key reach the browser?
 
@@ -865,8 +1117,9 @@ No. Backend URLs and API keys stay on the server; the browser only talks to Loqu
 - **Files are not deleted with their thread.** Deleting a thread removes its messages and
   runs. Uploaded files stay in `files_dir` and the store.
 - **Not yet supported:** Postgres storage, OAuth/OIDC and trusted-header sign-in, built-in
-  adapters for agent frameworks (LangGraph, Pydantic AI, OpenAI Agents SDK), and the
-  `table`, `chart`, `file_request` and custom widgets. These are planned for release 2.
+  adapters for agent frameworks (LangGraph, Pydantic AI, OpenAI Agents SDK), and built-in
+  `table`, `chart` and `file_request` widgets (a [plugin](#plugins) can draw your own widgets
+  today). These are planned for release 2.
   Frameworks that already expose an AG-UI endpoint work today through its URL.
 - **Also missing:** start-of-chat hooks, welcome messages and starters, chat settings and
   profiles, message feedback, audio, and rich media elements. See
@@ -883,7 +1136,8 @@ npm --prefix frontend run build           # rebuild the UI into src/loquent/serv
 uv run pytest -q
 npm --prefix frontend test -- --run
 npm --prefix frontend run e2e             # builds the UI, then runs Playwright
-npm --prefix frontend run screenshot      # retakes docs/assets/loquent-chat.png (after a build)
+npm --prefix frontend run budget          # bundle sizes and budget (after a build)
+npm --prefix frontend run screenshot      # retakes the README screenshots in docs/assets (after a build)
 uv build                                  # sdist + wheel with the bundled UI (needs Node)
 ```
 

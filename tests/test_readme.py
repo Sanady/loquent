@@ -21,9 +21,10 @@ FOREIGN_FLAGS = {
     "--prefix",  # npm --prefix frontend
     "--run",  # npm test -- --run (vitest)
 }
-RAW_SCREENSHOT = (
-    "https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/loquent-chat.png"
-)
+RAW_ASSETS = "https://raw.githubusercontent.com/Sanady/loquent/main/docs/assets/"
+RAW_SCREENSHOT = RAW_ASSETS + "loquent-chat.png"
+ASSETS = Path(__file__).resolve().parent.parent / "docs" / "assets"
+THEMES = ["graphite", "graphite-dark", "editorial", "midnight"]
 
 
 def _help(capsys, *argv: str) -> str:
@@ -120,6 +121,10 @@ def test_python_imports_resolve():
         "## Use with OpenAI, Ollama, vLLM and AG-UI agents",
         "## Loquent vs Chainlit, Gradio and Open WebUI",
         "## FAQ",
+        "## Themes",
+        "## Let users personalise",
+        "## Plugins",
+        "## Styling contract",
     ],
 )
 def test_required_sections_present(heading):
@@ -154,3 +159,36 @@ def test_in_page_anchors_resolve():
     anchors = {slug(h) for h in re.findall(r"^#{1,6} (.+)$", prose, flags=re.MULTILINE)}
     for target in re.findall(r"\]\(#([^)\s]*)", prose):
         assert target in anchors, f"#{target} matches no heading"
+
+
+def test_settings_table_documents_every_setting():
+    rows = set(re.findall(r"^\| `(\w+)` \| `LOQUENT_", README, flags=re.MULTILINE))
+    assert rows == set(Settings.model_fields)
+    # The theming, appearance and plugin settings and flag, each also explained in its guide.
+    for name in (
+        "plugins_dir",
+        "allow_user_css",
+        "allow_user_prefs",
+        "lock_tokens",
+        "max_user_css_kb",
+    ):
+        assert len(re.findall(rf"`{name}`", README)) >= 2, name
+    assert "loquent serve agent.py:agent --plugins-dir ./plugins" in README
+
+
+def test_theme_screenshot_grid():
+    for theme in THEMES:
+        url = f"{RAW_ASSETS}theme-{theme}.png"
+        assert re.search(rf"!\[[^\]]{{20,}}\]\({re.escape(url)}\)", README), theme
+        shot = ASSETS / f"theme-{theme}.png"
+        assert shot.is_file(), shot
+        assert shot.stat().st_size < 80 * 1024, shot
+    assert sum((ASSETS / f"theme-{t}.png").stat().st_size for t in THEMES) < 260 * 1024
+
+
+def test_plugin_guide_states_the_rules():
+    section = README[README.index("## Plugins") : README.index("## Styling contract")]
+    plugins = " ".join(section.split())
+    for text in ("Never put secrets in plugins", "16 KB", "`loquent_`", "ignoring case"):
+        assert text in plugins, text
+    assert "ui.ask(PluginWidget(" in plugins

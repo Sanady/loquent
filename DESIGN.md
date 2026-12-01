@@ -210,9 +210,12 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
 
 ## 6. Styling contract
 
-The contract is what your CSS (and, later, plugins) may depend on: part names, tokens and
-state attributes. It is versioned with semver in `STYLE_CONTRACT_VERSION`: removing or
-renaming anything is a major bump, adding is a minor bump.
+The contract is what your CSS and plugins may depend on: part names, tokens, state attributes,
+root attributes and the plugin API. It is versioned with semver in `STYLE_CONTRACT_VERSION`
+(the plugin API's `lq.version` is the same number): removing or renaming anything is a major
+bump, adding is a minor bump. Snapshot tests (`src/__snapshots__/contract.json` and
+`plugin-api.json`) fail on any change until the snapshot and the version are updated
+(CONTRIBUTING.md, "Styling contract").
 
 ### Selecting a part
 
@@ -433,7 +436,9 @@ button and the panel are not rendered.
 ### Plugins
 
 A developer can ship JavaScript plugins in `plugins_dir` (`loquent serve --plugins-dir`). The
-full guide comes later; this is the API as it stands. Each `.js` / `.mjs` file default-exports
+README's Plugins guide walks through both flavours, the `<stem>.tools.json` format and asking
+a plugin widget from a Python agent (`ui.ask(PluginWidget("order_card", message, key=...))`);
+this is the API reference. Each `.js` / `.mjs` file default-exports
 `function setup(lq)`. Plugins load after the first render, one at a time in name order, from
 `plugins/<file>` relative to the page's base (so sub-path hosting works). `lq` is also on
 `window.lq`. Examples, with no build step, are in `examples/plugins/`: `header-badge.js` (React:
