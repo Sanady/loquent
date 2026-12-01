@@ -36,7 +36,11 @@
   margin: 0;
 }
 .hb-hello[data-shown] {
-  margin: var(--lq-space-2) var(--lq-space-4) 0;
+  /* Lined up with the conversation column (a contract token), like Loquent's own banners. */
+  box-sizing: border-box;
+  width: calc(100% - 2 * var(--lq-space-4));
+  max-width: var(--lq-content-width);
+  margin: var(--lq-space-2) auto 0;
   padding: var(--lq-space-2) var(--lq-space-3);
   border: 1px solid var(--lq-border);
   border-radius: var(--lq-radius-md);
