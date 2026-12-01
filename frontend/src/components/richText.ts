@@ -1,5 +1,5 @@
 import type { Element, Root, RootContent } from "hast";
-import { useEffect, useSyncExternalStore } from "react";
+import { useEffect, useReducer } from "react";
 
 /**
  * Math (KaTeX) and code highlighting (highlight.js) for Markdown, loaded on demand.
@@ -7,7 +7,7 @@ import { useEffect, useSyncExternalStore } from "react";
  * Both libraries are large, so they are not in the main bundle: each is a dynamic import()
  * (./richText/math.ts, ./richText/code.ts), fetched the first time a rendered message needs it.
  * Until then math shows as its TeX source and code as plain text in the same code block, and
- * every mounted Markdown re-renders once the library arrives.
+ * each Markdown that waited for it re-renders once it arrives (no other message re-parses).
  */
 export type RichKind = "math" | "code";
 
@@ -20,8 +20,6 @@ const LOADERS: Record<RichKind, () => Promise<{ transform: Transform }>> = {
 
 const transforms: Partial<Record<RichKind, Transform>> = {};
 const loading = new Map<RichKind, Promise<void>>();
-const listeners = new Set<() => void>();
-let version = 0;
 
 /** Load a library once; resolves when it is in use. A failed load is logged and not retried. */
 export function loadRich(kind: RichKind): Promise<void> {
@@ -30,8 +28,6 @@ export function loadRich(kind: RichKind): Promise<void> {
     p = LOADERS[kind]().then(
       (mod) => {
         transforms[kind] = mod.transform;
-        version += 1;
-        for (const listener of listeners) listener();
       },
       (err: unknown) => {
         // Math stays TeX source and code stays plain until the page is reloaded.
@@ -94,20 +90,25 @@ export function rehypeRich(needs: Set<RichKind>) {
   };
 }
 
-function subscribe(listener: () => void): () => void {
-  listeners.add(listener);
-  return () => listeners.delete(listener);
-}
-
 /**
- * For a Markdown component: a fresh `needs` set for this render's rehypeRich, and a re-render
- * once a library loads. After the render commits, whatever the tree needed is loaded.
+ * For a Markdown component: a fresh `needs` set for this render's rehypeRich. After the render
+ * commits, whatever this tree still needed is loaded, and this component (only) re-renders
+ * once something it needed is in use. A message that needs nothing does no work here.
  */
 export function useRichText(): Set<RichKind> {
-  useSyncExternalStore(subscribe, () => version);
   const needs = new Set<RichKind>();
+  const [, rerender] = useReducer((n: number) => n + 1, 0);
   useEffect(() => {
-    for (const kind of needs) void loadRich(kind);
+    if (needs.size === 0) return;
+    let live = true;
+    const wanted = [...needs];
+    void Promise.all(wanted.map(loadRich)).then(() => {
+      // Not after a failed load: the tree would need it again, and loop.
+      if (live && wanted.some(richLoaded)) rerender();
+    });
+    return () => {
+      live = false;
+    };
   });
   return needs;
 }

@@ -191,6 +191,33 @@ function warnBelowFloor(key: string, value: string, background: string, ratio: n
 
 // ---------- theme resolution (the legacy brand layer) ----------
 
+/** The brand keys that must be CSS colors (radius and font are not). */
+const BRAND_COLOR_KEYS = ["accent", "background", "surface", "text", "muted"] as const;
+
+/** A bare HSL triplet, as Chainlit's theme.json writes colors ("222 47% 11%"). */
+const HSL_TRIPLET = /^-?[\d.]+(?:deg)?\s+[\d.]+%\s+[\d.]+%$/;
+
+/**
+ * `theme` without color keys whose value is not a CSS color: such a value would still pass
+ * safeValue (it is a valid token list) and silently break the token, so it is dropped with a
+ * one-time warning. Without a DOM to ask (no document.body), only hex and rgb() can be checked,
+ * so nothing is dropped.
+ */
+function brandColorsOnly(theme: Record<string, string> | null | undefined): Record<string, string> | null | undefined {
+  if (!theme || typeof document === "undefined" || !document.body) return theme;
+  let out = theme;
+  for (const key of BRAND_COLOR_KEYS) {
+    const v = theme[key];
+    if (typeof v !== "string" || !v.trim() || resolveColor(v.trim())) continue;
+    if (out === theme) out = { ...theme };
+    delete out[key];
+    const value = v.trim();
+    const hint = HSL_TRIPLET.test(value) ? ` A bare HSL triplet (as in Chainlit's theme.json) needs wrapping: "hsl(${value})".` : "";
+    warnOnce(`color|${key}|${value}`, `loquent theme: ignored "${key}" ${JSON.stringify(value)}: not a CSS color.${hint}`);
+  }
+  return out;
+}
+
 export interface ResolvedTheme {
   /** Theme tokens (`--lq-<token>`) the brand sets for the requested theme. */
   vars: Record<string, string>;
@@ -238,7 +265,7 @@ function accentFamily(accent: string, floorOn: readonly Rgb[]): Record<string, s
 
 /** The scheme a brand background implies, or null without a (parseable) background. */
 export function brandScheme(brand: Record<string, string> | null | undefined): ColorMode | null {
-  const v = brand?.background;
+  const v = brandColorsOnly(brand)?.background;
   const bg = typeof v === "string" && v.trim() ? resolveColor(v.trim()) : null;
   return bg ? (isDark(bg) ? "dark" : "light") : null;
 }
@@ -260,7 +287,8 @@ export const REFERENCE_SHADOWS = {
 /**
  * Turn `config.theme` into theme tokens for the given theme.
  *
- * - Every known key maps onto its token(s); unknown keys are ignored.
+ * - Every known key maps onto its token(s); unknown keys are ignored. A color key whose value
+ *   is not a CSS color (a bare "222 47% 11%" triplet, say) is dropped with a warning.
  * - accent-text (text on accent fills) is picked by contrast against the accent, and
  *   focus-ring follows the accent (floored to 3:1 on bg and surfaces).
  * - When `background` is set, the developer owns the palette (R25): missing surface/text/muted
@@ -272,7 +300,8 @@ export const REFERENCE_SHADOWS = {
  *   `background`, the palette keys are light-theme tweaks: for a dark theme they are left out
  *   and the theme's own colors apply.
  */
-export function resolveTheme(theme: Record<string, string> | null | undefined, themeId: ThemeId = "graphite"): ResolvedTheme {
+export function resolveTheme(brand: Record<string, string> | null | undefined, themeId: ThemeId = "graphite"): ResolvedTheme {
+  const theme = brandColorsOnly(brand);
   const id: ThemeId = isThemeId(themeId) ? themeId : "graphite";
   const own = THEME_TOKENS[id];
   const vars: Record<string, string> = {};

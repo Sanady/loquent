@@ -232,7 +232,7 @@ def _load_tools(path: Path, target: Path, registry: WidgetRegistry) -> None:
         tool, schema = _tool(path, i, entry)
         if registry.conflicts(tool.name):  # case-insensitive
             raise PluginError(f"{path}: widget tool name collision: {tool.name}")
-        if tool.name.lower().startswith(RESERVED_PREFIX):
+        if tool.name.casefold().startswith(RESERVED_PREFIX):
             raise PluginError(
                 f"{path}: tool {tool.name!r}: names starting with {RESERVED_PREFIX!r} "
                 "(in any case) are reserved for Loquent's own widgets"

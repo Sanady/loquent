@@ -147,12 +147,17 @@ describe("brand palettes (R25) and derived contrast", () => {
 
   it("a background that can't be checked for contrast warns once", () => {
     const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
-    for (const background of ["#ffffff80", "rgba(20, 20, 20, 0.5)", "transparent", "not-a-color"]) {
+    for (const background of ["#ffffff80", "rgba(20, 20, 20, 0.5)", "transparent"]) {
       resolveTheme({ background });
       resolveTheme({ background });
     }
-    expect(warn).toHaveBeenCalledTimes(4);
+    expect(warn).toHaveBeenCalledTimes(3);
     for (const [msg] of warn.mock.calls) expect(msg).toMatch(/brand background could not be checked for contrast/);
+    // A value that is no color at all is dropped instead (Q55), with its own warning.
+    warn.mockClear();
+    expect(resolveTheme({ background: "not-a-color" }).vars["--lq-bg"]).toBeUndefined();
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(String(warn.mock.calls[0][0])).toMatch(/ignored "background" "not-a-color": not a CSS color\.$/);
     // An opaque background with an alpha channel is still checked.
     warn.mockClear();
     const v = resolveTheme({ background: "#777777ff" }).vars;
@@ -733,5 +738,39 @@ describe("brand-scheme shadows", () => {
     expect(resolveTheme({ background: "#0f172a" }, "midnight").vars["--lq-shadow-1"]).toBeUndefined();
     expect(resolveTheme({ background: "#ffffff" }, "graphite").vars["--lq-shadow-2"]).toBeUndefined();
     expect(resolveTheme({ accent: "#e11d48" }, "midnight").vars["--lq-shadow-3"]).toBeUndefined();
+  });
+});
+
+describe("brand color keys must be CSS colors (Q55)", () => {
+  it.each(["accent", "text"])("a bare HSL triplet for %s is dropped with one warning suggesting hsl()", (key) => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const brand = { [key]: "222 47% 11%", radius: "6px", font: "Georgia, serif" };
+    const resolved = resolveTheme(brand, "graphite");
+    resolveTheme(brand, "graphite"); // warned once per page, not per render
+    const token = key === "accent" ? "--lq-accent" : "--lq-text";
+    expect(resolved.vars[token]).toBeUndefined();
+    expect(Object.values(resolved.vars)).not.toContain("222 47% 11%");
+    // Non-color keys are unaffected.
+    expect(resolved.vars["--lq-radius-lg"]).toBe("6px");
+    expect(resolved.vars["--lq-font-body"]).toBe("Georgia, serif");
+    const messages = warn.mock.calls.map((c) => String(c[0])).filter((m) => m.includes("222 47% 11%"));
+    expect(messages).toHaveLength(1);
+    expect(messages[0]).toContain(`"${key}"`);
+    expect(messages[0]).toContain('"hsl(222 47% 11%)"');
+  });
+
+  it("the wrapped hsl() form, hex and named colors are kept", () => {
+    const resolved = resolveTheme({ accent: "hsl(222 47% 11%)", text: "teal", muted: "#555555" }, "graphite");
+    expect(resolved.vars["--lq-accent"]).toBe("hsl(222 47% 11%)");
+    expect(resolved.vars["--lq-text"]).toBe("teal");
+    expect(resolved.vars["--lq-text-muted"]).toBe("#555555");
+  });
+
+  it("a non-color background is dropped too, so the theme keeps its palette", () => {
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    const resolved = resolveTheme({ background: "0 0% 100%", text: "#111111" }, "graphite");
+    expect(resolved.vars["--lq-bg"]).toBeUndefined();
+    expect(resolved.custom).toEqual([]);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('"background"') && String(c[0]).includes("hsl(0 0% 100%)"))).toBe(true);
   });
 });

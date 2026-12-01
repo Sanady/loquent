@@ -122,6 +122,34 @@ describe("Markdown lazy math and code", () => {
     expect(container.querySelector("pre code.hljs .hljs-keyword")?.textContent).toBe("const");
   });
 
+  it("a failed load keeps the plain text, warns, and throws nothing", async () => {
+    vi.resetModules();
+    vi.doMock("./richText/math", () => {
+      throw new Error("offline");
+    });
+    vi.doMock("./richText/code", () => {
+      throw new Error("offline");
+    });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const [{ Markdown }, rich] = await Promise.all([import("./Markdown"), import("./richText")]);
+      const { container } = render(<Markdown text={"Inline $x^2$\n\n```js\nconst a = 1;\n```"} />);
+      await act(() => Promise.all([rich.loadRich("math"), rich.loadRich("code")]));
+      await act(async () => {});
+      expect(rich.richLoaded("math") || rich.richLoaded("code")).toBe(false);
+      expect(container.querySelector("code.math-inline")?.textContent).toBe("x^2");
+      expect(container.querySelector("pre code")?.textContent).toBe("const a = 1;\n");
+      expect(container.querySelector(".katex, .hljs")).toBeNull();
+      const messages = warn.mock.calls.map((c) => String(c[0]));
+      expect(messages).toContain("[loquent] could not load math rendering");
+      expect(messages).toContain("[loquent] could not load code highlighting");
+    } finally {
+      warn.mockRestore();
+      vi.doUnmock("./richText/math");
+      vi.doUnmock("./richText/code");
+    }
+  });
+
   it("loads neither library for a message without math or a fenced code block", async () => {
     const { Markdown, rich } = await fresh();
     render(<Markdown text={"Just **text**, `inline code`, $42 and an indented\n\n    block"} />);
