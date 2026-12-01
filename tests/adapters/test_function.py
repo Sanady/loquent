@@ -1,16 +1,16 @@
 import pytest
-from ag_ui.core import RunAgentInput, StepStartedEvent
+from ag_ui.core import RunAgentInput, StepStartedEvent, Tool
 
 from loquent.adapters import FunctionAdapter
 from loquent.context import RunContext
-from loquent.ui import Confirm, ask
+from loquent.ui import REGISTRY, Confirm, PluginWidget, ask
 
 
-def _run(adapter, messages=None):
+def _run(adapter, messages=None, registry=REGISTRY):
     inp = RunAgentInput(
         thread_id="t", run_id="r", state={}, messages=[], tools=[], context=[], forwarded_props={}
     )
-    ctx = RunContext(thread_id="t", run_id="r", messages=messages or [])
+    ctx = RunContext(thread_id="t", run_id="r", messages=messages or [], widget_registry=registry)
     return adapter.run(inp, ctx)
 
 
@@ -182,3 +182,28 @@ async def test_async_function_runs_on_the_loop_thread():
 
     await collect(FunctionAdapter(fn))
     assert seen["thread"] == threading.get_ident()
+
+
+def _with_order_card():
+    registry = REGISTRY.copy()
+    registry.register(Tool(name="order_card", description="d", parameters={}), lambda a, b: None)
+    return registry.freeze()
+
+
+async def test_yielding_a_plugin_widget_emits_its_tool_call():
+    async def fn(messages):
+        yield "Here is the order."
+        yield ask(PluginWidget("order_card", "2 x Widget", key="ord-1"))
+
+    ev = [e async for e in _run(FunctionAdapter(fn), registry=_with_order_card())]
+    assert types(ev)[-3:] == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+    assert ev[-3].tool_call_name == "order_card"
+    assert ev[-2].delta == '{"message":"2 x Widget","key":"ord-1"}'
+
+
+async def test_a_plugin_widget_the_app_does_not_declare_fails_the_run():
+    async def fn(messages):
+        yield ask(PluginWidget("order_card", "2 x Widget"))
+
+    with pytest.raises(ValueError, match="'order_card' is not a widget tool of this app"):
+        await collect(FunctionAdapter(fn))

@@ -11,7 +11,7 @@ from srv import make_client, run_message, sse_events, started
 from starlette.applications import Starlette
 from starlette.routing import Mount
 
-from loquent import App
+from loquent import App, ui
 from loquent.plugins import PluginError
 from loquent.settings import Settings
 from loquent.store.sqlite import SqliteStore
@@ -298,6 +298,40 @@ async def test_plugin_tool_unknown_without_its_plugin():
         assert "pendingToolCallIds" not in ev[-1]["outcome"]
         r = await tool_result(c, tid, "order-1", {"values": {"approved": True}})
         assert r.status_code == 400 and r.json() == {"error": "invalid_answer"}
+
+
+def plugin_widget_agent(messages, ctx):
+    """order_agent written with the ui.ask helper instead of raw tool call events."""
+    if ctx.answer is not None:
+        return f"got {json.dumps(ctx.answer.value)} for {ctx.answer.key} ({ctx.answer.tool})"
+    return [ui.ask(ui.PluginWidget("order_card", "2 x widget", key="ord"))]
+
+
+async def test_ui_ask_plugin_widget_round_trip(plugins_dir):
+    async with make_client(plugin_widget_agent, settings=Settings(plugins_dir=plugins_dir)) as c:
+        ev = sse_events(await run_message(c, "order"))
+        tid = started(ev)["threadId"]
+        start = next(e for e in ev if e["type"] == "TOOL_CALL_START")
+        assert start["toolCallName"] == "order_card"
+        args = "".join(e["delta"] for e in ev if e["type"] == "TOOL_CALL_ARGS")
+        assert json.loads(args) == {"message": "2 x widget", "key": "ord"}
+        assert ev[-1]["outcome"]["pendingToolCallIds"] == [start["toolCallId"]]
+
+        bad = await tool_result(c, tid, start["toolCallId"], {"values": {"approved": "yes"}})
+        assert bad.status_code == 400
+        ev2 = sse_events(
+            await tool_result(c, tid, start["toolCallId"], {"values": {"approved": True}})
+        )
+        texts = [e["delta"] for e in ev2 if e["type"] == "TEXT_MESSAGE_CONTENT"]
+        assert texts == ['got {"values": {"approved": true}} for ord (order_card)']
+
+
+async def test_ui_ask_plugin_widget_without_its_plugin_is_a_run_error():
+    async with make_client(plugin_widget_agent) as c:
+        r = await run_message(c, "order")
+        ev = sse_events(r)
+        assert ev[-1]["type"] == "RUN_ERROR"
+        assert not any(e["type"] == "TOOL_CALL_START" for e in ev)
 
 
 # Apps: load once, isolation, sub-paths

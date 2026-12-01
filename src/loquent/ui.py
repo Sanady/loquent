@@ -129,7 +129,48 @@ def _check_schema(schema: Any) -> None:
         raise ValueError(f"Form schema requires fields not in 'properties': {missing}")
 
 
-Widget = Confirm | Select | Form
+# Tool names reserved for Loquent's own widgets (plugins may not use them, in any case).
+RESERVED_PREFIX = "loquent_"
+
+
+@dataclass
+class PluginWidget:
+    """A widget drawn by a UI plugin, for a tool declared in a ``<name>.tools.json``.
+
+    ``tool`` must be a widget tool of the app serving the run (a plugin in ``plugins_dir``
+    declares it); the function adapter checks that when the request is yielded. The plugin's
+    widget gets ``{"message": ..., "key": ...}`` as its ``args``, and the answer arrives in
+    ``ctx.answer`` as ``{"values": {...}}``, validated against the tool's declared schema.
+    """
+
+    tool: str
+    message: str
+    key: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.tool, str) or not self.tool:
+            raise ValueError("PluginWidget needs the plugin tool's name")
+        if self.tool.casefold().startswith(RESERVED_PREFIX):
+            raise ValueError(
+                f"{self.tool!r} is a built-in widget tool name; use Confirm, Select or Form"
+            )
+        if not isinstance(self.message, str):
+            raise ValueError("PluginWidget message must be a string")  # noqa: TRY004
+        if self.key is not None and not isinstance(self.key, str):
+            raise ValueError("PluginWidget key must be a string")
+
+    @property
+    def tool_name(self) -> str:
+        return self.tool
+
+    def args(self) -> dict[str, Any]:
+        out: dict[str, Any] = {"message": self.message}
+        if self.key is not None:
+            out["key"] = self.key
+        return out
+
+
+Widget = Confirm | Select | Form | PluginWidget
 
 
 @dataclass

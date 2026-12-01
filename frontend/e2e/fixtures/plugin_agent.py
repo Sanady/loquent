@@ -5,10 +5,8 @@
 - any other text: replies "Hello from Loquent"
 """
 
-import json
-import uuid
-
-from ag_ui.core import ToolCallArgsEvent, ToolCallEndEvent, ToolCallStartEvent
+from loquent import ui
+from loquent.ui import PluginWidget
 
 
 def _last_user_text(messages) -> str:
@@ -21,16 +19,6 @@ def _last_user_text(messages) -> str:
     return ""
 
 
-def _order_card(message: str, key: str):
-    # A plugin widget tool is called like any tool: the run stops at its TOOL_CALL_END.
-    call_id = uuid.uuid4().hex
-    yield ToolCallStartEvent(tool_call_id=call_id, tool_call_name="order_card")
-    yield ToolCallArgsEvent(
-        tool_call_id=call_id, delta=json.dumps({"message": message, "key": key})
-    )
-    yield ToolCallEndEvent(tool_call_id=call_id)
-
-
 async def agent(messages, ctx):
     answer = ctx.answer
     if answer is not None and answer.tool == "order_card":
@@ -39,7 +27,7 @@ async def agent(messages, ctx):
         return
     if "order" in _last_user_text(messages).lower():
         yield "Here is the order."
-        for event in _order_card("2 x Widget, $18.00", "ord-1"):
-            yield event
+        # A plugin widget ends the run like a built-in one; the answer arrives in ctx.answer.
+        yield ui.ask(PluginWidget("order_card", "2 x Widget, $18.00", key="ord-1"))
         return
     yield "Hello from Loquent"

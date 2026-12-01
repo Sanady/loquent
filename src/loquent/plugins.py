@@ -15,7 +15,7 @@ from typing import Any
 
 from ag_ui.core import Tool
 
-from loquent.ui import REGISTRY, InvalidAnswer, WidgetRegistry, check_form_values
+from loquent.ui import REGISTRY, RESERVED_PREFIX, InvalidAnswer, WidgetRegistry, check_form_values
 
 log = logging.getLogger("loquent.plugins")
 
@@ -30,8 +30,6 @@ _FILE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
 _TOOL_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_-]{0,63}")
 _ENTRY_KEYS = {"name", "description", "parameters"}
 _PARAM_KEYS = {"message", "key", "schema"}
-# Plugin tool names may not look like built-ins, now or in a later release.
-RESERVED_PREFIX = "loquent_"
 
 # The plugin answer schema: exactly what the UI's Form widget renders (frontend
 # widgets/Form.tsx: type, title, string enums) plus plain annotations. Constraint keys
