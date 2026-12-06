@@ -1,0 +1,740 @@
+"""MCP connections: one SDK client session per (server, identity), tool listing and calls.
+
+Imported only once MCP servers are configured, so the SDK imports below never reach a base
+install.
+
+- **Sessions** are created lazily and run in a task of their own (the SDK's client is an
+  anyio context manager that must be entered and left by one task). A broken session is
+  retired, and the next use opens a fresh one, so a crashed stdio child is recreated once on
+  the next call.
+- **stdio children** get ``{"PATH": os.environ["PATH"], **server.env}`` and nothing else.
+  Their stderr goes to the ``loquent.mcp`` log at debug level. ``aclose()`` stops them.
+- **HTTP servers** use the SDK's ``httpx2`` client with the configured static headers, an app
+  ``client_credentials`` provider, or the developer's ``httpx2.Auth``. App OAuth tokens are
+  cached in memory per replica and never stored.
+- **Tool lists** are cached per session for five minutes and dropped on ``list_changed``.
+- **Errors** never raise out of ``tools_for`` or ``call``: an unreachable server is skipped
+  with one warning per server per minute, and a failed call is an error ``ToolOutcome``.
+  Every error text and log line passes through the manager's ``Redactor``.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import contextvars
+import fnmatch
+import logging
+import os
+import re
+import threading
+import time
+from collections.abc import Awaitable, Iterator
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Literal, TextIO
+
+import anyio
+import httpx2
+import mcp.types as mt
+from mcp import Client
+from mcp.client.auth.extensions.client_credentials import ClientCredentialsOAuthProvider
+from mcp.client.stdio import StdioServerParameters, stdio_client
+from mcp.client.streamable_http import streamable_http_client
+from mcp.client.subscriptions import ListenNotSupportedError
+from mcp.shared.exceptions import MCPError
+from pydantic import ValidationError
+
+from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
+from loquent.mcp.redact import Redactor, install_log_filter, server_secrets
+from loquent.mcp.results import ToolOutcome, error_outcome, summarize, to_outcome
+
+if TYPE_CHECKING:
+    from loquent.mcp.secrets import MCPSecrets
+    from loquent.settings import Settings
+
+log = logging.getLogger("loquent.mcp")
+
+Approval = Literal["auto", "ask", "deny"]
+UNAVAILABLE = "This tool is not available."
+TOOL_TTL_S = 300.0
+WARN_EVERY_S = 60.0
+CLOSE_TIMEOUT_S = 10.0
+LISTEN_BACKOFF_MAX_S = 60.0
+# What model APIs accept as a tool name (OpenAI: ^[a-zA-Z0-9_-]{1,64}$).
+_EXPOSED_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_MAX_PAGES = 50
+
+
+@dataclass(frozen=True)
+class Identity:
+    """Whose credentials a session uses: the app's, or one chat user's (per-user servers)."""
+
+    user_id: str | None = None
+
+    @classmethod
+    def app(cls) -> Identity:
+        return cls(None)
+
+    @classmethod
+    def user(cls, user_id: str) -> Identity:
+        if not user_id:
+            raise ValueError("user_id must be a non-empty string")
+        return cls(user_id)
+
+
+@dataclass
+class MCPTool:
+    server: str
+    name: str
+    exposed: str
+    description: str
+    input_schema: dict
+    approval: Approval
+
+
+def _matches(name: str, globs: list[str]) -> bool:
+    return any(fnmatch.fnmatchcase(name, g) for g in globs)
+
+
+def _read_only(annotations: Any) -> bool:
+    if annotations is None:
+        return False
+    if isinstance(annotations, dict):
+        value = annotations.get("readOnlyHint", annotations.get("read_only_hint"))
+    else:
+        value = getattr(annotations, "read_only_hint", None)
+    return value is True
+
+
+def resolve_approval(server: MCPServer, tool_name: str, annotations: Any) -> Approval:
+    """``tools.deny`` → ``tools.ask`` → ``tools.allow`` → ``server.approval`` → annotations.
+
+    A ``tools.allow`` match means ``auto``; a non-empty ``tools.allow`` makes every unlisted
+    tool ``deny``. Without config, ``readOnlyHint: true`` means ``auto`` and anything else
+    ``ask``. Globs are case-sensitive ``fnmatch`` patterns.
+    """
+    rules = server.tools
+    if _matches(tool_name, rules.deny):
+        return "deny"
+    if _matches(tool_name, rules.ask):
+        return "ask"
+    if rules.allow:
+        return "auto" if _matches(tool_name, rules.allow) else "deny"
+    if server.approval is not None:
+        return server.approval
+    return "auto" if _read_only(annotations) else "ask"
+
+
+class _NotConnected(Exception):
+    """A per-user server this user has not connected (OAuth arrives in a later task)."""
+
+
+class _Unavailable(Exception):
+    """A session could not be opened; the message is already redacted."""
+
+
+# --- stdio environment ------------------------------------------------------------------
+
+_MINIMAL_ENV: contextvars.ContextVar[bool] = contextvars.ContextVar(
+    "loquent_mcp_minimal_env", default=False
+)
+
+
+def _guard_stdio_env() -> None:
+    """Make the SDK's inherited-env default empty for Loquent's own spawns.
+
+    The SDK merges HOME, USER, SHELL, TERM and LOGNAME into every child's env. Loquent's
+    rule is ``PATH`` plus the configured ``env`` only, so the SDK default is wrapped: inside
+    a Loquent session task (``_MINIMAL_ENV`` set) it is empty, and everyone else still gets
+    the SDK's behaviour. The context variable is per task, so concurrent spawns are safe.
+    """
+    from mcp.client import stdio as sdk_stdio
+
+    current = sdk_stdio.get_default_environment
+    if getattr(current, "_loquent_guard", False):
+        return
+
+    def guarded() -> dict[str, str]:
+        return {} if _MINIMAL_ENV.get() else current()
+
+    guarded._loquent_guard = True  # type: ignore[attr-defined]
+    sdk_stdio.get_default_environment = guarded  # type: ignore[assignment]
+
+
+def _stderr_to_log(server: str, redactor: Redactor) -> TextIO:
+    """A pipe for a child's stderr; a daemon thread logs its lines at debug level."""
+    read_fd, write_fd = os.pipe()
+
+    def pump() -> None:
+        with os.fdopen(read_fd, "rb") as f:
+            for line in f:
+                text = line.decode("utf-8", errors="replace").rstrip()
+                if text:
+                    log.debug("mcp server %r stderr: %s", server, redactor.redact(text))
+
+    threading.Thread(target=pump, name=f"mcp-stderr-{server}", daemon=True).start()
+    return os.fdopen(write_fd, "w")
+
+
+# --- app OAuth token storage --------------------------------------------------------------
+
+
+class _MemoryTokens:
+    """The SDK's ``TokenStorage``, in memory: one per server, per replica, never persisted."""
+
+    def __init__(self, redactor: Redactor) -> None:
+        self._redactor = redactor
+        self._tokens: Any = None
+        self._client: Any = None
+
+    def __repr__(self) -> str:
+        return "_MemoryTokens(***)"
+
+    async def get_tokens(self) -> Any:
+        return self._tokens
+
+    async def set_tokens(self, tokens: Any) -> None:
+        self._tokens = tokens
+        self._redactor.add(getattr(tokens, "access_token", None))
+        self._redactor.add(getattr(tokens, "refresh_token", None))
+
+    async def get_client_info(self) -> Any:
+        return self._client
+
+    async def set_client_info(self, client_info: Any) -> None:
+        self._client = client_info
+
+
+# --- sessions -----------------------------------------------------------------------------
+
+
+class _Conn:
+    def __init__(self, server: MCPServer, key: tuple[str, str]) -> None:
+        self.server = server
+        self.key = key
+        self.client: Client | None = None
+        self.ready = asyncio.Event()
+        self.closing = asyncio.Event()
+        self.error: str | None = None
+        self.dead = False
+        self.task: asyncio.Task[None] | None = None
+        self.tools: list[mt.Tool] | None = None
+        self.tools_at = 0.0
+        self.stale = False
+        self.tools_lock = asyncio.Lock()
+
+    @property
+    def alive(self) -> bool:
+        if self.dead or self.closing.is_set() or (self.task is not None and self.task.done()):
+            return False
+        # Best effort: the SDK marks its dispatcher closed when the transport ends (a stdio
+        # child exited, an HTTP stream dropped). Not public API, so a missing attribute
+        # just means "assume alive"; the call path retires a broken session anyway.
+        session = getattr(self.client, "_session", None)
+        return not getattr(getattr(session, "_dispatcher", None), "_closed", False)
+
+    def invalidate(self) -> None:
+        self.stale = True
+
+
+def _leaves(exc: BaseException) -> Iterator[BaseException]:
+    if isinstance(exc, BaseExceptionGroup):
+        for inner in exc.exceptions:
+            yield from _leaves(inner)
+    else:
+        yield exc
+
+
+def _broken(exc: BaseException) -> bool:
+    """Whether a call failure means the session itself is unusable."""
+    if isinstance(exc, MCPError):
+        return exc.code == mt.CONNECTION_CLOSED
+    return not isinstance(exc, ValidationError)
+
+
+def _version() -> str:
+    try:
+        from importlib.metadata import version
+
+        return version("loquent")
+    except Exception:  # noqa: BLE001
+        return "0"
+
+
+class MCPManager:
+    def __init__(
+        self, servers: list[MCPServer], secrets: MCPSecrets | None, settings: Settings
+    ) -> None:
+        self._servers = {s.name: s for s in servers}
+        self._secrets = secrets
+        self.settings = settings
+        self._redactor = Redactor(v for s in servers for v in server_secrets(s))
+        self._conns: dict[tuple[str, str], _Conn] = {}
+        self._owners: set[asyncio.Task[None]] = set()
+        self._jobs: set[asyncio.Task[Any]] = set()
+        self._oauth: dict[str, httpx2.Auth] = {}
+        self._listed: dict[str, tuple[str, str]] = {}
+        self._collided: set[str] = set()
+        self._warned: dict[str, float] = {}
+        self._client_info = mt.Implementation(name="loquent", version=_version())
+        install_log_filter()
+        _guard_stdio_env()
+
+    def __repr__(self) -> str:
+        return f"MCPManager({', '.join(self._servers)})"
+
+    # -- public API ---------------------------------------------------------------------
+
+    async def tools_for(
+        self, identity: Identity, *, connected_only: bool = True, budget_s: float = 2.0
+    ) -> list[MCPTool]:
+        """The tools of every reachable server for ``identity``, namespaced and resolved.
+
+        Servers that do not answer within ``budget_s`` are skipped (their connection keeps
+        trying in the background); failures are logged, never raised.
+        """
+        servers = [
+            s
+            for s in self._servers.values()
+            if not s.per_user
+            or (
+                identity.user_id is not None
+                and (not connected_only or self.is_connected(identity, s.name))
+            )
+        ]
+        if not servers:
+            return []
+        jobs = {s.name: self._job(self._list(s, identity)) for s in servers}
+        await asyncio.wait(jobs.values(), timeout=budget_s)
+        listed: list[tuple[MCPServer, list[mt.Tool]]] = []
+        for s in servers:
+            job = jobs[s.name]
+            if not job.done():
+                self._warn(s.name, f"mcp server {s.name!r} did not answer within {budget_s:g} s; "
+                           "its tools are skipped")  # fmt: skip
+                continue
+            exc = job.exception()
+            if exc is None:
+                listed.append((s, job.result()))
+            elif not isinstance(exc, _NotConnected):
+                self._warn(s.name, f"mcp server {s.name!r} is unavailable "
+                           f"({self._describe(exc)}); its tools are skipped")  # fmt: skip
+        return self._expose(listed)
+
+    async def call(
+        self,
+        identity: Identity,
+        exposed: str,
+        args: dict,
+        *,
+        input_responses: dict | None = None,
+        request_state: str | None = None,
+    ) -> ToolOutcome:
+        """Run one tool. Never raises: failures, timeouts and unknown tools are error outcomes."""
+        target = self._resolve(exposed)
+        if target is None:
+            return error_outcome(UNAVAILABLE)
+        server, tool = target
+        if server.per_user and identity.user_id is None:
+            return error_outcome(UNAVAILABLE)
+        started = time.monotonic()
+        try:
+            async with asyncio.timeout(server.timeout_s):
+                outcome = await self._call(server, identity, tool, args, input_responses,
+                                           request_state)  # fmt: skip
+        except TimeoutError:
+            outcome = error_outcome(
+                f"The MCP tool {exposed} timed out after {server.timeout_s:g} s."
+            )
+        except _NotConnected:
+            outcome = error_outcome(f"The MCP server {server.name!r} is not connected.")
+        except Exception as exc:  # noqa: BLE001  (a tool call must never crash the run)
+            text = self._describe(exc)
+            log.warning("mcp server %r: calling %s failed: %s", server.name, tool, text)
+            outcome = error_outcome(f"The MCP server {server.name!r} failed: {text}")
+        log.debug(
+            "mcp call server=%s tool=%s user=%s duration_ms=%d outcome=%s result_bytes=%d",
+            server.name,
+            tool,
+            identity.user_id or "-",
+            (time.monotonic() - started) * 1000,
+            "error" if outcome.is_error else "input_required" if outcome.input_required else "ok",
+            outcome.bytes,
+        )
+        return outcome
+
+    def is_connected(self, identity: Identity, server: str | MCPServer) -> bool:
+        """App-wide servers are always connected; a per-user one needs a live user session."""
+        server = server if isinstance(server, str) else server.name
+        s = self._servers.get(server)
+        if s is None:
+            return False
+        if not s.per_user:
+            return True
+        if identity.user_id is None:
+            return False
+        conn = self._conns.get((server, f"user:{identity.user_id}"))
+        return conn is not None and conn.ready.is_set() and conn.error is None and conn.alive
+
+    def server_of(self, exposed: str) -> MCPServer | None:
+        target = self._resolve(exposed)
+        return target[0] if target else None
+
+    async def aclose(self) -> None:
+        """Close every session and stop every stdio child. The manager can be reused after."""
+        for job in list(self._jobs):
+            job.cancel()
+        conns = list(self._conns.values())
+        self._conns.clear()
+        for conn in conns:
+            conn.closing.set()
+            if not conn.ready.is_set() and conn.task is not None:
+                conn.task.cancel()  # still connecting: nothing to close gracefully
+        tasks = [t for t in (*self._owners, *self._jobs) if not t.done()]
+        if tasks:
+            _, pending = await asyncio.wait(tasks, timeout=CLOSE_TIMEOUT_S)
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.wait(pending, timeout=CLOSE_TIMEOUT_S)
+
+    # -- listing ------------------------------------------------------------------------
+
+    def _job(self, coro: Awaitable[Any]) -> asyncio.Task[Any]:
+        task = asyncio.ensure_future(coro)
+        self._jobs.add(task)
+
+        def done(t: asyncio.Task[Any]) -> None:
+            self._jobs.discard(t)
+            if not t.cancelled():
+                t.exception()  # retrieved here, so a skipped server never warns at GC
+
+        task.add_done_callback(done)
+        return task
+
+    async def _list(self, server: MCPServer, identity: Identity) -> list[mt.Tool]:
+        # Bounded even when tools_for stopped waiting, so a hung server can't pile up work.
+        async with asyncio.timeout(server.timeout_s):
+            for attempt in (0, 1):
+                conn = await self._connect(server, identity)
+                try:
+                    return await self._tools_of(conn)
+                except Exception as exc:
+                    if attempt or not _broken(exc):
+                        raise
+                    self._retire(conn)  # listing is safe to retry on a fresh session
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def _tools_of(self, conn: _Conn) -> list[mt.Tool]:
+        async with conn.tools_lock:
+            fresh = time.monotonic() - conn.tools_at < TOOL_TTL_S
+            if conn.tools is not None and fresh and not conn.stale:
+                return conn.tools
+            assert conn.client is not None
+            conn.stale = False  # a list_changed arriving mid-fetch sets it again
+            tools: list[mt.Tool] = []
+            cursor: str | None = None
+            for _ in range(_MAX_PAGES):
+                page = await conn.client.list_tools(cursor=cursor)
+                tools.extend(page.tools)
+                cursor = page.next_cursor
+                if not cursor:
+                    break
+            conn.tools, conn.tools_at = tools, time.monotonic()
+            return tools
+
+    def _expose(self, listed: list[tuple[MCPServer, list[mt.Tool]]]) -> list[MCPTool]:
+        by_name: dict[str, list[MCPTool]] = {}
+        for server, tools in listed:
+            for t in tools:
+                exposed = f"{server.name}__{t.name}"
+                if not _EXPOSED_RE.fullmatch(exposed):
+                    self._warn(
+                        f"name:{exposed}",
+                        f"mcp server {server.name!r}: tool {t.name!r} gives the name "
+                        f"{exposed!r}, which models cannot call; it is skipped",
+                    )
+                    continue
+                by_name.setdefault(exposed, []).append(
+                    MCPTool(
+                        server=server.name,
+                        name=t.name,
+                        exposed=exposed,
+                        description=t.description or "",
+                        input_schema=dict(t.input_schema or {}),
+                        approval=resolve_approval(server, t.name, t.annotations),
+                    )
+                )
+        out: list[MCPTool] = []
+        for exposed, tools in by_name.items():
+            if len(tools) > 1:
+                self._collided.add(exposed)
+                self._listed.pop(exposed, None)
+                owners = ", ".join(repr(t.server) for t in tools)
+                self._warn(
+                    f"collision:{exposed}",
+                    f"mcp tool name {exposed!r} is exposed by servers {owners}; it is skipped",
+                )
+                continue
+            self._collided.discard(exposed)
+            self._listed[exposed] = (tools[0].server, tools[0].name)
+            out.append(tools[0])
+        return out
+
+    def _resolve(self, exposed: str) -> tuple[MCPServer, str] | None:
+        if exposed in self._collided:
+            return None
+        known = self._listed.get(exposed)
+        if known is not None and known[0] in self._servers:
+            return self._servers[known[0]], known[1]
+        # Not listed yet in this process (another replica offered it): parse, if unambiguous.
+        found = [
+            (s, exposed[len(s.name) + 2 :])
+            for s in self._servers.values()
+            if exposed.startswith(f"{s.name}__") and len(exposed) > len(s.name) + 2
+        ]
+        return found[0] if len(found) == 1 else None
+
+    # -- calling ------------------------------------------------------------------------
+
+    async def _call(
+        self,
+        server: MCPServer,
+        identity: Identity,
+        tool: str,
+        args: dict,
+        input_responses: dict | None,
+        request_state: str | None,
+    ) -> ToolOutcome:
+        conn = await self._connect(server, identity)
+        try:
+            # The listing tells us the tool still exists and what its annotations say, and a
+            # 2026-07-28 server refuses calls to tools this client has not listed.
+            listing = {t.name: t for t in await self._tools_of(conn)}
+            for attempt in (0, 1):
+                found = listing.get(tool)
+                if found is None:
+                    return error_outcome(UNAVAILABLE)
+                if resolve_approval(server, tool, found.annotations) == "deny":
+                    return error_outcome(UNAVAILABLE)
+                assert conn.client is not None
+                try:
+                    result = await conn.client.session.call_tool(
+                        tool,
+                        args,
+                        input_responses=input_responses,  # type: ignore[arg-type]
+                        request_state=request_state,
+                        allow_input_required=True,
+                    )
+                    break
+                except MCPError as exc:
+                    # Refused before running: the listing is stale. Re-list and resend once.
+                    if exc.code != mt.HEADER_MISMATCH or attempt:
+                        raise
+                    conn.invalidate()
+                    listing = {t.name: t for t in await self._tools_of(conn)}
+        except Exception as exc:
+            if _broken(exc):
+                # Not retried here: the server may have run the tool before the connection
+                # broke. The next call opens a fresh session.
+                self._retire(conn)
+            raise
+        return self._outcome(server, result)
+
+    def _outcome(self, server: MCPServer, result: Any) -> ToolOutcome:
+        if isinstance(result, mt.InputRequiredResult):
+            requests = [
+                {"key": key, **req.model_dump(mode="json", by_alias=True, exclude_none=True)}
+                for key, req in (result.input_requests or {}).items()
+            ]
+            return ToolOutcome(
+                text="",
+                is_error=False,
+                summary="input required",
+                bytes=0,
+                input_required=requests,
+                request_state=result.request_state,
+            )
+        out = to_outcome(result, max_bytes=server.max_result_kb * 1024)
+        if out.is_error:
+            out.text = self._redactor.redact(out.text)
+            out.summary = summarize(out.text)
+        return out
+
+    # -- sessions -----------------------------------------------------------------------
+
+    def _session_key(self, server: MCPServer, identity: Identity) -> tuple[str, str]:
+        if server.per_user:
+            return server.name, f"user:{identity.user_id}"
+        return server.name, "app"
+
+    async def _connect(self, server: MCPServer, identity: Identity) -> _Conn:
+        key = self._session_key(server, identity)
+        conn = self._conns.get(key)
+        if conn is not None and conn.ready.is_set() and not conn.alive:
+            self._retire(conn)
+            conn = None
+        if conn is None:
+            conn = _Conn(server, key)
+            self._conns[key] = conn
+            task = asyncio.create_task(self._run(conn, identity), name=f"mcp:{server.name}")
+            conn.task = task
+            self._owners.add(task)
+            task.add_done_callback(self._owners.discard)
+        await conn.ready.wait()
+        if conn.error is not None:
+            if conn.error == "not connected":
+                raise _NotConnected(server.name)
+            raise _Unavailable(conn.error)
+        return conn
+
+    def _retire(self, conn: _Conn) -> None:
+        conn.dead = True
+        conn.closing.set()
+        if self._conns.get(conn.key) is conn:
+            del self._conns[conn.key]
+
+    async def _run(self, conn: _Conn, identity: Identity) -> None:
+        """Own one session: open it, serve list_changed, close it when asked."""
+        _MINIMAL_ENV.set(True)
+        install_log_filter()  # also covers SDK loggers created since the manager was built
+        server = conn.server
+        errlog: TextIO | None = None
+        try:
+            async with contextlib.AsyncExitStack() as stack:
+                if server.transport == "stdio":
+                    errlog = _stderr_to_log(server.name, self._redactor)
+                    assert server.command is not None
+                    params = StdioServerParameters(
+                        command=server.command,
+                        args=list(server.args),
+                        env={"PATH": os.environ.get("PATH", os.defpath), **server.env},
+                    )
+                    transport: Any = stdio_client(params, errlog=errlog)
+                else:
+                    assert server.url is not None
+                    http = httpx2.AsyncClient(
+                        headers=dict(server.headers),
+                        auth=self._http_auth(server, identity),
+                        timeout=httpx2.Timeout(30.0, read=300.0),
+                    )
+                    await stack.enter_async_context(http)
+                    transport = streamable_http_client(server.url, http_client=http)
+
+                async def on_message(message: Any) -> None:
+                    if isinstance(message, mt.ToolListChangedNotification):
+                        conn.invalidate()  # handshake-era servers announce changes this way
+
+                client = Client(
+                    transport,
+                    cache=None,
+                    message_handler=on_message,
+                    client_info=self._client_info,
+                )
+                try:
+                    async with asyncio.timeout(server.timeout_s):
+                        await stack.enter_async_context(client)
+                finally:
+                    if errlog is not None:
+                        errlog.close()  # the child holds its own copy now
+                conn.client = client
+                conn.ready.set()
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(self._listen, conn)
+                    await conn.closing.wait()
+                    tg.cancel_scope.cancel()
+        except _NotConnected:
+            conn.error = "not connected"
+        except asyncio.CancelledError:
+            if not conn.ready.is_set():
+                conn.error = "connection cancelled"
+            raise
+        except Exception as exc:  # noqa: BLE001  (reported to callers, never raised here)
+            text = self._describe(exc)
+            if not conn.ready.is_set():
+                conn.error = text
+            elif not conn.closing.is_set():
+                log.warning("mcp server %r: session ended: %s", server.name, text)
+        finally:
+            if errlog is not None and not errlog.closed:
+                errlog.close()  # the spawn never happened: let the stderr thread end
+            conn.dead = True
+            if conn.error is None and not conn.ready.is_set():
+                conn.error = "connection closed"
+            conn.ready.set()
+            if self._conns.get(conn.key) is conn:
+                del self._conns[conn.key]
+
+    async def _listen(self, conn: _Conn) -> None:
+        """Drop the tool cache on ``list_changed``; notice a transport that went away."""
+        assert conn.client is not None
+        backoff = 1.0
+        while not conn.closing.is_set():
+            try:
+                async with conn.client.listen(tools_list_changed=True) as sub:
+                    backoff = 1.0
+                    async for _event in sub:
+                        conn.invalidate()
+            except ListenNotSupportedError:
+                return  # handshake-era server: notifications come through on_message
+            except MCPError as exc:
+                if exc.code == mt.METHOD_NOT_FOUND:
+                    return  # the server serves no subscriptions; the TTL still applies
+            except Exception as exc:  # noqa: BLE001
+                log.debug("mcp server %r: listen ended: %s", conn.server.name,
+                          self._describe(exc))  # fmt: skip
+            conn.invalidate()
+            if not conn.alive:
+                self._retire(conn)  # the child exited or the server went away
+                return
+            await anyio.sleep(backoff)
+            backoff = min(backoff * 2, LISTEN_BACKOFF_MAX_S)
+
+    def _http_auth(self, server: MCPServer, identity: Identity) -> httpx2.Auth | None:
+        auth = server.auth
+        if isinstance(auth, CustomAuth):
+            return auth.auth
+        if isinstance(auth, OAuthUser):
+            raise _NotConnected(server.name)
+        if isinstance(auth, OAuthApp):
+            provider = self._oauth.get(server.name)
+            if provider is None:
+                assert server.url is not None
+                provider = ClientCredentialsOAuthProvider(
+                    server_url=server.url,
+                    storage=_MemoryTokens(self._redactor),
+                    client_id=auth.client_id,
+                    client_secret=auth.client_secret,
+                    token_endpoint_auth_method=auth.token_endpoint_auth_method,
+                    scope=auth.scope,
+                    issuer=auth.issuer,
+                )
+                self._oauth[server.name] = provider
+            return provider
+        return None  # no auth, or static headers (already on the client)
+
+    # -- logging ------------------------------------------------------------------------
+
+    def _describe(self, exc: BaseException) -> str:
+        if isinstance(exc, _Unavailable | _NotConnected):
+            return str(exc)
+        leaves = [e for e in _leaves(exc) if not isinstance(e, asyncio.CancelledError)]
+        leaf = leaves[0] if leaves else exc
+        message = str(leaf).strip()
+        text = f"{type(leaf).__name__}: {message}" if message else type(leaf).__name__
+        text = self._redactor.redact(text)
+        return text if len(text) <= 300 else text[:299] + "…"
+
+    def _warn(self, key: str, message: str) -> None:
+        """Log ``message`` at most once per minute per ``key`` (debug level in between)."""
+        now = time.monotonic()
+        last = self._warned.get(key)
+        text = self._redactor.redact(message)
+        if last is not None and now - last < WARN_EVERY_S:
+            log.debug("%s", text)
+            return
+        self._warned[key] = now
+        log.warning("%s", text)
+
+
+__all__ = ["Identity", "MCPManager", "MCPTool", "ToolOutcome", "resolve_approval"]

@@ -7,7 +7,7 @@ import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from loquent.adapters.resolve import resolve_agent
 from loquent.auth import (
@@ -32,6 +32,9 @@ from loquent.server.deps import RateLimiter
 from loquent.settings import Settings
 from loquent.store.base import Store
 from loquent.store.factory import open_store
+
+if TYPE_CHECKING:
+    from loquent.mcp.manager import MCPManager
 
 
 def _checked(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -136,6 +139,17 @@ class App:
                 insecure_no_auth=settings.insecure_no_auth,
             )
         self._store = _LifecycleStore(store)
+        # The MCP manager (and so the SDK) is imported only when servers are configured.
+        self.mcp: MCPManager | None = None
+        if servers:
+            from loquent.mcp.manager import MCPManager
+
+            secrets = None
+            if any(s.per_user for s in servers):  # validate_mcp ensured a stable secret_key
+                from loquent.mcp.secrets import MCPSecrets, SecretBox
+
+                secrets = MCPSecrets(self._store, SecretBox(settings.effective_secret()))
+            self.mcp = MCPManager(servers, secrets, settings)
         self._app = create_app(
             adapter,
             settings,
@@ -144,6 +158,7 @@ class App:
             authenticator,
             rate_limiter,  # type: ignore[arg-type]
             plugins=self.plugins,
+            mcp=self.mcp,
         )
 
     @asynccontextmanager

@@ -1,6 +1,7 @@
 import json
 
 import httpx
+import httpx2
 import pytest
 
 from loquent import App
@@ -186,7 +187,7 @@ def test_app_oauth_needs_no_public_url():
 
 
 def test_custom_auth_is_python_only(tmp_path):
-    class A(httpx.Auth):
+    class A(httpx2.Auth):
         pass
 
     s = MCPServer(name="c", url="https://a/m", auth=CustomAuth(A()))
@@ -268,3 +269,59 @@ def test_app_per_user_with_custom_authenticator_and_limiter():
     assert app.tool_limiter is limiter
     with pytest.raises(MCPConfigError, match="mcp server 'gh'"):
         App(echo, mcp_servers=[user_server()])
+
+
+def test_bare_httpx2_auth_becomes_custom_auth():
+    class A(httpx2.Auth):
+        pass
+
+    a = A()
+    s = MCPServer(name="c", url="https://a/m", auth=a)
+    assert isinstance(s.auth, CustomAuth) and s.auth.auth is a
+
+
+def test_httpx_auth_is_refused_with_a_hint():
+    class A(httpx.Auth):
+        pass
+
+    with pytest.raises(ValueError, match="httpx2.Auth"):
+        MCPServer(name="c", url="https://a/m", auth=A())
+    with pytest.raises(TypeError, match="httpx2.Auth"):
+        CustomAuth(A())
+
+
+def test_duplicate_server_key_is_an_error(tmp_path):
+    f = tmp_path / "mcp.json"
+    f.write_text(
+        '{"mcpServers": {"files": {"command": "a"}, "other": {"command": "b"},'
+        ' "files": {"command": "c"}}}'
+    )
+    with pytest.raises(MCPConfigError, match="duplicate key 'files'"):
+        load_mcp_config(f, {})
+
+
+def test_double_dollar_escapes_a_reference(tmp_path):
+    f = write(tmp_path, {"a": {"command": "x", "env": {"K": "$${TOK}-${TOK}", "L": "$$5"}}})
+    (a,) = load_mcp_config(f, {"TOK": "t"})
+    assert a.env == {"K": "${TOK}-t", "L": "$$5"}
+
+
+@pytest.mark.parametrize("ref", ["${}", "${ }"])
+def test_empty_reference_is_a_clear_error(tmp_path, ref):
+    f = write(tmp_path, {"a": {"command": "x", "env": {"K": ref}}})
+    with pytest.raises(MCPConfigError, match="'a': empty environment variable reference"):
+        load_mcp_config(f, {})
+
+
+def test_base_install_never_imports_the_sdk(tmp_path):
+    import subprocess
+    import sys
+
+    code = (
+        "import sys, loquent\n"
+        "from loquent import App\n"
+        "App(lambda m: 'x', store_url='sqlite:///" + str(tmp_path / "t.db") + "')\n"
+        "bad = sorted(m for m in sys.modules if m.split('.')[0] in ('mcp', 'httpx2'))\n"
+        "assert not bad, bad\n"
+    )
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

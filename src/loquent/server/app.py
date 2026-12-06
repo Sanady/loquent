@@ -6,6 +6,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from typing import TYPE_CHECKING
 
 from starlette.applications import Starlette
 from starlette.concurrency import run_in_threadpool
@@ -40,6 +41,9 @@ from .deps import (
 )
 from .security import SecurityHeadersMiddleware
 
+if TYPE_CHECKING:
+    from loquent.mcp.manager import MCPManager
+
 log = logging.getLogger("loquent.server")
 
 SHUTDOWN_TIMEOUT_S = 10
@@ -60,8 +64,12 @@ def create_app(
     authenticator: Authenticator,
     rate_limiter: RateLimiter | None = None,
     plugins: PluginSet | None = None,
+    mcp: MCPManager | None = None,
 ) -> Starlette:
-    """Build the Starlette app. ``plugins`` defaults to loading ``settings.plugins_dir``."""
+    """Build the Starlette app. ``plugins`` defaults to loading ``settings.plugins_dir``.
+
+    ``mcp`` is closed on shutdown (its stdio children stopped), after runs are cancelled.
+    """
     if plugins is None:
         plugins = load_plugins(settings.plugins_dir)
     root_path = _normalize_root_path(settings.root_path)
@@ -123,6 +131,8 @@ def create_app(
                 if pending:
                     log.warning("%d run(s) did not stop within %ss", len(pending),
                                 SHUTDOWN_TIMEOUT_S)  # fmt: skip
+            if mcp is not None:
+                await mcp.aclose()
             await store.close()
 
     app = Starlette(
@@ -132,4 +142,5 @@ def create_app(
         lifespan=lifespan,
     )
     app.state.live_runs = deps.live_runs
+    app.state.mcp = mcp
     return app

@@ -5,20 +5,23 @@ from __future__ import annotations
 import importlib.util
 import json
 import re
+import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-import httpx
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 from loquent.settings import is_loopback_url
 
 if TYPE_CHECKING:
+    import httpx2
+
     from loquent.settings import Settings
 
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
-_VAR = re.compile(r"\$\{([^}]*)\}")
+# "${VAR}" is a reference; "$${VAR}" is an escape that yields a literal "${VAR}".
+_VAR = re.compile(r"\$(\$?)\{([^}]*)\}")
 EXTRA_HINT = 'MCP servers need the mcp extra: pip install "loquent[mcp]"'
 
 
@@ -63,12 +66,38 @@ class OAuthUser(_Model):
     client_secret: str | None = None
 
 
+def _is_httpx2_auth(obj: Any) -> bool:
+    # Only an object built from httpx2 can be an httpx2.Auth, so when the module was never
+    # imported the answer is no, and the base install never imports it here.
+    httpx2 = sys.modules.get("httpx2")
+    return httpx2 is not None and isinstance(obj, httpx2.Auth)
+
+
+def _is_httpx_auth(obj: Any) -> bool:
+    httpx = sys.modules.get("httpx")
+    return httpx is not None and isinstance(obj, httpx.Auth)
+
+
+_HTTPX_HINT = (
+    "custom auth must be an httpx2.Auth (the MCP SDK's HTTP client), not an httpx.Auth: "
+    "subclass httpx2.Auth instead; its auth_flow API is the same"
+)
+
+
 class CustomAuth:
-    """Wraps the developer's own ``httpx.Auth``. Python only: it cannot appear in the file."""
+    """Wraps the developer's own ``httpx2.Auth``. Python only: it cannot appear in the file.
+
+    The MCP SDK talks HTTP through ``httpx2``, a separate package from ``httpx``, so the object
+    must subclass ``httpx2.Auth`` (its ``auth_flow`` API matches ``httpx.Auth``). It becomes
+    the ``auth`` of the SDK's ``httpx2.AsyncClient`` for that server, so it sees every MCP
+    request. ``MCPServer(auth=MyAuth())`` wraps a bare ``httpx2.Auth`` in this for you.
+    """
 
     type = "custom"
 
-    def __init__(self, auth: httpx.Auth) -> None:
+    def __init__(self, auth: httpx2.Auth) -> None:
+        if not _is_httpx2_auth(auth):
+            raise TypeError(_HTTPX_HINT)
         self.auth = auth
 
     def __repr__(self) -> str:
@@ -102,6 +131,10 @@ class MCPServer(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _pick_auth(cls, data: Any) -> Any:
+        if isinstance(data, dict) and _is_httpx2_auth(data.get("auth")):
+            data = {**data, "auth": CustomAuth(data["auth"])}
+        elif isinstance(data, dict) and _is_httpx_auth(data.get("auth")):
+            raise ValueError(_HTTPX_HINT)
         # Auth models are a union keyed by "type" and "for"; pick the member by hand so the
         # error for a bad key names that member instead of listing every union branch.
         if isinstance(data, dict) and isinstance(data.get("auth"), dict):
@@ -157,7 +190,11 @@ def _expand(value: Any, environ: Mapping[str, str], name: str) -> Any:
     if isinstance(value, str):
 
         def sub(m: re.Match[str]) -> str:
-            var = m.group(1)
+            escaped, var = m.group(1), m.group(2)
+            if escaped:
+                return "${" + var + "}"
+            if not var.strip():
+                raise MCPConfigError(f"mcp server {name!r}: empty environment variable reference")
             if var not in environ:
                 raise MCPConfigError(f"mcp server {name!r}: environment variable {var} is not set")
             return environ[var]
@@ -186,8 +223,17 @@ def _resolve_entry(name: str, raw: Any, environ: Mapping[str, str]) -> dict[str,
 
 def load_mcp_config(path: Path, environ: Mapping[str, str]) -> list[MCPServer]:
     """Read a ``{"mcpServers": {...}}`` file, resolving ``${VAR}`` references."""
+
+    def unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+        out: dict[str, Any] = {}
+        for key, value in pairs:
+            if key in out:
+                raise MCPConfigError(f"MCP config {str(path)!r}: duplicate key {key!r}")
+            out[key] = value
+        return out
+
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8"))
+        data = json.loads(Path(path).read_text(encoding="utf-8"), object_pairs_hook=unique)
     except OSError as e:
         raise MCPConfigError(f"cannot read MCP config {str(path)!r}: {e.strerror or e}") from e
     except json.JSONDecodeError as e:

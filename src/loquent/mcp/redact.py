@@ -1,0 +1,116 @@
+"""Keep MCP secrets out of error text and logs.
+
+One ``Redactor`` per ``MCPManager`` knows the configured secret values (header values,
+``client_secret``, stdio env values) and every OAuth token the manager has seen. Its
+``redact`` replaces them, plus anything shaped like a bearer/basic credential or a
+``token=...`` pair, with ``***``. It is applied to every error ``ToolOutcome.text`` and every
+log line Loquent writes about MCP.
+
+The SDK and its HTTP client log on their own (an OAuth error body, an exception repr), so
+``install_log_filter`` also puts a filter on their loggers that runs every live redactor
+over each record before any handler sees it.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import weakref
+from collections.abc import Iterable
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from loquent.mcp.config import MCPServer
+
+MASK = "***"
+# Shorter values are too likely to be ordinary words to mask everywhere.
+MIN_SECRET_LEN = 4
+
+_AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]+")
+_TOKEN_PAIR = re.compile(
+    r"(?i)([\"']?\b(?:access_token|refresh_token|id_token|client_secret|api[_-]?key|token|"
+    r"password)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,;}]+"
+)
+
+_live: weakref.WeakSet[Redactor] = weakref.WeakSet()
+
+
+class Redactor:
+    def __init__(self, secrets: Iterable[str] = ()) -> None:
+        self._secrets: set[str] = set()
+        for s in secrets:
+            self.add(s)
+        _live.add(self)
+
+    def __repr__(self) -> str:
+        return f"Redactor({len(self._secrets)} secrets)"
+
+    def add(self, value: str | None) -> None:
+        if value and len(value) >= MIN_SECRET_LEN:
+            self._secrets.add(value)
+
+    def redact(self, text: str) -> str:
+        for s in sorted(self._secrets, key=len, reverse=True):
+            if s in text:
+                text = text.replace(s, MASK)
+        text = _AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)
+        return _TOKEN_PAIR.sub(lambda m: f"{m.group(1)}{MASK}", text)
+
+
+def server_secrets(server: MCPServer) -> list[str]:
+    """Every configured value of ``server`` that must never be shown."""
+    import base64
+
+    from loquent.mcp.config import OAuthApp, OAuthUser
+
+    out: list[str] = []
+    for value in server.headers.values():
+        out.append(value)
+        scheme, _, cred = value.partition(" ")
+        if cred and scheme.lower() in ("bearer", "basic", "token"):
+            out.append(cred.strip())
+    out.extend(server.env.values())
+    auth = server.auth
+    if isinstance(auth, OAuthApp | OAuthUser) and auth.client_secret:
+        out.append(auth.client_secret)
+        if auth.client_id:
+            pair = f"{auth.client_id}:{auth.client_secret}".encode()
+            out.append(base64.b64encode(pair).decode())
+    return out
+
+
+def redact_all(text: str) -> str:
+    for r in list(_live):
+        text = r.redact(text)
+    return text
+
+
+class _Filter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        if not _live:
+            return True
+        try:
+            message = record.getMessage()
+        except Exception:  # noqa: BLE001  (a broken record is the handler's problem)
+            return True
+        record.msg, record.args = redact_all(message), None
+        if record.exc_info:
+            text = record.exc_text or logging.Formatter().formatException(record.exc_info)
+            record.exc_info, record.exc_text = None, redact_all(text)
+        elif record.exc_text:
+            record.exc_text = redact_all(record.exc_text)
+        return True
+
+
+_FILTER = _Filter()
+_PREFIXES = ("mcp", "httpx2", "httpcore", "loquent.mcp")
+
+
+def install_log_filter() -> None:
+    """Attach the redacting filter to every logger the SDK and its HTTP client have created."""
+    manager = logging.Logger.manager
+    names = [n for n in list(manager.loggerDict) if n.split(".")[0] in _PREFIXES[:3]]
+    for name in [*names, *_PREFIXES]:
+        logger = logging.getLogger(name)
+        if _FILTER not in logger.filters:
+            logger.addFilter(_FILTER)
