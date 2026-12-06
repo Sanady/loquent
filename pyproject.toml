@@ -60,6 +60,10 @@ loquent = "loquent.cli:main"
 mongo = [
     "pymongo>=4.18.3",
 ]
+mcp = [
+    "mcp>=2.3,<3",
+    "cryptography>=46",
+]
 
 [dependency-groups]
 dev = [
@@ -68,6 +72,8 @@ dev = [
     "ruff",
     "fastapi",
     "pymongo>=4.18.3",
+    "mcp>=2.3,<3",
+    "cryptography>=46",
 ]
 
 [build-system]

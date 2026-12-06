@@ -978,6 +978,9 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]` (see [Locking brand tokens](#locking-brand-tokens)). |
 | `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). |
 | `plugins_dir` | `LOQUENT_PLUGINS_DIR` | `--plugins-dir` | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. Widget tool names and descriptions in `.tools.json` are sent to the model as written, so treat plugin files as trusted code. See [Plugins](#plugins). |
+| `mcp_config` | `LOQUENT_MCP_CONFIG` | `--mcp PATH` | unset | JSON file of MCP servers (the `mcpServers` shape). Needs the `loquent[mcp]` extra (`pip install "loquent[mcp]"`). |
+| `public_url` | `LOQUENT_PUBLIC_URL` |  | unset | Public base URL without a trailing slash, such as `https://chat.example.com`; `https` only (`http` for loopback). Required for per-user MCP OAuth servers. |
+| `max_tool_steps` | `LOQUENT_MAX_TOOL_STEPS` |  | `10` | Most MCP tool calls in one run, from 1 to 50. |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
 | `widgets` | `LOQUENT_WIDGETS` | `--no-widgets` | `true` | Offer the widget tools to the agent. Turn off for backends that reject tools. |
 | `model` | `LOQUENT_MODEL` | `--model` | unset | With a URL target: the model name, which selects the OpenAI-compatible adapter. |

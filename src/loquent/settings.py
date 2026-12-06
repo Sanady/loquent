@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import ipaddress
 import secrets
 from pathlib import Path
 from typing import Literal
+from urllib.parse import urlsplit
 
 from pydantic import Field, PrivateAttr, SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -37,6 +39,18 @@ COLOR_TOKENS = (
     "danger",
     "scrim",
 )
+
+
+def is_loopback_url(url: str) -> bool:
+    """True when the URL's host is ``localhost`` or a loopback IP address."""
+    host = (urlsplit(url).hostname or "").lower()
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return False
+    return (getattr(ip, "ipv4_mapped", None) or ip).is_loopback
 
 
 class Settings(BaseSettings):
@@ -95,6 +109,12 @@ class Settings(BaseSettings):
     # developer UI plugins: .js/.mjs files served at /plugins/<file>, read at startup
     plugins_dir: Path | None = None
 
+    # MCP servers
+    mcp_config: Path | None = None
+    # Public base URL (no trailing slash): the OAuth redirect and client metadata are built from it.
+    public_url: str | None = None
+    max_tool_steps: int = Field(default=10, ge=1, le=50)
+
     # agent
     widgets: bool = True  # advertise the widget tools to the agent
     forward_headers: list[str] = []
@@ -102,6 +122,22 @@ class Settings(BaseSettings):
     api_key: SecretStr | None = None
 
     _random_key: str | None = PrivateAttr(default=None)
+
+    @field_validator("public_url")
+    @classmethod
+    def _public_url_shape(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        parts = urlsplit(v)
+        if parts.scheme not in ("http", "https") or not parts.hostname:
+            raise ValueError(
+                "public_url must be an absolute https URL, like https://chat.example.com"
+            )
+        if parts.scheme == "http" and not is_loopback_url(v):
+            raise ValueError("public_url must use https (http is allowed only for loopback)")
+        if v.endswith("/") or parts.query or parts.fragment:
+            raise ValueError("public_url must have no trailing slash, query or fragment")
+        return v
 
     @field_validator("themes")
     @classmethod

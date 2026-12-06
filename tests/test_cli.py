@@ -275,3 +275,12 @@ def test_cli_bad_plugins_dir_is_a_usage_error(tmp_path, capsys):
     )
     assert rc == 2
     assert "nope" in capsys.readouterr().err
+
+
+def test_serve_mcp_flag_sets_setting(tmp_path, captured):
+    mcp = tmp_path / "mcp.json"
+    assert cli.main(["serve", "http://x/v1", "--mcp", str(mcp)]) == 0
+    assert captured["kw"]["mcp_config"] == mcp
+    captured.clear()
+    assert cli.main(["serve", "http://x/v1"]) == 0
+    assert "mcp_config" not in captured["kw"]

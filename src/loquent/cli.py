@@ -82,6 +82,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         ("auth", "auth"),
         ("root_path", "root_path"),
         ("plugins_dir", "plugins_dir"),
+        ("mcp", "mcp_config"),
     ):
         value = getattr(args, flag)
         if value is not None:
@@ -155,6 +156,12 @@ def _parser() -> argparse.ArgumentParser:
         "--plugins-dir",
         metavar="PATH",
         help="folder of UI plugins (.js/.mjs, with optional .css and .tools.json), served publicly",
+    )
+    s.add_argument(
+        "--mcp",
+        metavar="PATH",
+        type=Path,
+        help="JSON file of MCP servers (the mcpServers shape); needs the loquent[mcp] extra",
     )
     s.add_argument(
         "--no-widgets",

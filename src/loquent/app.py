@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import AsyncIterator
+import os
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -17,7 +18,14 @@ from loquent.auth import (
     check_bind_safety,
     check_secret_key,
 )
+from loquent.context import PublicUser
 from loquent.files import FileStore, LocalFileStore
+from loquent.mcp.config import (
+    MCPServer,
+    load_mcp_config,
+    require_mcp_extra,
+    validate_mcp,
+)
 from loquent.plugins import load_plugins
 from loquent.server.app import create_app
 from loquent.server.deps import RateLimiter
@@ -80,6 +88,8 @@ class App:
         file_store: FileStore | None = None,
         authenticator: Authenticator | None = None,
         rate_limiter: RateLimiter | None = None,
+        mcp_servers: list[MCPServer] | None = None,
+        tool_limiter: Callable[[PublicUser | None, str, str], Awaitable[bool]] | None = None,
         **overrides: Any,
     ) -> None:
         if settings is None:
@@ -105,6 +115,25 @@ class App:
                 NoAuth(allow_remote=settings.insecure_no_auth)
                 if settings.auth == "none"
                 else PasswordAuth(SessionManager(settings.effective_secret()))
+            )
+        self.tool_limiter = tool_limiter
+        servers = list(mcp_servers or [])
+        if settings.mcp_config is not None:
+            servers = [*load_mcp_config(settings.mcp_config, os.environ), *servers]
+        self.mcp_servers: list[MCPServer] = servers
+        if servers:
+            require_mcp_extra()
+            validate_mcp(
+                servers,
+                settings,
+                auth_kind=(
+                    "none"
+                    if isinstance(authenticator, NoAuth)
+                    else "password"
+                    if isinstance(authenticator, PasswordAuth)
+                    else "custom"
+                ),
+                insecure_no_auth=settings.insecure_no_auth,
             )
         self._store = _LifecycleStore(store)
         self._app = create_app(
