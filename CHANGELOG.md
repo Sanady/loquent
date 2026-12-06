@@ -1,5 +1,18 @@
 # Changelog
 
+## [0.2.0](https://github.com/Sanady/loquent/compare/v0.1.0...v0.2.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* **ui:** professional redesign with four themes ([#6](https://github.com/Sanady/loquent/issues/6))
+
+### Features
+
+* appearance panel with personal CSS ([#10](https://github.com/Sanady/loquent/issues/10)) ([60c4818](https://github.com/Sanady/loquent/commit/60c48181dd5708174c39f8173247c31dd2f29f45))
+* UI plugins, theming guides and bundle budget ([#11](https://github.com/Sanady/loquent/issues/11)) ([a59e8f5](https://github.com/Sanady/loquent/commit/a59e8f563fa702389e3b409e2dd41d70c246b1f6))
+* **ui:** professional redesign with four themes ([#6](https://github.com/Sanady/loquent/issues/6)) ([95d5507](https://github.com/Sanady/loquent/commit/95d5507229b521de95657419968331664e6b4eda))
+
 ## 0.1.0 (2026-11-21)
 
 
