@@ -36,6 +36,9 @@ CREATE TABLE IF NOT EXISTS files (
     content_type TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS user_prefs (
     user_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mcp_secrets (
+    owner TEXT NOT NULL, server TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+    expires_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (owner, server, kind));
 """
 
 
@@ -155,6 +158,56 @@ class SqliteStore:
             "updated_at=excluded.updated_at",
             (user_id, json.dumps(prefs), _iso(_now())),
         )
+
+    # mcp secrets
+    @staticmethod
+    def _live(expires_at: str | None) -> bool:
+        return expires_at is None or _dt(expires_at) > _now()
+
+    async def get_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
+        r = await self._one(
+            "SELECT value, expires_at FROM mcp_secrets WHERE owner=? AND server=? AND kind=?",
+            (owner, server, kind),
+        )
+        return r["value"] if r and self._live(r["expires_at"]) else None
+
+    async def set_mcp_secret(
+        self, owner: str, server: str, kind: str, value: str, *, expires_at: datetime | None = None
+    ) -> None:
+        await self._write(
+            "INSERT INTO mcp_secrets (owner, server, kind, value, expires_at, updated_at) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(owner, server, kind) DO UPDATE SET "
+            "value=excluded.value, expires_at=excluded.expires_at, "
+            "updated_at=excluded.updated_at",
+            (owner, server, kind, value, _iso(expires_at) if expires_at else None,
+             _iso(_now())),
+        )  # fmt: skip
+
+    async def delete_mcp_secret(self, owner: str, server: str, kind: str) -> None:
+        await self._write(
+            "DELETE FROM mcp_secrets WHERE owner=? AND server=? AND kind=?",
+            (owner, server, kind),
+        )
+
+    async def pop_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
+        """Atomically delete and return a live value; at most one caller ever gets it."""
+        async with (
+            self._lock,
+            self.db.execute(
+                "DELETE FROM mcp_secrets WHERE owner=? AND server=? AND kind=? "
+                "RETURNING value, expires_at",
+                (owner, server, kind),
+            ) as cur,
+        ):
+            r = await cur.fetchone()
+        return r["value"] if r and self._live(r["expires_at"]) else None
+
+    async def list_mcp_secret_servers(self, owner: str, kind: str) -> list[str]:
+        rows = await self._all(
+            "SELECT server, expires_at FROM mcp_secrets WHERE owner=? AND kind=? ORDER BY server",
+            (owner, kind),
+        )
+        return [r["server"] for r in rows if self._live(r["expires_at"])]
 
     # threads
     async def create_thread(self, owner_id: str, title: str) -> Thread:

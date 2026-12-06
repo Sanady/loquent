@@ -254,3 +254,56 @@ async def test_user_prefs_isolated_between_users(store: Store):
     await store.set_user_prefs("u2", {"theme": "light"})
     assert await store.get_user_prefs("u1") == {"theme": "dark"}
     assert await store.get_user_prefs("u2") == {"theme": "light"}
+
+
+# mcp secrets
+async def test_mcp_secret_roundtrip(store: Store):
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") is None
+    await store.set_mcp_secret("user:1", "gh", "tokens", "blob1")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") == "blob1"
+    await store.set_mcp_secret("user:1", "gh", "tokens", "blob2")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") == "blob2"
+    await store.delete_mcp_secret("user:1", "gh", "tokens")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") is None
+    await store.delete_mcp_secret("user:1", "gh", "tokens")  # idempotent
+
+
+async def test_mcp_secret_expired_is_none(store: Store):
+    past = datetime(2020, 1, 1, tzinfo=UTC)
+    future = datetime(2999, 1, 1, tzinfo=UTC)
+    await store.set_mcp_secret("app", "s", "k", "old", expires_at=past)
+    await store.set_mcp_secret("app", "t", "k", "new", expires_at=future)
+    await store.set_mcp_secret("app", "u", "k", "forever")
+    assert await store.get_mcp_secret("app", "s", "k") is None
+    assert await store.get_mcp_secret("app", "t", "k") == "new"
+    assert await store.get_mcp_secret("app", "u", "k") == "forever"
+    assert await store.pop_mcp_secret("app", "s", "k") is None
+    assert await store.list_mcp_secret_servers("app", "k") == ["t", "u"]
+
+
+async def test_mcp_secret_isolated_by_owner(store: Store):
+    await store.set_mcp_secret("user:1", "gh", "tokens", "a")
+    await store.set_mcp_secret("user:2", "gh", "tokens", "b")
+    await store.set_mcp_secret("app", "gh", "tokens", "c")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") == "a"
+    assert await store.get_mcp_secret("user:2", "gh", "tokens") == "b"
+    assert await store.get_mcp_secret("app", "gh", "tokens") == "c"
+    await store.delete_mcp_secret("user:1", "gh", "tokens")
+    assert await store.get_mcp_secret("user:2", "gh", "tokens") == "b"
+
+
+async def test_list_mcp_secret_servers(store: Store):
+    await store.set_mcp_secret("user:1", "b", "tokens", "x")
+    await store.set_mcp_secret("user:1", "a", "tokens", "x")
+    await store.set_mcp_secret("user:1", "c", "client", "x")
+    await store.set_mcp_secret("user:2", "z", "tokens", "x")
+    assert await store.list_mcp_secret_servers("user:1", "tokens") == ["a", "b"]
+    assert await store.list_mcp_secret_servers("user:1", "client") == ["c"]
+    assert await store.list_mcp_secret_servers("nobody", "tokens") == []
+
+
+async def test_pop_mcp_secret_is_single_use_under_concurrency(store: Store):
+    await store.set_mcp_secret("state", "", "state:x", "v")
+    got = await asyncio.gather(*[store.pop_mcp_secret("state", "", "state:x") for _ in range(20)])
+    assert got.count("v") == 1 and got.count(None) == 19
+    assert await store.get_mcp_secret("state", "", "state:x") is None
