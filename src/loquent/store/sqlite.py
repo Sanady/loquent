@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import aiosqlite
@@ -40,6 +41,10 @@ CREATE TABLE IF NOT EXISTS mcp_secrets (
     owner TEXT NOT NULL, server TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
     expires_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (owner, server, kind));
 """
+
+
+def _HAS_RETURNING() -> bool:
+    return sqlite3.sqlite_version_info >= (3, 35)
 
 
 def _now() -> datetime:
@@ -101,6 +106,7 @@ class SqliteStore:
         ]
         if "ord" not in cols:
             await self._db.execute("ALTER TABLE threads ADD COLUMN ord INTEGER NOT NULL DEFAULT 0")
+        await self._purge_mcp_secrets()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -174,6 +180,10 @@ class SqliteStore:
     async def set_mcp_secret(
         self, owner: str, server: str, kind: str, value: str, *, expires_at: datetime | None = None
     ) -> None:
+        if expires_at is not None and expires_at.tzinfo is None:
+            raise ValueError("expires_at must be timezone-aware")
+        if expires_at is not None:
+            await self._purge_mcp_secrets()
         await self._write(
             "INSERT INTO mcp_secrets (owner, server, kind, value, expires_at, updated_at) "
             "VALUES (?,?,?,?,?,?) ON CONFLICT(owner, server, kind) DO UPDATE SET "
@@ -183,6 +193,12 @@ class SqliteStore:
              _iso(_now())),
         )  # fmt: skip
 
+    async def _purge_mcp_secrets(self) -> None:
+        await self._write(
+            "DELETE FROM mcp_secrets WHERE expires_at IS NOT NULL AND expires_at < ?",
+            (_iso(_now()),),
+        )
+
     async def delete_mcp_secret(self, owner: str, server: str, kind: str) -> None:
         await self._write(
             "DELETE FROM mcp_secrets WHERE owner=? AND server=? AND kind=?",
@@ -191,15 +207,23 @@ class SqliteStore:
 
     async def pop_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
         """Atomically delete and return a live value; at most one caller ever gets it."""
-        async with (
-            self._lock,
-            self.db.execute(
-                "DELETE FROM mcp_secrets WHERE owner=? AND server=? AND kind=? "
-                "RETURNING value, expires_at",
-                (owner, server, kind),
-            ) as cur,
-        ):
-            r = await cur.fetchone()
+        args = (owner, server, kind)
+        where = "WHERE owner=? AND server=? AND kind=?"
+        async with self._lock:
+            if _HAS_RETURNING():
+                async with self.db.execute(
+                    f"DELETE FROM mcp_secrets {where} RETURNING value, expires_at", args
+                ) as cur:
+                    r = await cur.fetchone()
+            else:  # SQLite < 3.35 has no RETURNING
+                await self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    r = await self._one(f"SELECT value, expires_at FROM mcp_secrets {where}", args)
+                    await self.db.execute(f"DELETE FROM mcp_secrets {where}", args)
+                    await self.db.execute("COMMIT")
+                except BaseException:
+                    await self.db.execute("ROLLBACK")
+                    raise
         return r["value"] if r and self._live(r["expires_at"]) else None
 
     async def list_mcp_secret_servers(self, owner: str, kind: str) -> list[str]:

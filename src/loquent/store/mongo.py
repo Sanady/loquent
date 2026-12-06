@@ -144,6 +144,8 @@ class MongoStore:
     ) -> None:
         doc = {"_id": self._sid(owner, server, kind), "owner": owner, "server": server,
                "kind": kind, "value": value, "updated_at": _now()}  # fmt: skip
+        if expires_at is not None and expires_at.tzinfo is None:
+            raise ValueError("expires_at must be timezone-aware")
         if expires_at is not None:  # absent (not None) so the TTL index ignores the row
             doc["expires_at"] = _ms(expires_at)
         await self._db.mcp_secrets.replace_one({"_id": doc["_id"]}, doc, upsert=True)

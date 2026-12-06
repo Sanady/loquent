@@ -307,3 +307,17 @@ async def test_pop_mcp_secret_is_single_use_under_concurrency(store: Store):
     got = await asyncio.gather(*[store.pop_mcp_secret("state", "", "state:x") for _ in range(20)])
     assert got.count("v") == 1 and got.count(None) == 19
     assert await store.get_mcp_secret("state", "", "state:x") is None
+
+
+async def test_mcp_secret_naive_expires_at_rejected(store: Store):
+    with pytest.raises(ValueError):
+        await store.set_mcp_secret("a", "b", "c", "v", expires_at=datetime(2999, 1, 1))
+
+
+async def test_pop_mcp_secret_single_use_without_returning(store: Store, monkeypatch):
+    import loquent.store.sqlite as sq
+
+    monkeypatch.setattr(sq, "_HAS_RETURNING", lambda: False)
+    await store.set_mcp_secret("state", "", "state:y", "v")
+    got = await asyncio.gather(*[store.pop_mcp_secret("state", "", "state:y") for _ in range(20)])
+    assert got.count("v") == 1 and got.count(None) == 19
