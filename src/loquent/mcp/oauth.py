@@ -14,15 +14,19 @@ Imported only once MCP servers are configured (it uses the SDK's discovery helpe
   Only the token endpoint's ``invalid_grant`` (or ``invalid_client`` for a registration it
   dropped) breaks a connection; any other refusal is temporary and tried again later.
 - **Discovered URLs are untrusted** (the MCP server supplies them): see ``check_url`` and
-  ``UserOAuth._send`` for the scheme, host, size, time and redirect limits. A sign-in page on
-  another origin than the issuer is refused unless ``iss`` can expose a mix-up, or the
-  developer vouches for the issuer with ``auth.issuer``.
-- **A known race.** The lock around refresh and disconnect is per process. If replica A
+  ``UserOAuth._send`` for the scheme, host, size, time and redirect limits.
+- **The authorization server must be verifiable.** A hostile MCP server can name an
+  authorization server whose sign-in page passes the user on to an honest one, and collect the
+  code at its own token endpoint. Nothing in its metadata shows this. So either the server
+  supports ``iss`` (RFC 9207), and the callback must carry the right one, or the developer
+  names the server to trust in ``auth.issuer``. Otherwise nobody can connect.
+- **A known race.** The lock around storing and deleting tokens is per process. If replica A
   disconnects in the moment between replica B's last look at the row and its write of
   refreshed tokens, B's write brings the row back, and the user has to disconnect again.
   Those tokens belong to the same user and server, so nobody else gains access.
-- **Error messages are Loquent's own.** Nothing from a response body or an authorization
-  response is ever put in an exception or a log line.
+- **Error messages are Loquent's own.** Nothing from a token, registration or authorization
+  response is put in an exception or a log line, except a standard OAuth error code. One setup
+  error names the discovered issuer, JSON-escaped, so that the developer can check it.
 """
 
 from __future__ import annotations
@@ -78,6 +82,7 @@ CONNECT_TIMEOUT_S = 45.0
 REVOKE_TIMEOUT_S = 5.0
 CLOSE_TIMEOUT_S = 10.0
 REFRESH_SKEW_S = 60.0
+REFRESH_COOLDOWN_S = 30.0  # after a temporary failure
 # After a refused refresh: how long to wait for another replica to store what it got.
 RECHECK_DELAYS_S = (0.0, 0.25, 0.75, 1.5)
 
@@ -92,7 +97,7 @@ _TOKEN_ERRORS = frozenset(
 
 
 class OAuthError(Exception):
-    """Base class. Messages are safe to log: they never quote a remote party."""
+    """Base class. Messages are safe to log; see the module docstring."""
 
 
 class OAuthSetupError(OAuthError):
@@ -105,6 +110,10 @@ class OAuthUnavailable(OAuthError):
 
 class _Refused(OAuthError):
     """The token endpoint said the grant (or our registration) is no good any more."""
+
+
+class _Stale(Exception):
+    """The tokens a refresh was started for have been replaced."""
 
 
 class OAuthCallbackError(OAuthError):
@@ -244,6 +253,7 @@ class UserOAuth:
         *,
         on_change: Callable[[str, str], None] | None = None,
         on_secret: Callable[[str, str], None] | None = None,
+        clock: Callable[[], float] = time.monotonic,
     ) -> None:
         """``on_change(server, user_id)`` runs after this process connects or disconnects one.
 
@@ -259,10 +269,14 @@ class UserOAuth:
         self._redactor = redactor
         self._on_change = on_change
         self._on_secret = on_secret
+        self._clock = clock
         self._locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
         self._tasks: set[asyncio.Task[Any]] = set()
+        # Both keyed by (user, server, token generation).
+        self._refreshing: dict[tuple[str, str, str], asyncio.Task[Any]] = {}
+        self._cooldown: dict[tuple[str, str, str], tuple[float, str]] = {}
         install_access_filter()
 
     def __repr__(self) -> str:
@@ -350,8 +364,8 @@ class UserOAuth:
         # RFC 9207: an exact string comparison, before the code is sent anywhere.
         if iss is not None and iss != rec["issuer"]:
             raise fail("the response came from another issuer")
-        if iss is None and rec["iss_required"]:
-            raise fail("the response lacks the issuer the server promises to send")
+        if iss is None and (rec["iss_required"] or not server.auth.issuer):
+            raise fail("the response does not say which issuer it is from")
         if not code:
             raise fail("the authorization server reported an error")
         self._redactor.add_rotating(code)
@@ -373,12 +387,11 @@ class UserOAuth:
         # "cid" names this connection for as long as it lasts; refreshes keep it.
         base |= {"cid": pysecrets.token_urlsafe(9), "scope": rec["scope"]}
         owner = f"user:{user_id}"
+        # Tokens this replaces are not revoked: some providers answer that by ending every grant
+        # the user gave this client, including the one just made. An explicit disconnect does.
         async with self._lock(owner, server.name):
-            replaced = await self._secrets.get_tokens(owner, server.name)
-            new = await self._store(server, user_id, base, token)
+            await self._store(server, user_id, base, token)
         self._changed(server, user_id)
-        if replaced is not None:  # in the background: the user is waiting for the page
-            self._spawn(self._revoke(server, replaced, keep=new))
         return Finished(server.name, rec["return_to"])
 
     async def status(self, server: MCPServer, user_id: str) -> Status:
@@ -398,14 +411,42 @@ class UserOAuth:
 
         ``rejected`` is an access token the server just refused; it is not returned again.
         Raises ``OAuthUnavailable`` when a due refresh failed for a reason that may pass.
+
+        Callers that need the same tokens refreshed share one attempt and its result. After a
+        temporary failure there is no new attempt for ``REFRESH_COOLDOWN_S``.
         """
-        rec, status = await self._load(server, user_id)
-        if rec is None or status != "connected":
-            return None
-        if time.time() < rec["refresh_at"] and rec["access_token"] != rejected:
-            return rec
-        # In a task of its own: a cancelled caller must not lose a rotated refresh token.
-        return await asyncio.shield(self._spawn(self._refresh(server, user_id, rejected)))
+        while True:
+            rec, status = await self._load(server, user_id)
+            if rec is None or status != "connected":
+                return None
+            if time.time() < rec["refresh_at"] and rec["access_token"] != rejected:
+                return rec
+            # Per token generation: a new connection never waits for, or inherits, an old one's.
+            key = (user_id, server.name, rec["gen"])
+            failed = self._cooldown.get(key)
+            if failed is not None and self._clock() - failed[0] < REFRESH_COOLDOWN_S:
+                if self._still_valid(rec, rejected):
+                    return rec
+                raise OAuthUnavailable(failed[1])
+            task = self._refreshing.get(key)
+            if task is None:
+                # A task of its own: a cancelled caller must not lose a rotated refresh token.
+                task = self._spawn(self._refresh(server, user_id, rec["gen"], rejected))
+                self._refreshing[key] = task
+                task.add_done_callback(lambda _t, key=key: self._refreshing.pop(key, None))
+            try:
+                got = await asyncio.shield(task)
+            except _Stale:
+                continue  # refreshed or reconnected since the row was read: look again
+            if got is None or got["access_token"] != rejected:
+                return got
+            # The shared attempt was not told of the refusal: go round for the real answer.
+
+    @staticmethod
+    def _still_valid(rec: Record, rejected: str | None) -> bool:
+        return rec["access_token"] != rejected and (
+            rec["expires_at"] is None or time.time() < rec["expires_at"]
+        )
 
     async def mark_broken(self, server: MCPServer, user_id: str, rec: Record) -> None:
         log.warning("mcp server %r: a user's connection needs reconnecting", server.name)
@@ -414,7 +455,7 @@ class UserOAuth:
     async def disconnect(self, server: MCPServer, user_id: str) -> None:
         """Delete the user's tokens, then revoke them if the server offers that (best effort)."""
         owner = f"user:{user_id}"
-        async with self._lock(owner, server.name):  # not while a refresh is about to store
+        async with self._lock(owner, server.name):  # not between a refresh's check and write
             rec = await self._secrets.get_tokens(owner, server.name)
             await self._secrets.delete_tokens(owner, server.name)
             await self._secrets.delete_broken(owner, server.name)
@@ -500,56 +541,65 @@ class UserOAuth:
         return rec
 
     async def _refresh(
-        self, server: MCPServer, user_id: str, rejected: str | None
+        self, server: MCPServer, user_id: str, gen: str, rejected: str | None
     ) -> Record | None:
+        """Refresh token generation ``gen``; ``credentials`` runs at most one of these for it.
+
+        No lock is held during the request, so a connect or disconnect never waits for it; the
+        row is checked again before anything is written.
+        """
         owner = f"user:{user_id}"
-        async with self._lock(owner, server.name):
-            rec, status = await self._load(server, user_id)  # another caller may be done
-            if rec is None or status != "connected":
-                return None
-            if time.time() < rec["refresh_at"] and rec["access_token"] != rejected:
+        rec, status = await self._load(server, user_id)
+        if rec is None or status != "connected":
+            return None
+        if rec["gen"] != gen:
+            raise _Stale
+        if not rec.get("refresh_token"):
+            if self._still_valid(rec, rejected):
                 return rec
-            valid = rec["access_token"] != rejected and (
-                rec["expires_at"] is None or time.time() < rec["expires_at"]
+            await self.mark_broken(server, user_id, rec)
+            return None
+        try:
+            token = await self._token_request(
+                server,
+                rec,
+                {"grant_type": "refresh_token", "refresh_token": rec["refresh_token"]},
             )
-            if not rec.get("refresh_token"):
-                if valid:
-                    return rec
-                await self.mark_broken(server, user_id, rec)
-                return None
-            try:
-                token = await self._token_request(
-                    server,
-                    rec,
-                    {"grant_type": "refresh_token", "refresh_token": rec["refresh_token"]},
-                )
-            except _Refused:
-                # Another replica may have spent this refresh token first: look for its result.
-                for delay in RECHECK_DELAYS_S:
-                    await asyncio.sleep(delay)
-                    now, status = await self._load(server, user_id)
-                    if now is None or status != "connected":
-                        return None
-                    if now["gen"] != rec["gen"]:
-                        return now
-                await self.mark_broken(server, user_id, rec)
-                return None
-            except OAuthError as e:
-                log.warning("mcp server %r: a token refresh failed and will be tried again: %s",
-                            server.name, e)  # fmt: skip
-                if valid:
-                    return rec
-                raise OAuthUnavailable(str(e)) from None
+        except _Refused:
+            # Another replica may have spent this refresh token first: look for its result.
+            for delay in RECHECK_DELAYS_S:
+                await asyncio.sleep(delay)
+                now, status = await self._load(server, user_id)
+                if now is None or status != "connected":
+                    return None
+                if now["gen"] != gen:
+                    return now
+            await self.mark_broken(server, user_id, rec)
+            return None
+        except OAuthError as e:
+            log.warning("mcp server %r: a token refresh failed and will be tried again: %s",
+                        server.name, e)  # fmt: skip
+            self._cool_down((user_id, server.name, gen), str(e))
+            if self._still_valid(rec, rejected):
+                return rec
+            raise OAuthUnavailable(str(e)) from None
+        async with self._lock(owner, server.name):
             current = await self._secrets.get_tokens(owner, server.name)
-            if current is not None and current["gen"] == rec["gen"]:
+            if current is not None and current["gen"] == gen:
                 return await self._store(server, user_id, rec, token)
-        # Disconnected or reconnected on another replica meanwhile: that decision stands.
-        # The tokens that came too late belong to an ended connection, so they are revoked. The
-        # same connection with newer tokens was refreshed elsewhere: its grant must live on.
-        if current is None or current["cid"] != rec["cid"]:
-            late = {**rec, **token.model_dump(exclude_none=True)}
-            await self._revoke(server, late, keep=current)
+        # Disconnected, reconnected or refreshed elsewhere meanwhile: that result stands. Only
+        # after a disconnect are the late tokens revoked: see finish_connect for why not
+        # otherwise.
+        if current is None:
+            await self._revoke(server, {**rec, **token.model_dump(exclude_none=True)})
         return current
+
+    def _cool_down(self, key: tuple[str, str, str], reason: str) -> None:
+        now = self._clock()
+        self._cooldown = {
+            k: v for k, v in self._cooldown.items() if now - v[0] < REFRESH_COOLDOWN_S
+        }
+        self._cooldown[key] = (now, reason)
 
     # -- discovery and registration -----------------------------------------------------
 
@@ -578,7 +628,12 @@ class UserOAuth:
             if not check_resource_allowed(resource, str(prm.resource)):
                 raise OAuthSetupError("the server's metadata names another resource")
             resource = str(prm.resource)
-            if configured and configured not in json.loads(r.content)["authorization_servers"]:
+            # The two documents often disagree on a trailing slash. The authorization server's own
+            # metadata has the last word, and is compared exactly below.
+            listed = json.loads(r.content)["authorization_servers"]
+            if configured and configured.removesuffix("/") not in [
+                str(entry).removesuffix("/") for entry in listed
+            ]:
                 raise OAuthSetupError(
                     "the server names another authorization server than auth.issuer"
                 )
@@ -587,8 +642,6 @@ class UserOAuth:
         auth_server = str(prm.authorization_servers[0]) if prm is not None else None
         reach = self._reach(server, configured)
         meta, issuer = await self._as_metadata(server, configured or auth_server, reach)
-        if configured and issuer != configured:
-            raise OAuthSetupError("the authorization server's metadata does not match auth.issuer")
         for endpoint in (
             meta.authorization_endpoint,
             meta.token_endpoint,
@@ -597,17 +650,12 @@ class UserOAuth:
         ):
             if endpoint is not None:
                 check_url(str(endpoint), loopback=reach.loopback, private=reach.private)
-        # A mix-up attack: metadata that sends the user to an honest server to approve, but
-        # the code to its own token endpoint. ``iss`` in the callback exposes it; without that,
-        # the sign-in page has to be the issuer's own.
-        if (
-            not configured
-            and not meta.authorization_response_iss_parameter_supported
-            and _origin(str(meta.authorization_endpoint)) != _origin(issuer)
-        ):
+        if not configured and not meta.authorization_response_iss_parameter_supported:
+            quoted = json.dumps(issuer)  # as JSON: it can't break the log line, or hide a lookalike
             raise OAuthSetupError(
-                "the authorization server's sign-in page is on another origin than its issuer; "
-                "if you trust that issuer, set auth.issuer"
+                f"cannot verify the authorization server {quoted}, which this server names: it "
+                "does not support the 'iss' parameter (RFC 9207), so auth.issuer is needed. If it "
+                f'is the provider you expect, add this line to the server\'s auth: "issuer": {quoted}'
             )
         # The MCP spec: without advertised PKCE support, clients must not proceed.
         if "S256" not in (meta.code_challenge_methods_supported or []):
@@ -663,13 +711,21 @@ class UserOAuth:
                 continue
             if auth_server is None and issuers_match(str(meta.issuer), expected):
                 expected = str(meta.issuer)
+            issuer = str(json.loads(r.content)["issuer"])
+            assert isinstance(server.auth, OAuthUser)
+            if server.auth.issuer:
+                if issuer != server.auth.issuer:
+                    raise OAuthSetupError(
+                        "the authorization server's metadata does not match auth.issuer exactly"
+                    )
+                return meta, issuer
             try:
                 validate_metadata_issuer(meta, expected)  # RFC 8414 §3.3
             except OAuthFlowError:
                 raise OAuthSetupError(
                     "the authorization server's metadata names another issuer"
                 ) from None
-            return meta, str(json.loads(r.content)["issuer"])
+            return meta, issuer
         raise OAuthSetupError("no authorization server metadata was found for this server")
 
     async def _client(self, server: MCPServer, found: _Discovered) -> Record:
@@ -823,16 +879,15 @@ class UserOAuth:
         if known is not None and known["client"]["client_id"] == client_id:
             await self._secrets.delete_client(f"as:{issuer}", "")
 
-    async def _revoke(self, server: MCPServer, rec: Record, *, keep: Record | None = None) -> None:
-        """Revoke ``rec``'s tokens, best effort, except any that ``keep`` holds as well."""
-        in_use = {keep.get("refresh_token"), keep.get("access_token")} if keep else set()
+    async def _revoke(self, server: MCPServer, rec: Record) -> None:
+        """Revoke ``rec``'s tokens, best effort."""
         if not rec.get("revocation_endpoint"):
             return
         try:
             client = self._credentials_of(server, rec)
             async with asyncio.timeout(REVOKE_TIMEOUT_S):
                 for hint in ("refresh_token", "access_token"):  # RFC 7009
-                    if not rec.get(hint) or rec[hint] in in_use:
+                    if not rec.get(hint):
                         continue
                     data, headers = _client_auth(
                         client, {"token": rec[hint], "token_type_hint": hint}

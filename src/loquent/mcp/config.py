@@ -82,10 +82,11 @@ class OAuthUser(_Model):
     """OAuth authorization_code + PKCE: each chat user connects their own account.
 
     ``issuer`` names the authorization server to trust, exactly as its metadata spells it.
-    Without it, whatever the MCP server advertises is used, under stricter rules: its sign-in
-    page must share the issuer's origin (unless it supports the ``iss`` parameter) and its
-    endpoints must not be literal private addresses. Required with ``client_secret``, so that
-    a compromised MCP server cannot have the secret sent to a server of its own.
+    Without it, the one the MCP server names is used, but only if it supports the ``iss``
+    parameter (RFC 9207), which lets Loquent check whose answer it got, and has no literal
+    private address. Otherwise connecting fails with an error that gives the line to add.
+    Required with ``client_secret``, so that a compromised MCP server cannot have the secret
+    sent to a server of its own.
     """
 
     type: Literal["oauth"] = "oauth"

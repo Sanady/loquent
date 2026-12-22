@@ -87,7 +87,7 @@ async def test_connect_callback_disconnect(tmp_path):
 async def test_redirect_uri_from_public_url_not_host(tmp_path):
     spoof = {"Host": "evil.example.com", "X-Forwarded-Host": "evil.example.com"}
     async with protected(dcr=True) as (fake, gh):
-        gh = MCPServer(name="gh", url=gh.url, auth=OAuthUser())
+        gh = MCPServer(name="gh", url=gh.url, auth=OAuthUser(issuer=gh.auth.issuer))
         async with app_client(tmp_path, gh) as c:
             await sign_in(c, "ann")
             r = await c.post("/api/mcp/gh/connect", json={"return_to": "/"}, headers=spoof)
@@ -227,7 +227,7 @@ async def test_csrf_and_unknown_servers(tmp_path):
 
 async def test_connect_failures_have_generic_codes(tmp_path):
     async with protected() as (_fake, gh):
-        no_client = MCPServer(name="gh", url=gh.url, auth=OAuthUser())
+        no_client = MCPServer(name="gh", url=gh.url, auth=OAuthUser(issuer=gh.auth.issuer))
         dead = MCPServer(name="dead", url="http://127.0.0.1:1/mcp", auth=pre())
         async with app_client(tmp_path, no_client, dead) as c:
             await sign_in(c, "ann")

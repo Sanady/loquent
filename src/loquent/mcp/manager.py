@@ -354,6 +354,7 @@ class MCPManager:
                 self._redactor,
                 on_change=self._drop_user_session,
                 on_secret=self._remember_user_token,
+                clock=clock,
             )
         install_log_filter()
         _guard_stdio_env()
