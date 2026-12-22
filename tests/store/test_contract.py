@@ -292,6 +292,13 @@ async def test_mcp_secret_isolated_by_owner(store: Store):
     assert await store.get_mcp_secret("user:2", "gh", "tokens") == "b"
 
 
+async def test_mcp_secret_fields_cannot_collide(store: Store):
+    await store.set_mcp_secret("as:https://a|b", "c", "client", "1")
+    await store.set_mcp_secret("as:https://a", "b|c", "client", "2")
+    assert await store.get_mcp_secret("as:https://a|b", "c", "client") == "1"
+    assert await store.get_mcp_secret("as:https://a", "b|c", "client") == "2"
+
+
 async def test_list_mcp_secret_servers(store: Store):
     await store.set_mcp_secret("user:1", "b", "tokens", "x")
     await store.set_mcp_secret("user:1", "a", "tokens", "x")

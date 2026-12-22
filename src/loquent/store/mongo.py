@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -126,7 +127,8 @@ class MongoStore:
     # mcp secrets
     @staticmethod
     def _sid(owner: str, server: str, kind: str) -> str:
-        return f"{owner}|{server}|{kind}"
+        # JSON, not a joined string: an owner may hold any character (``as:{issuer}``).
+        return json.dumps([owner, server, kind])
 
     @staticmethod
     def _live(d: dict | None) -> bool:

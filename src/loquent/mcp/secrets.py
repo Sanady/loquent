@@ -13,6 +13,7 @@ A value that cannot be opened (rotated ``secret_key``, tampering) reads as missi
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import logging
 import os
@@ -25,6 +26,7 @@ if TYPE_CHECKING:
 log = logging.getLogger(__name__)
 _INFO = b"loquent-mcp-secrets-v1"
 _NONCE = 12
+_MAX_WARNED = 1000
 STATE_OWNER = "state"
 
 
@@ -70,7 +72,14 @@ class SecretBox:
 
 
 def _aad(owner: str, server: str, kind: str) -> bytes:
-    return f"{owner}\0{server}\0{kind}".encode()
+    """Each field prefixed with its length, so no two rows ever share associated data."""
+    fields = (f.encode() for f in (owner, server, kind))
+    return b"".join(len(f).to_bytes(4, "big") + f for f in fields)
+
+
+def _state_kind(state: str) -> str:
+    """The row is keyed by a digest, so neither the database nor its logs hold a usable state."""
+    return f"state:{hashlib.sha256(state.encode()).hexdigest()}"
 
 
 class MCPSecrets:
@@ -88,13 +97,16 @@ class MCPSecrets:
         try:
             return self._box.open(blob, aad=_aad(owner, server, kind))
         except SecretError:
-            key = (owner, server, kind)
+            category = kind.split(":")[0]  # never the state value itself
+            key = (owner, server, category)
             if key not in self._warned:
+                if len(self._warned) >= _MAX_WARNED:
+                    self._warned.clear()
                 self._warned.add(key)
                 log.warning(
                     "MCP secret unreadable (rotated secret_key or tampered); treating as missing:"
                     " owner=%s server=%s kind=%s",
-                    owner, server, kind.split(":")[0],
+                    owner, server, category,
                 )  # fmt: skip
             return None
 
@@ -116,14 +128,30 @@ class MCPSecrets:
     async def delete_tokens(self, owner: str, server: str) -> None:
         await self._store.delete_mcp_secret(owner, server, "tokens")
 
+    # Kept apart from the tokens row, naming the token generation it refers to, so a replica
+    # marking an old generation can never overwrite tokens another replica just stored.
+    async def get_broken(self, owner: str, server: str) -> str | None:
+        """The token generation marked unusable for this connection, if any."""
+        row = await self._get(owner, server, "broken")
+        return None if row is None else row.get("gen")
+
+    async def set_broken(self, owner: str, server: str, gen: str) -> None:
+        await self._set(owner, server, "broken", {"gen": gen})
+
+    async def delete_broken(self, owner: str, server: str) -> None:
+        await self._store.delete_mcp_secret(owner, server, "broken")
+
     async def get_client(self, owner: str, server: str) -> dict | None:
         return await self._get(owner, server, "client")
 
     async def set_client(self, owner: str, server: str, client: dict) -> None:
         await self._set(owner, server, "client", client)
 
+    async def delete_client(self, owner: str, server: str) -> None:
+        await self._store.delete_mcp_secret(owner, server, "client")
+
     async def put_state(self, state: str, record: dict, ttl_s: int = 600) -> None:
-        kind = f"state:{state}"
+        kind = _state_kind(state)
         await self._store.set_mcp_secret(
             STATE_OWNER, "", kind, self._box.seal(record, aad=_aad(STATE_OWNER, "", kind)),
             expires_at=datetime.now(UTC) + timedelta(seconds=ttl_s),
@@ -131,7 +159,7 @@ class MCPSecrets:
 
     async def take_state(self, state: str) -> dict | None:
         """Return the record once and delete it; concurrent callers never both get it."""
-        kind = f"state:{state}"
+        kind = _state_kind(state)
         blob = await self._store.pop_mcp_secret(STATE_OWNER, "", kind)
         return None if blob is None else self._open(blob, STATE_OWNER, "", kind)
 

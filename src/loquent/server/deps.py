@@ -6,7 +6,7 @@ import hmac
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any, TypeVar
+from typing import TYPE_CHECKING, Any, TypeVar
 
 from pydantic import BaseModel, ValidationError
 from starlette.exceptions import HTTPException
@@ -21,6 +21,9 @@ from loquent.runner import RunHandle
 from loquent.settings import Settings
 from loquent.store.base import Store
 from loquent.store.models import Run, Thread, User
+
+if TYPE_CHECKING:
+    from loquent.mcp.manager import MCPManager
 
 RateLimiter = Callable[[Request, User | None], Awaitable[bool]]
 
@@ -77,6 +80,7 @@ class Deps:
     rate_limiter: RateLimiter | None
     cookie_path: str
     plugins: PluginSet = field(default_factory=lambda: load_plugins(None))
+    mcp: MCPManager | None = None
     # In-flight runs, kept only so shutdown can cancel them. Entries leave when the task ends.
     live_runs: dict[str, RunHandle] = field(default_factory=dict)
 

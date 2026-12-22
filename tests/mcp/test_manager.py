@@ -89,7 +89,7 @@ async def test_stdio_list_and_call():
         assert tools["files__lookup"].approval == "auto"  # readOnlyHint
         out = await m.call(APP, "files__echo", {"text": "hi"})
         assert (out.text, out.is_error, out.bytes) == ("hi", False, 2)
-        assert m.is_connected(APP, "files")
+        assert await m.is_connected(APP, "files")
         assert m.server_of("files__echo").name == "files"
         assert m.server_of("nope__echo") is None
 

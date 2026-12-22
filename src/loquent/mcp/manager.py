@@ -10,8 +10,9 @@ install.
 - **stdio children** get ``{"PATH": os.environ["PATH"], **server.env}`` and nothing else.
   Their stderr goes to the ``loquent.mcp`` log at debug level. ``aclose()`` stops them.
 - **HTTP servers** use the SDK's ``httpx2`` client with the configured static headers, an app
-  ``client_credentials`` provider, or the developer's ``httpx2.Auth``. App OAuth tokens are
-  cached in memory per replica and never stored.
+  ``client_credentials`` provider, the signed-in user's own token (``loquent.mcp.oauth``), or
+  the developer's ``httpx2.Auth``. App OAuth tokens are cached in memory per replica and never
+  stored; per-user tokens are only ever read from the store.
 - **Tool lists** are cached per session for five minutes and dropped on ``list_changed``.
 - **Errors** never raise out of ``tools_for`` or ``call``: an unreachable server is skipped
   with one warning per server per minute, and a failed call is an error ``ToolOutcome``.
@@ -45,6 +46,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
+from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth
 from loquent.mcp.redact import Redactor, install_log_filter, server_secrets
 from loquent.mcp.results import ToolOutcome, error_outcome, summarize, to_outcome
 
@@ -126,7 +128,7 @@ def resolve_approval(server: MCPServer, tool_name: str, annotations: Any) -> App
 
 
 class _NotConnected(Exception):
-    """A per-user server this user has not connected (OAuth arrives in a later task)."""
+    """A per-user server this user has not connected, or has to connect again."""
 
 
 class _Unavailable(Exception):
@@ -209,9 +211,10 @@ class _MemoryTokens:
 
 
 class _Conn:
-    def __init__(self, server: MCPServer, key: tuple[str, str]) -> None:
+    def __init__(self, server: MCPServer, key: tuple[str, str], cid: str | None = None) -> None:
         self.server = server
         self.key = key
+        self.cid = cid  # per-user servers: the stored connection this session belongs to
         self.client: Client | None = None
         self.ready = asyncio.Event()
         self.closing = asyncio.Event()
@@ -277,6 +280,12 @@ class MCPManager:
         self._collided: set[str] = set()
         self._warned: dict[str, float] = {}
         self._client_info = mt.Implementation(name="loquent", version=_version())
+        # Per-user sign-in; None when no server needs it.
+        self.oauth: UserOAuth | None = None
+        if secrets is not None and any(s.per_user for s in servers):
+            self.oauth = UserOAuth(
+                servers, secrets, settings, self._redactor, on_change=self._drop_user_session
+            )
         install_log_filter()
         _guard_stdio_env()
 
@@ -291,7 +300,9 @@ class MCPManager:
         """The tools of every reachable server for ``identity``, namespaced and resolved.
 
         Servers that do not answer within ``budget_s`` are skipped (their connection keeps
-        trying in the background); failures are logged, never raised.
+        trying in the background); failures are logged, never raised. A per-user server this
+        user has not connected has no tools to list; ``connected_only=False`` only skips the
+        check up front.
         """
         servers = [
             s
@@ -299,7 +310,7 @@ class MCPManager:
             if not s.per_user
             or (
                 identity.user_id is not None
-                and (not connected_only or self.is_connected(identity, s.name))
+                and (not connected_only or await self.is_connected(identity, s.name))
             )
         ]
         if not servers:
@@ -363,18 +374,17 @@ class MCPManager:
         )
         return outcome
 
-    def is_connected(self, identity: Identity, server: str | MCPServer) -> bool:
-        """App-wide servers are always connected; a per-user one needs a live user session."""
+    async def is_connected(self, identity: Identity, server: str | MCPServer) -> bool:
+        """App-wide servers are always connected; for a per-user one the stored tokens decide."""
         server = server if isinstance(server, str) else server.name
         s = self._servers.get(server)
         if s is None:
             return False
         if not s.per_user:
             return True
-        if identity.user_id is None:
+        if identity.user_id is None or self.oauth is None:
             return False
-        conn = self._conns.get((server, f"user:{identity.user_id}"))
-        return conn is not None and conn.ready.is_set() and conn.error is None and conn.alive
+        return await self.oauth.status(s, identity.user_id) == "connected"
 
     def server_of(self, exposed: str) -> MCPServer | None:
         target = self._resolve(exposed)
@@ -397,6 +407,8 @@ class MCPManager:
                 task.cancel()
             if pending:
                 await asyncio.wait(pending, timeout=CLOSE_TIMEOUT_S)
+        if self.oauth is not None:
+            await self.oauth.aclose()
 
     # -- listing ------------------------------------------------------------------------
 
@@ -538,6 +550,8 @@ class MCPManager:
                 # Not retried here: the server may have run the tool before the connection
                 # broke. The next call opens a fresh session.
                 self._retire(conn)
+            if server.per_user:
+                await self._connection_id(server, identity)  # the token may be what failed
             raise
         return self._outcome(server, result)
 
@@ -568,14 +582,37 @@ class MCPManager:
             return server.name, f"user:{identity.user_id}"
         return server.name, "app"
 
+    def _drop_user_session(self, server: str, user_id: str) -> None:
+        conn = self._conns.get((server, f"user:{user_id}"))
+        if conn is not None:
+            self._retire(conn)
+
+    async def _connection_id(self, server: MCPServer, identity: Identity) -> str:
+        """The id of the user's stored connection, its token refreshed if due.
+
+        Raises ``_NotConnected`` (and drops the session) when the user has to connect.
+        """
+        if self.oauth is None or identity.user_id is None:
+            raise _NotConnected(server.name)
+        try:
+            rec = await self.oauth.credentials(server, identity.user_id)
+        except OAuthUnavailable as exc:
+            raise _Unavailable(str(exc)) from None
+        if rec is None:
+            self._drop_user_session(server.name, identity.user_id)
+            raise _NotConnected(server.name)
+        return rec["cid"]
+
     async def _connect(self, server: MCPServer, identity: Identity) -> _Conn:
         key = self._session_key(server, identity)
+        cid = await self._connection_id(server, identity) if server.per_user else None
         conn = self._conns.get(key)
-        if conn is not None and conn.ready.is_set() and not conn.alive:
+        # Another cid: the user reconnected, maybe as someone else, here or on another replica.
+        if conn is not None and (conn.cid != cid or (conn.ready.is_set() and not conn.alive)):
             self._retire(conn)
             conn = None
         if conn is None:
-            conn = _Conn(server, key)
+            conn = _Conn(server, key, cid)
             self._conns[key] = conn
             task = asyncio.create_task(self._run(conn, identity), name=f"mcp:{server.name}")
             conn.task = task
@@ -615,7 +652,7 @@ class MCPManager:
                     assert server.url is not None
                     http = httpx2.AsyncClient(
                         headers=dict(server.headers),
-                        auth=self._http_auth(server, identity),
+                        auth=self._http_auth(server, identity, conn.cid),
                         timeout=httpx2.Timeout(30.0, read=300.0),
                     )
                     await stack.enter_async_context(http)
@@ -690,12 +727,16 @@ class MCPManager:
             await anyio.sleep(backoff)
             backoff = min(backoff * 2, LISTEN_BACKOFF_MAX_S)
 
-    def _http_auth(self, server: MCPServer, identity: Identity) -> httpx2.Auth | None:
+    def _http_auth(
+        self, server: MCPServer, identity: Identity, cid: str | None
+    ) -> httpx2.Auth | None:
         auth = server.auth
         if isinstance(auth, CustomAuth):
             return auth.auth
         if isinstance(auth, OAuthUser):
-            raise _NotConnected(server.name)
+            if self.oauth is None or identity.user_id is None or cid is None:
+                raise _NotConnected(server.name)
+            return UserTokenAuth(self.oauth, server, identity.user_id, cid)
         if isinstance(auth, OAuthApp):
             provider = self._oauth.get(server.name)
             if provider is None:

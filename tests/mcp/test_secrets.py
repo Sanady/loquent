@@ -4,8 +4,9 @@ import logging
 
 import pytest
 
+import loquent.mcp.secrets as secrets_mod
 import loquent.store.sqlite as sqlite_mod
-from loquent.mcp.secrets import MCPSecrets, SecretBox, SecretError
+from loquent.mcp.secrets import MCPSecrets, SecretBox, SecretError, _aad, _state_kind
 from loquent.store.sqlite import SqliteStore
 
 TOKEN = "example-token"
@@ -144,4 +145,29 @@ async def test_expired_rows_purged(store):
     await sec.put_state("old", {"v": 1}, ttl_s=-5)
     await sec.put_state("new", {"v": 1})
     rows = await (await store.db.execute("SELECT kind FROM mcp_secrets")).fetchall()
-    assert [r["kind"] for r in rows] == ["state:new"]
+    assert [r["kind"] for r in rows] == [_state_kind("new")]
+    assert "new" not in rows[0]["kind"]
+
+
+def test_aad_fields_are_unambiguous():
+    assert _aad("a\0b", "c", "k") != _aad("a", "b\0c", "k")
+    assert _aad("a", "", "k") != _aad("", "a", "k")
+
+
+async def test_unreadable_state_warns_once_without_the_state_value(store, caplog):
+    sec = MCPSecrets(store, SecretBox("k2"))
+    with caplog.at_level(logging.WARNING):
+        for i in range(5):
+            await MCPSecrets(store, SecretBox("k1")).put_state(f"STATE-{i}", {"v": 1})
+            assert await sec.take_state(f"STATE-{i}") is None
+    assert len(caplog.records) == 1
+    assert "STATE-" not in caplog.text and "STATE-" not in repr(sec._warned)
+
+
+async def test_warned_keys_are_bounded(store, monkeypatch):
+    monkeypatch.setattr(secrets_mod, "_MAX_WARNED", 5)
+    sec = MCPSecrets(store, SecretBox("k2"))
+    for i in range(12):
+        await MCPSecrets(store, SecretBox("k1")).set_tokens(f"user:{i}", "gh", {"t": 1})
+        assert await sec.get_tokens(f"user:{i}", "gh") is None
+        assert len(sec._warned) <= 5

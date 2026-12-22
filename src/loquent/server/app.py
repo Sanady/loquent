@@ -25,6 +25,7 @@ from loquent.store.base import Store
 from . import (
     routes_auth,
     routes_files,
+    routes_mcp,
     routes_meta,
     routes_prefs,
     routes_runs,
@@ -86,6 +87,7 @@ def create_app(
         rate_limiter=rate_limiter,
         cookie_path=root_path or "/",
         plugins=plugins,
+        mcp=mcp,
     )
 
     routes: list[BaseRoute] = [
@@ -94,6 +96,7 @@ def create_app(
         *routes_threads.routes(deps),
         *routes_runs.routes(deps),
         *routes_prefs.routes(deps),
+        *routes_mcp.routes(deps),
     ]
     if file_store is not None:
         routes.extend(routes_files.routes(deps))  # without a store: 404 not_found

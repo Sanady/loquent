@@ -16,8 +16,11 @@ from __future__ import annotations
 import logging
 import re
 import weakref
+from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
+
+from loquent.mcp.config import CALLBACK_PATH
 
 if TYPE_CHECKING:
     from loquent.mcp.config import MCPServer
@@ -25,6 +28,8 @@ if TYPE_CHECKING:
 MASK = "***"
 # Shorter values are too likely to be ordinary words to mask everywhere.
 MIN_SECRET_LEN = 4
+# Per-user OAuth values come and go, so only the most recently used ones are remembered.
+MAX_ROTATING = 1024
 
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]+")
 _TOKEN_PAIR = re.compile(
@@ -38,6 +43,7 @@ _live: weakref.WeakSet[Redactor] = weakref.WeakSet()
 class Redactor:
     def __init__(self, secrets: Iterable[str] = ()) -> None:
         self._secrets: set[str] = set()
+        self._rotating: OrderedDict[str, None] = OrderedDict()
         for s in secrets:
             self.add(s)
         _live.add(self)
@@ -49,8 +55,16 @@ class Redactor:
         if value and len(value) >= MIN_SECRET_LEN:
             self._secrets.add(value)
 
+    def add_rotating(self, value: str | None) -> None:
+        """Like ``add``, for short-lived values (user tokens, codes): bounded, oldest out."""
+        if value and len(value) >= MIN_SECRET_LEN:
+            self._rotating[value] = None
+            self._rotating.move_to_end(value)
+            while len(self._rotating) > MAX_ROTATING:
+                self._rotating.popitem(last=False)
+
     def redact(self, text: str) -> str:
-        for s in sorted(self._secrets, key=len, reverse=True):
+        for s in sorted({*self._secrets, *self._rotating}, key=len, reverse=True):
             if s in text:
                 text = text.replace(s, MASK)
         text = _AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)
@@ -102,8 +116,29 @@ class _Filter(logging.Filter):
         return True
 
 
+class _AccessFilter(logging.Filter):
+    """Drop the OAuth callback's query (``code``, ``state``) from uvicorn's access log."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                f"{a.partition('?')[0]}?{MASK}"
+                if isinstance(a, str) and f"{CALLBACK_PATH}?" in a
+                else a
+                for a in record.args
+            )
+        return True
+
+
+def install_access_filter() -> None:
+    logger = logging.getLogger("uvicorn.access")
+    if _ACCESS_FILTER not in logger.filters:
+        logger.addFilter(_ACCESS_FILTER)
+
+
 _FILTER = _Filter()
-_PREFIXES = ("mcp", "httpx2", "httpcore", "loquent.mcp")
+_ACCESS_FILTER = _AccessFilter()
+_PREFIXES = ("mcp", "httpx2", "httpcore2", "loquent.mcp")
 
 
 def install_log_filter() -> None:

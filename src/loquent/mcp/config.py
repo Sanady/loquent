@@ -22,11 +22,23 @@ if TYPE_CHECKING:
 NAME_RE = re.compile(r"^[a-z][a-z0-9_-]{0,31}$")
 # "${VAR}" is a reference; "$${VAR}" is an escape that yields a literal "${VAR}".
 _VAR = re.compile(r"\$(\$?)\{([^}]*)\}")
+CALLBACK_PATH = "/api/mcp/oauth/callback"
+CLIENT_DOCUMENT_PATH = "/.well-known/loquent-mcp-client.json"
 EXTRA_HINT = 'MCP servers need the mcp extra: pip install "loquent[mcp]"'
 
 
 class MCPConfigError(ValueError):
     """A bad MCP server configuration; the message names the server."""
+
+
+def oauth_redirect_uri(public_url: str) -> str:
+    """The OAuth redirect URI: always from ``public_url``, never from a request's headers."""
+    return f"{public_url}{CALLBACK_PATH}"
+
+
+def client_document_url(public_url: str) -> str:
+    """Where the Client ID Metadata Document is served; this URL is also the ``client_id``."""
+    return f"{public_url}{CLIENT_DOCUMENT_PATH}"
 
 
 class _Model(BaseModel):
