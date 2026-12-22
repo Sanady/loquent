@@ -49,7 +49,8 @@ def client_document_url(public_url: str) -> str:
 
 
 class _Model(BaseModel):
-    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+    # Inputs hold resolved secrets: a validation error must not quote them.
+    model_config = ConfigDict(extra="forbid", populate_by_name=True, hide_input_in_errors=True)
 
 
 class NoneAuth(_Model):
@@ -135,7 +136,19 @@ class ToolRules(_Model):
 
 
 class MCPServer(BaseModel):
-    model_config = ConfigDict(extra="forbid", arbitrary_types_allowed=True)
+    """One MCP server: ``command`` (stdio) or ``url`` (Streamable HTTP), and how to use it.
+
+    Loquent masks secrets in tool results, errors and logs. It always masks ``client_secret``,
+    OAuth tokens, a password in ``url``, and every value ``load_mcp_config`` substituted from
+    ``${VAR}``. Any other header, ``env`` or URL query value is masked only when its key looks
+    secret: ``cookie``, or a name containing ``token``, ``key``, ``secret``, ``password`` or
+    ``auth``. A server built in Python has no substitutions, so only the key names count: put
+    a credential under a name like those. Values under 4 characters are never masked.
+    """
+
+    model_config = ConfigDict(
+        extra="forbid", arbitrary_types_allowed=True, hide_input_in_errors=True
+    )
 
     name: str
     command: str | None = None
@@ -148,8 +161,9 @@ class MCPServer(BaseModel):
     tools: ToolRules = Field(default_factory=ToolRules)
     timeout_s: float = Field(60, gt=0)
     max_result_kb: int = Field(100, gt=0)
-    # Values that came into ``env`` through a ``${VAR}`` reference: always treated as secret.
-    _env_refs: list[str] = PrivateAttr(default_factory=list)
+    # What ``${VAR}`` references were replaced with: always secret, wherever it landed.
+    # Private, so it is in no repr, dump or validation error.
+    _substituted: frozenset[str] = PrivateAttr(default=frozenset())
 
     @model_validator(mode="before")
     @classmethod
@@ -209,7 +223,8 @@ class MCPServer(BaseModel):
         return isinstance(self.auth, OAuthUser)
 
 
-def _expand(value: Any, environ: Mapping[str, str], name: str) -> Any:
+def _expand(value: Any, environ: Mapping[str, str], name: str, used: set[str]) -> Any:
+    """Resolve ``${VAR}`` references, adding each value put in to ``used``."""
     if isinstance(value, str):
 
         def sub(m: re.Match[str]) -> str:
@@ -220,37 +235,29 @@ def _expand(value: Any, environ: Mapping[str, str], name: str) -> Any:
                 raise MCPConfigError(f"mcp server {name!r}: empty environment variable reference")
             if var not in environ:
                 raise MCPConfigError(f"mcp server {name!r}: environment variable {var} is not set")
+            used.add(environ[var])
             return environ[var]
 
         return _VAR.sub(sub, value)
     if isinstance(value, dict):
-        return {k: _expand(v, environ, name) for k, v in value.items()}
+        return {k: _expand(v, environ, name, used) for k, v in value.items()}
     return value
 
 
-def _env_refs(env: Any, environ: Mapping[str, str], name: str) -> list[str]:
-    """What ``${VAR}`` references put into ``env``: each variable's value and the whole entry."""
-    out: list[str] = []
-    for value in env.values() if isinstance(env, dict) else ():
-        if isinstance(value, str):
-            used = [environ[m.group(2)] for m in _VAR.finditer(value) if not m.group(1)]
-            if used:
-                out += [*used, _expand(value, environ, name)]
-    return out
-
-
-def _resolve_entry(name: str, raw: Any, environ: Mapping[str, str]) -> dict[str, Any]:
+def _resolve_entry(
+    name: str, raw: Any, environ: Mapping[str, str], used: set[str]
+) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise MCPConfigError(f"mcp server {name!r}: expected an object")
     out = dict(raw)
     for key in ("env", "headers", "url"):
         if key in out:
-            out[key] = _expand(out[key], environ, name)
+            out[key] = _expand(out[key], environ, name, used)
     if isinstance(out.get("auth"), dict):
         auth = dict(out["auth"])
         for key in ("headers", "client_id", "client_secret"):
             if key in auth:
-                auth[key] = _expand(auth[key], environ, name)
+                auth[key] = _expand(auth[key], environ, name, used)
         out["auth"] = auth
     return out
 
@@ -277,7 +284,8 @@ def load_mcp_config(path: Path, environ: Mapping[str, str]) -> list[MCPServer]:
         raise MCPConfigError(f"MCP config {str(path)!r} needs a top-level 'mcpServers' object")
     servers = []
     for name, raw in entries.items():
-        body = _resolve_entry(name, raw, environ)
+        used: set[str] = set()
+        body = _resolve_entry(name, raw, environ, used)
         try:
             server = MCPServer.model_validate({**body, "name": name})
         except ValidationError as e:
@@ -285,8 +293,8 @@ def load_mcp_config(path: Path, environ: Mapping[str, str]) -> list[MCPServer]:
                 f"{'.'.join(str(x) for x in err['loc']) or 'config'}: {err['msg']}"
                 for err in e.errors()
             )
-            raise MCPConfigError(f"mcp server {name!r}: {details}") from e
-        server._env_refs = _env_refs(raw.get("env"), environ, name)
+            raise MCPConfigError(f"mcp server {name!r}: {details}") from None
+        server._substituted = frozenset(used)
         servers.append(server)
     return servers
 

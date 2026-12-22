@@ -582,6 +582,31 @@ async def test_manager_uses_each_users_own_token():
             await m.aclose()
 
 
+async def test_outcome_masks_only_this_users_tokens(caplog):
+    caplog.set_level("DEBUG")
+    async with env(auth=PRE) as e:
+        m = e.manager()
+        try:
+            for user in ("u1", "u2"):
+                await e.connect(user, m.oauth)
+            one, two = [
+                (await headers_of(e, m, u))["authorization"].removeprefix("Bearer ")
+                for u in ("u1", "u2")
+            ]
+            for user, expected in (("u1", f"*** {two}"), ("u2", f"{one} ***")):
+                out = await m.call(Identity.user(user), "gh__echo", {"text": f"{one} {two}"})
+                assert out.text == expected
+            # A refresh inside the session: the old and the new token are both this user's.
+            e.fake.tokens.clear()
+            new = (await headers_of(e, m, "u1"))["authorization"].removeprefix("Bearer ")
+            assert new != one
+            out = await m.call(Identity.user("u1"), "gh__echo", {"text": f"{one} {new}"})
+            assert out.text == "*** ***"
+        finally:
+            await m.aclose()
+    assert one not in caplog.text and two not in caplog.text and new not in caplog.text
+
+
 async def test_manager_follows_other_replicas():
     async with env(auth=PRE) as e:
         m = e.manager()

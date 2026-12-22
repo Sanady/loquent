@@ -1,4 +1,5 @@
 import json
+import traceback
 
 import httpx
 import httpx2
@@ -325,3 +326,39 @@ def test_base_install_never_imports_the_sdk(tmp_path):
         "assert not bad, bad\n"
     )
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30)
+
+
+def test_substituted_values_stay_out_of_repr_dump_and_errors(tmp_path):
+    environ = {"T": "s3cr3t-val"}
+    (plain,) = load_mcp_config(write(tmp_path, {"a": {"command": "x"}}), environ)
+    entry = {"command": "x", "env": {"K": "${T}"}}
+    (server,) = load_mcp_config(write(tmp_path, {"a": entry}), environ)
+    # The value is where the config put it, and nowhere else.
+    assert repr(server).count("s3cr3t-val") == 1
+    assert str(server.model_dump()).count("s3cr3t-val") == 1
+    assert server.model_dump().keys() == plain.model_dump().keys()
+
+    oauth = {"type": "oauth", "for": "app", "client_secret": "${T}"}
+    for bad in (
+        {"url": "https://a/m", "auth": oauth},  # client_id is missing
+        {"url": "http://host/${T}"},  # plain http
+        {"command": "x", "env": {"K": "${T}"}, "headers": {"X": "y"}},
+        {"command": "x", "env": {"K": "${T}"}, "nope": 1},
+    ):
+        with pytest.raises(MCPConfigError) as e:
+            load_mcp_config(write(tmp_path, {"a": bad}), environ)
+        assert "s3cr3t-val" not in "".join(traceback.format_exception(e.value))
+
+
+def test_substitutions_are_remembered_per_server_only_from_the_file(tmp_path):
+    from loquent.mcp.redact import server_secrets
+
+    servers = {
+        "a": {"url": "https://h/${ONE}/mcp"},
+        "b": {"command": "x", "env": {"MODE": "${TWO}", "ESC": "$${ONE}"}},
+    }
+    a, b = load_mcp_config(write(tmp_path, servers), {"ONE": "first-1", "TWO": "second-2"})
+    assert "first-1" in server_secrets(a) and "second-2" not in server_secrets(a)
+    assert set(server_secrets(b)) == {"second-2"}
+    # Built in Python there is no substitution to remember: the key name decides.
+    assert server_secrets(MCPServer(name="p", command="x", env={"MODE": "second-2"})) == []

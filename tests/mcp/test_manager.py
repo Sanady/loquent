@@ -152,6 +152,7 @@ async def test_header_auth_sent():
         # A successful result that repeats the credential is masked too.
         assert not out.is_error and "authorization" in out.text
         assert "tok-header-1" not in out.text and "tok-header-1" not in out.summary
+        assert "Bearer ***" in out.text and "blue" in out.text  # only the secret part
 
 
 async def test_stdio_env_minimal(monkeypatch):
@@ -529,21 +530,115 @@ async def test_input_required_messages_redacted():
     result = InputRequiredResult(input_requests={"k1": ask}, request_state=f"opaque-{TOKEN}")
     server = http("https://x.example/mcp", headers={"X-Key": TOKEN})
     async with manager(server) as m:
-        out = m._outcome(server, result)
+        out = m._outcome(server, APP, result)
     assert TOKEN not in json.dumps(out.input_required)
     assert out.input_required[0]["key"] == "k1"
     assert out.request_state == f"opaque-{TOKEN}"  # opaque: has to go back unchanged
 
 
-def test_url_credentials_are_secrets():
-    server = http("https://bob:hunter22@host/mcp?key=abc123secret&sig=a%2Fb%2Bc9")
-    r = Redactor(server_secrets(server))
-    text = r.redact(f"GET {server.url} failed; hunter22 abc123secret a/b+c9 a%2Fb%2Bc9")
+def masked(server: MCPServer, text: str) -> str:
+    return Redactor(server_secrets(server)).redact(text)
+
+
+def from_file(tmp_path, entry: dict, **environ: str) -> MCPServer:
+    f = tmp_path / "mcp.json"
+    f.write_text(json.dumps({"mcpServers": {"a": entry}}))
+    (server,) = load_mcp_config(f, environ)
+    return server
+
+
+def test_url_password_and_secret_query_values_masked():
+    server = http("https://bob:hunter22@host/mcp?key=abc123secret&api_token=a%2Fb%2Bc9")
+    text = masked(server, f"GET {server.url} failed; hunter22 abc123secret a/b+c9 a%2Fb%2Bc9")
     for secret in ("hunter22", "abc123secret", "a/b+c9", "a%2Fb%2Bc9"):
         assert secret not in text
-    assert "host/mcp" in text
-    only_user = http("https://tok-as-user@host/mcp")
-    assert "tok-as-user" not in Redactor(server_secrets(only_user)).redact(only_user.url)
+    assert "bob" in text and "host/mcp" in text
+
+
+@pytest.mark.parametrize(
+    ("name", "secret"),
+    [
+        ("Authorization", True),
+        ("Cookie", True),
+        ("X-Auth", True),
+        ("access_TOKEN", True),
+        ("apiKey", True),
+        ("client-secret", True),
+        ("DB_PASSWORD", True),
+        ("format", False),
+        ("X-Team", False),
+    ],
+)
+def test_literal_masked_only_under_a_secret_looking_key(name, secret):
+    expected = "see ***" if secret else "see plain-value"
+    assert (
+        masked(http("https://h/mcp", headers={name: "plain-value"}), "see plain-value") == expected
+    )
+    assert masked(http(f"https://h/mcp?{name}=plain-value"), "see plain-value") == expected
+    assert masked(stdio(env={name: "plain-value"}), "see plain-value") == expected
+
+
+def test_literal_values_under_plain_keys_stay_readable():
+    server = http("https://h/mcp?format=json", headers={"X-Team": "blue"})
+    assert masked(server, "a json file for team blue") == "a json file for team blue"
+
+
+def test_literal_authorization_masks_the_credential_only():
+    server = http("https://h/mcp", headers={"Authorization": "Bearer abc-123"})
+    assert server_secrets(server) == ["abc-123"]
+
+
+def test_substituted_part_masked_wherever_it_lands(tmp_path):
+    ref = "${T}"
+    for entry in (
+        {"url": f"https://host/{ref}/mcp"},
+        {"url": f"https://host/mcp?format={ref}"},
+        {"url": f"https://{ref}@host/mcp"},
+        {"url": "https://host/mcp", "headers": {"X-Team": f"team {ref} x"}},
+        {"url": "https://host/mcp", "headers": {"Authorization": f"Bearer {ref}"}},
+        {"url": "https://host/mcp", "auth": {"type": "headers", "headers": {"X-Team": ref}}},
+        {"command": "x", "env": {"DSN": f"db://{ref}@h"}},
+    ):
+        server = from_file(tmp_path, entry, T="s3cr3t-val")
+        got = masked(server, "Bearer-ish team db:// host s3cr3t-val")
+        assert got == "Bearer-ish team db:// host ***", entry
+
+
+def test_substituted_url_secret_masked_in_encoded_forms(tmp_path):
+    secret = "p {q}/r|s^t'é+u"
+    for url in ("https://h/${T}/mcp", "https://h/mcp?x=${T}", "https://h/mcp#${T}"):
+        server = from_file(tmp_path, {"url": url}, T=secret)
+        sent = str(httpx2.URL(server.url))  # as the HTTP client writes it in its log
+        for form in (server.url, sent):
+            assert masked(server, form) == url.replace("${T}", "***"), form
+    # Userinfo has its own encoding rules.
+    server = from_file(tmp_path, {"url": "https://bob:${T}@h/mcp"}, T="p;q=r^s|t")
+    assert masked(server, str(httpx2.URL(server.url))) == "https://bob:***@h/mcp"
+
+
+def test_short_values_are_not_masked(tmp_path):
+    server = from_file(tmp_path, {"url": "https://h/${T}/mcp?key=abc"}, T="v1x")
+    assert masked(server, "abc v1x") == "abc v1x"
+
+
+async def test_outcome_masks_only_the_calling_servers_secrets(caplog):
+    caplog.set_level(logging.DEBUG)
+    async with serve_mcp() as url:
+        one = http(url, name="one", headers={"X-Key": "one-secret-1"})
+        two = http(url, name="two", headers={"X-Key": "two-secret-2"})
+        async with manager(one, two) as m:
+            text = "one-secret-1 two-secret-2"
+            assert (await m.call(APP, "one__echo", {"text": text})).text == "*** two-secret-2"
+            assert (await m.call(APP, "two__echo", {"text": text})).text == "one-secret-1 ***"
+            err = await m.call(APP, "two__error", {"message": text})
+            assert err.is_error and "one-secret-1 ***" in err.text
+    assert "one-secret-1" not in caplog.text and "two-secret-2" not in caplog.text
+
+
+async def test_ordinary_text_in_results_is_left_alone():
+    async with serve_mcp() as url, manager(http(url)) as m:
+        text = 'Basic usage: pass token: string, or {"password": "string"}'
+        assert (await m.call(APP, "web__echo", {"text": text})).text == text
 
 
 async def test_url_credentials_not_logged(caplog):
@@ -556,14 +651,11 @@ async def test_url_credentials_not_logged(caplog):
     assert "hunter22" not in caplog.text and "abc123secret" not in caplog.text
 
 
-def test_only_secret_looking_env_values_are_masked(tmp_path):
-    f = tmp_path / "mcp.json"
+def test_env_values_masked_by_the_same_rule(tmp_path):
     env = {"LOG": "info", "API_TOKEN": "literal-1", "DSN": "db://${DBPW}@h", "E": "$${DBPW}"}
-    f.write_text(json.dumps({"mcpServers": {"a": {"command": "x", "env": env}}}))
-    (server,) = load_mcp_config(f, {"DBPW": "pw-from-env"})
-    r = Redactor(server_secrets(server))
-    assert r.redact("info literal-1 pw-from-env db://pw-from-env@h ${DBPW}") == (
-        "info *** *** *** ${DBPW}"
+    server = from_file(tmp_path, {"command": "x", "env": env}, DBPW="pw-from-env")
+    assert masked(server, "info literal-1 db://pw-from-env@h ${DBPW}") == (
+        "info *** db://***@h ${DBPW}"
     )
 
 

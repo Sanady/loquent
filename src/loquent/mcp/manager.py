@@ -17,7 +17,8 @@ install.
 - **Tool lists** are cached per session for five minutes and dropped on ``list_changed``.
 - **Errors** never raise out of ``tools_for`` or ``call``: an unreachable server is skipped
   with one warning per server per minute, and a failed call is an error ``ToolOutcome``.
-- **Secrets:** every outcome and log line passes through the manager's ``Redactor``.
+- **Secrets** are masked in every outcome (the calling server's and user's own) and in every log
+  line (all of them); see ``loquent.mcp.redact``.
 """
 
 from __future__ import annotations
@@ -32,6 +33,7 @@ import re
 import sys
 import threading
 import time
+import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TextIO
@@ -214,8 +216,8 @@ def _stderr_to_log(server: str, redactor: Redactor) -> TextIO:
 class _MemoryTokens:
     """The SDK's ``TokenStorage``, in memory: one per server, per replica, never persisted."""
 
-    def __init__(self, redactor: Redactor) -> None:
-        self._redactor = redactor
+    def __init__(self, *redactors: Redactor) -> None:
+        self._redactors = redactors
         self._tokens: Any = None
         self._client: Any = None
 
@@ -227,8 +229,9 @@ class _MemoryTokens:
 
     async def set_tokens(self, tokens: Any) -> None:
         self._tokens = tokens
-        self._redactor.add(getattr(tokens, "access_token", None))
-        self._redactor.add(getattr(tokens, "refresh_token", None))
+        for redactor in self._redactors:
+            redactor.add_rotating(getattr(tokens, "access_token", None))
+            redactor.add_rotating(getattr(tokens, "refresh_token", None))
 
     async def get_client_info(self) -> Any:
         return self._client
@@ -257,6 +260,7 @@ class _Conn:
         self.tools_lock = asyncio.Lock()
         self.users = 0  # listings and calls using the session right now
         self.last_used = 0.0
+        self.user_tokens: Redactor | None = None  # keeps the user's entry in the manager alive
 
     @property
     def alive(self) -> bool:
@@ -278,6 +282,16 @@ def _leaves(exc: BaseException) -> Iterator[BaseException]:
             yield from _leaves(inner)
     else:
         yield exc
+
+
+def _redact_strings(value: Any, redactor: Redactor) -> Any:
+    if isinstance(value, str):
+        return redactor.redact(value)
+    if isinstance(value, dict):
+        return {k: _redact_strings(v, redactor) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_redact_strings(v, redactor) for v in value]
+    return value
 
 
 def _broken(exc: BaseException) -> bool:
@@ -309,7 +323,12 @@ class MCPManager:
         self._servers = {s.name: s for s in servers}
         self._secrets = secrets
         self.settings = settings
+        # For logs: everything. For outcomes: per server, and per user while one is in use.
         self._redactor = Redactor(v for s in servers for v in server_secrets(s))
+        self._server_secrets = {s.name: Redactor(server_secrets(s), logs=False) for s in servers}
+        self._user_tokens: weakref.WeakValueDictionary[str, Redactor] = (
+            weakref.WeakValueDictionary()
+        )
         self._conns: dict[tuple[str, str], _Conn] = {}
         self._owners: set[asyncio.Task[None]] = set()
         self._jobs: set[asyncio.Task[Any]] = set()
@@ -324,7 +343,12 @@ class MCPManager:
         self.oauth: UserOAuth | None = None
         if secrets is not None and any(s.per_user for s in servers):
             self.oauth = UserOAuth(
-                servers, secrets, settings, self._redactor, on_change=self._drop_user_session
+                servers,
+                secrets,
+                settings,
+                self._redactor,
+                on_change=self._drop_user_session,
+                on_secret=self._remember_user_token,
             )
         install_log_filter()
         _guard_stdio_env()
@@ -400,8 +424,9 @@ class MCPManager:
         except _NotConnected:
             outcome = error_outcome(f"The MCP server {server.name!r} is not connected.")
         except Exception as exc:  # noqa: BLE001  (a tool call must never crash the run)
-            text = self._describe(exc)
-            log.warning("mcp server %r: calling %s failed: %s", server.name, tool, text)
+            log.warning("mcp server %r: calling %s failed: %s", server.name, tool,
+                        self._describe(exc))  # fmt: skip
+            text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
             outcome = error_outcome(f"The MCP server {server.name!r} failed: {text}")
         log.debug(
             "mcp call server=%s tool=%s user=%s duration_ms=%d outcome=%s result_bytes=%d",
@@ -606,15 +631,31 @@ class MCPManager:
             if server.per_user:
                 await self._connection_id(server, identity)  # the token may be what failed
             raise
-        return self._outcome(server, result)
+        return self._outcome(server, identity, result)
 
-    def _outcome(self, server: MCPServer, result: Any) -> ToolOutcome:
+    def _outcome_redactor(
+        self, server: MCPServer, identity: Identity, *, shapes: bool = False
+    ) -> Redactor:
+        """Masks this server's secrets and this user's tokens, and nobody else's."""
+        values = self._server_secrets[server.name].values
+        user = self._user_tokens.get(identity.user_id) if identity.user_id else None
+        if user is not None:
+            values |= user.values
+        return Redactor(values, logs=False, shapes=shapes)
+
+    def _remember_user_token(self, user_id: str, value: str) -> None:
+        user = self._user_tokens.get(user_id)
+        if user is not None:
+            user.add_rotating(value)
+
+    def _outcome(self, server: MCPServer, identity: Identity, result: Any) -> ToolOutcome:
+        redactor = self._outcome_redactor(server, identity)
         if isinstance(result, mt.InputRequiredResult):
             # request_state and the keys go back to the server, so they stay as they are.
             requests = []
             for key, req in (result.input_requests or {}).items():
                 body = req.model_dump(mode="json", by_alias=True, exclude_none=True)
-                requests.append({"key": key, **self._redact_strings(body)})
+                requests.append({"key": key, **_redact_strings(body, redactor)})
             return ToolOutcome(
                 text="",
                 is_error=False,
@@ -623,16 +664,7 @@ class MCPManager:
                 input_required=requests,
                 request_state=result.request_state,
             )
-        return to_outcome(result, max_bytes=server.max_result_kb * 1024, redactor=self._redactor)
-
-    def _redact_strings(self, value: Any) -> Any:
-        if isinstance(value, str):
-            return self._redactor.redact(value)
-        if isinstance(value, dict):
-            return {k: self._redact_strings(v) for k, v in value.items()}
-        if isinstance(value, list):
-            return [self._redact_strings(v) for v in value]
-        return value
+        return to_outcome(result, max_bytes=server.max_result_kb * 1024, redactor=redactor)
 
     # -- sessions -----------------------------------------------------------------------
 
@@ -673,6 +705,11 @@ class MCPManager:
         ``listing`` respects the cooldown after a failed connect; a call always tries.
         """
         key = self._session_key(server, identity)
+        tokens: Redactor | None = None
+        if server.per_user and identity.user_id is not None:
+            # Before the tokens are loaded, so that every one this session uses is recorded.
+            tokens = self._user_tokens.get(identity.user_id) or Redactor(logs=False)
+            self._user_tokens[identity.user_id] = tokens
         cid = await self._connection_id(server, identity) if server.per_user else None
         conn = self._conns.get(key)
         # Another cid: the user reconnected, maybe as someone else, here or on another replica.
@@ -686,6 +723,7 @@ class MCPManager:
                 if refused_cid == cid and self._clock() - since < CONNECT_COOLDOWN_S:
                     raise _Unavailable(error)
             conn = _Conn(server, key, cid)
+            conn.user_tokens = tokens
             self._conns[key] = conn
             task = asyncio.create_task(self._run(conn, identity), name=f"mcp:{server.name}")
             conn.task = task
@@ -770,6 +808,8 @@ class MCPManager:
         except Exception as exc:  # noqa: BLE001  (reported to callers, never raised here)
             text = self._describe(exc)
             if not conn.ready.is_set():
+                # Callers put this in outcomes, so it gets the outcome's masking.
+                text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
                 conn.error = text
                 self._refused[conn.key] = (self._clock(), text, conn.cid)
             elif not conn.closing.is_set():
@@ -833,7 +873,7 @@ class MCPManager:
                 assert server.url is not None
                 provider = ClientCredentialsOAuthProvider(
                     server_url=server.url,
-                    storage=_MemoryTokens(self._redactor),
+                    storage=_MemoryTokens(self._redactor, self._server_secrets[server.name]),
                     client_id=auth.client_id,
                     client_secret=auth.client_secret,
                     token_endpoint_auth_method=auth.token_endpoint_auth_method,
@@ -846,14 +886,16 @@ class MCPManager:
 
     # -- logging ------------------------------------------------------------------------
 
-    def _describe(self, exc: BaseException) -> str:
+    def _describe(self, exc: BaseException, redactor: Redactor | None = None) -> str:
+        """One line for ``exc``, masked for the log unless given an outcome's ``redactor``."""
+        redactor = redactor or self._redactor
         if isinstance(exc, _Unavailable | _NotConnected):
-            return str(exc)
+            return redactor.redact(str(exc))
         leaves = [e for e in _leaves(exc) if not isinstance(e, asyncio.CancelledError)]
         leaf = leaves[0] if leaves else exc
         message = str(leaf).strip()
         text = f"{type(leaf).__name__}: {message}" if message else type(leaf).__name__
-        text = self._redactor.redact(text)
+        text = redactor.redact(text)
         return text if len(text) <= 300 else text[:299] + "…"
 
     def _warn(self, key: str, message: str) -> None:

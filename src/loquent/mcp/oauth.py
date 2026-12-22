@@ -201,8 +201,12 @@ class UserOAuth:
         redactor: Redactor,
         *,
         on_change: Callable[[str, str], None] | None = None,
+        on_secret: Callable[[str, str], None] | None = None,
     ) -> None:
-        """``on_change(server, user_id)`` runs after this process connects or disconnects one."""
+        """``on_change(server, user_id)`` runs after this process connects or disconnects one.
+
+        ``on_secret(user_id, value)`` gets each of a user's tokens as it is loaded or stored.
+        """
         if not settings.public_url:
             raise ValueError("per-user OAuth needs public_url")
         self._servers = {s.name: s for s in servers if s.per_user}
@@ -212,6 +216,7 @@ class UserOAuth:
         self._redirect_uri = oauth_redirect_uri(settings.public_url)
         self._redactor = redactor
         self._on_change = on_change
+        self._on_secret = on_secret
         self._locks: weakref.WeakValueDictionary[tuple[str, str], asyncio.Lock] = (
             weakref.WeakValueDictionary()
         )
@@ -394,17 +399,19 @@ class UserOAuth:
         if self._on_change is not None:
             self._on_change(server.name, user_id)
 
-    def _remember(self, rec: Record) -> None:
-        for value in (rec["access_token"], rec.get("refresh_token")):
+    def _remember(self, user_id: str, rec: Record) -> None:
+        client_secret = rec["client"].get("client_secret")
+        for value in (rec["access_token"], rec.get("refresh_token"), client_secret):
             self._redactor.add_rotating(value)
-        self._redactor.add_rotating(rec["client"].get("client_secret"))
+            if value and self._on_secret is not None:
+                self._on_secret(user_id, value)
 
     async def _load(self, server: MCPServer, user_id: str) -> tuple[Record | None, Status]:
         owner = f"user:{user_id}"
         rec = await self._secrets.get_tokens(owner, server.name)
         if rec is None:
             return None, "not_connected"
-        self._remember(rec)
+        self._remember(user_id, rec)
         expired = rec["expires_at"] is not None and time.time() >= rec["expires_at"]
         if (
             rec["url"] != server.url  # issued for another server: never sent to this one
@@ -431,7 +438,7 @@ class UserOAuth:
             if life is None
             else now + life - min(REFRESH_SKEW_S, life * 0.2),
         }
-        self._remember(rec)
+        self._remember(user_id, rec)
         await self._secrets.set_tokens(f"user:{user_id}", server.name, rec)
         return rec
 

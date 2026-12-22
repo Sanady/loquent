@@ -1,10 +1,13 @@
 """Keep MCP secrets out of tool results, error text and logs.
 
-One ``Redactor`` per ``MCPManager`` knows the configured secret values (header values,
-``client_secret``, URL passwords and query values, secret stdio env values) and every OAuth
-token the manager has seen. Its ``redact`` replaces them, plus anything shaped like a
-bearer/basic credential or a ``token=...`` pair, with ``***``. It is applied to every
-``ToolOutcome``, successful or not, and to every log line Loquent writes about MCP.
+``server_secrets`` is the one rule for what counts as a secret in a server's configuration. A
+``Redactor`` replaces such values, and the OAuth tokens it is told about, with ``***``:
+
+- **Logs:** one redactor per ``MCPManager`` holds every server's secrets and every token. It also
+  masks anything shaped like a bearer/basic credential or a ``token=...`` pair.
+- **Tool outcomes:** only the calling server's secrets and the calling user's tokens, so one
+  server's configuration never alters another's results. A tool's own result gets no shape
+  matching either: ordinary text such as "Basic usage" stays as it is.
 
 The SDK and its HTTP client log on their own (an OAuth error body, an exception repr), so
 ``install_log_filter`` also puts a filter on their loggers that runs every live redactor
@@ -41,18 +44,30 @@ _TOKEN_PAIR = re.compile(
     r"password)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,;}]+"
 )
 
-_SECRET_ENV_KEY = re.compile(r"(?i)token|key|secret|password")
+_SECRET_NAME = re.compile(r"(?i)cookie|token|key|secret|password|auth")
+_CREDENTIAL = re.compile(r"(?i)(?:bearer|basic|digest|token|apikey|negotiate)\s+(\S.*)", re.DOTALL)
+# What the HTTP client leaves unescaped in a URL's userinfo, path, query and fragment.
+_VISIBLE = {chr(i) for i in range(0x21, 0x7F)}
+_URL_SAFE = tuple(
+    "".join(sorted(_VISIBLE - set(escaped)))
+    for escaped in ('"#<>?`{}/;=@[\\]^|', '"#<>?`{}', '"#<>', '"<>`')
+)
 
 _live: weakref.WeakSet[Redactor] = weakref.WeakSet()
 
 
 class Redactor:
-    def __init__(self, secrets: Iterable[str] = ()) -> None:
+    def __init__(
+        self, secrets: Iterable[str] = (), *, logs: bool = True, shapes: bool = True
+    ) -> None:
+        """``logs`` applies it to the SDK's log records; ``shapes`` masks credential shapes too."""
+        self._shapes = shapes
         self._secrets: set[str] = set()
         self._rotating: OrderedDict[str, None] = OrderedDict()
         for s in secrets:
             self.add(s)
-        _live.add(self)
+        if logs:
+            _live.add(self)
 
     def __repr__(self) -> str:
         return f"Redactor({len(self._secrets)} secrets)"
@@ -70,63 +85,75 @@ class Redactor:
                 self._rotating.popitem(last=False)
 
     @property
+    def values(self) -> set[str]:
+        return {*self._secrets, *self._rotating}
+
+    @property
     def longest(self) -> int:
         """Length of the longest known secret: how much of one a cut can leave behind."""
-        return max(map(len, (*self._secrets, *self._rotating)), default=0)
+        return max(map(len, self.values), default=0)
 
     def redact(self, text: str) -> str:
-        for s in sorted({*self._secrets, *self._rotating}, key=len, reverse=True):
+        for s in sorted(self.values, key=len, reverse=True):
             if s in text:
                 text = text.replace(s, MASK)
+        if not self._shapes:
+            return text
         text = _AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)
         return _TOKEN_PAIR.sub(lambda m: f"{m.group(1)}{MASK}", text)
 
 
-def _url_secrets(url: str) -> list[str]:
-    """The password (or a lone username, which is then a token) and every query value.
+def _url_forms(value: str) -> set[str]:
+    """``value`` as written, decoded, and as the HTTP client may encode it in a URL."""
+    plain = unquote(value)
+    forms = {value, plain, unquote_plus(value), value.lower()}  # hosts are lowercased
+    for v in (value, plain):
+        forms |= {quote(v, safe=safe) for safe in ("", *_URL_SAFE)}
+    return forms
 
-    Each as written, decoded, and percent-encoded the way the HTTP client may write it.
-    """
+
+def _credential(value: str) -> str:
+    """The credential of a ``Bearer abc`` style value, or the value itself."""
+    m = _CREDENTIAL.fullmatch(value.strip())
+    return m.group(1) if m else value
+
+
+def _basic(user: str, password: str) -> str:
     import base64
 
-    parts = urlsplit(url)
-    out: list[str] = []
-    userinfo = parts.netloc.rpartition("@")[0]
-    if userinfo:
-        user, _, password = userinfo.partition(":")
-        raw = password or user
-        out += [raw, unquote(raw), quote(unquote(raw), safe="")]
-        out.append(base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode())
-    for pair in parts.query.split("&"):
-        raw = pair.partition("=")[2]
-        out += [raw, unquote_plus(raw), quote(unquote_plus(raw), safe="")]
-    return out
+    return base64.b64encode(f"{user}:{password}".encode()).decode()
 
 
 def server_secrets(server: MCPServer) -> list[str]:
-    """Every configured value of ``server`` that must never be shown."""
-    import base64
-
+    """Every configured value of ``server`` to mask. The rule is in ``MCPServer``'s docstring."""
     from loquent.mcp.config import OAuthApp, OAuthUser
 
-    out: list[str] = []
-    for value in server.headers.values():
-        out.append(value)
-        scheme, _, cred = value.partition(" ")
-        if cred and scheme.lower() in ("bearer", "basic", "token"):
-            out.append(cred.strip())
-    # Plain settings like LOG=info stay readable.
-    out.extend(server._env_refs)
-    out.extend(v for k, v in server.env.items() if _SECRET_ENV_KEY.search(k))
-    if server.url:
-        out.extend(_url_secrets(server.url))
+    url = server.url or ""
+    out: set[str] = set()
+    for value in server._substituted:
+        out |= {value, value.strip(), _credential(value)}
+        if value and value in url:
+            out |= _url_forms(value)
+    for name, value in server.headers.items():
+        if _SECRET_NAME.search(name):
+            out.add(_credential(value))
+    for name, value in server.env.items():
+        if _SECRET_NAME.search(name):
+            out.add(value)
     auth = server.auth
     if isinstance(auth, OAuthApp | OAuthUser) and auth.client_secret:
-        out.append(auth.client_secret)
-        if auth.client_id:
-            pair = f"{auth.client_id}:{auth.client_secret}".encode()
-            out.append(base64.b64encode(pair).decode())
-    return out
+        out |= {auth.client_secret, _basic(auth.client_id or "", auth.client_secret)}
+    parts = urlsplit(url)
+    user, _, password = parts.netloc.rpartition("@")[0].partition(":")
+    if password:
+        out |= _url_forms(password)
+    if password or user in server._substituted:
+        out.add(_basic(unquote(user), unquote(password)))  # what the HTTP client sends
+    for pair in parts.query.split("&"):
+        name, _, value = pair.partition("=")
+        if _SECRET_NAME.search(unquote_plus(name)):
+            out |= _url_forms(value)
+    return sorted(v for v in out if len(v) >= MIN_SECRET_LEN)
 
 
 def redact_all(text: str) -> str:
