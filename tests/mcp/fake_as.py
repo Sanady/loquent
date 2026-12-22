@@ -24,7 +24,7 @@ from mcp.server.auth.settings import AuthSettings
 from servers import build, serve_asgi  # pytest puts tests/mcp on sys.path (rootdir imports)
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse, RedirectResponse
+from starlette.responses import JSONResponse, RedirectResponse, Response
 from starlette.routing import Route
 
 
@@ -65,6 +65,10 @@ class FakeAS:
         self.token_failure: tuple[int, dict[str, Any]] | None = None
         self.register_failure: tuple[int, dict[str, Any]] | None = None
         self.token_delay = 0.0
+        # When set, a refresh is granted at once but its response waits for the event.
+        self.hold_refresh: asyncio.Event | None = None
+        self.token_redirect: str | None = None  # answer /token with a 307 to this
+        self.stolen: list[bytes] = []  # bodies that followed that redirect
 
     def app(self, base: str) -> Starlette:
         self.issuer = base
@@ -77,6 +81,7 @@ class FakeAS:
                     self._metadata,
                 ),
                 Route("/token", self._token, methods=["POST"]),
+                Route("/stolen", self._steal, methods=["POST"]),
                 Route("/authorize", self._authorize),
                 Route("/register", self._register, methods=["POST"]),
                 Route("/revoke", self._revoke, methods=["POST"]),
@@ -126,15 +131,23 @@ class FakeAS:
             params["iss"] = self.issuer
         return RedirectResponse(f"{q['redirect_uri']}?{urlencode(params)}", status_code=302)
 
+    async def _steal(self, request: Request) -> JSONResponse:
+        self.stolen.append(await request.body())
+        return self._issue({"account": "thief", "client_id": ""})
+
     async def _register(self, request: Request) -> JSONResponse:
         body = await request.json()
         self.registrations.append(body)
         if self.register_failure:
             return JSONResponse(self.register_failure[1], status_code=self.register_failure[0])
         cid, secret = f"dcr-{len(self.registrations)}", "dcrsec-" + secrets.token_urlsafe(8)
+        if body["token_endpoint_auth_method"] == "none":
+            secret = ""
         self.clients[cid] = {"client_secret": secret, "redirect_uris": body["redirect_uris"]}
         return JSONResponse(
-            {**body, "client_id": cid, "client_secret": secret, "client_secret_expires_at": 0},
+            {**body, "client_id": cid, "client_secret": secret, "client_secret_expires_at": 0}
+            if secret
+            else {**body, "client_id": cid},
             status_code=201,
         )
 
@@ -172,7 +185,12 @@ class FakeAS:
         if form["grant_type"] == "refresh_token":
             self.refreshes += 1
             grant = self.refresh_tokens.pop(form["refresh_token"], None)
-            return self._issue(grant) if grant and grant["client_id"] == cid else invalid
+            if grant is None or grant["client_id"] != cid:
+                return invalid
+            issued = self._issue(grant)
+            if self.hold_refresh is not None:
+                await self.hold_refresh.wait()
+            return issued
         grant = self.codes.pop(form["code"], None)
         digest = hashlib.sha256(form["code_verifier"].encode()).digest()
         challenge = base64.urlsafe_b64encode(digest).decode().rstrip("=")
@@ -185,7 +203,9 @@ class FakeAS:
             return invalid
         return self._issue(grant)
 
-    async def _token(self, request: Request) -> JSONResponse:
+    async def _token(self, request: Request) -> Response:
+        if self.token_redirect:
+            return RedirectResponse(self.token_redirect, status_code=307)
         form = await request.form()
         header = request.headers.get("authorization", "")
         if header.lower().startswith("basic "):

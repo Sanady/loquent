@@ -159,6 +159,25 @@ def test_per_user_requires_public_url():
     check([user_server()], **GOOD)
 
 
+def test_per_user_client_secret_requires_an_issuer():
+    def gh(**kw):
+        return MCPServer(name="gh", url="https://a/mcp", auth=OAuthUser(client_id="i", **kw))
+
+    with pytest.raises(MCPConfigError, match="mcp server 'gh'.*auth.issuer"):
+        check([gh(client_secret="s")], **GOOD)
+    check([gh(client_secret="s", issuer="https://as.example.com")], **GOOD)
+    check([gh()], **GOOD)  # a public client has nothing to steal
+
+
+@pytest.mark.parametrize(
+    "bad", ["", "as.example.com", "http://as.example.com", "https://a/?q=1", "https://a/#f"]
+)
+def test_issuer_must_be_an_https_url(bad):
+    with pytest.raises(ValueError, match="issuer"):
+        OAuthUser(issuer=bad)
+    assert OAuthUser(issuer="http://127.0.0.1:9000").issuer == "http://127.0.0.1:9000"
+
+
 def test_per_user_requires_stable_secret_key():
     with pytest.raises(MCPConfigError, match="mcp server 'gh'.*secret_key"):
         check([user_server()], public_url="https://chat.example.com")

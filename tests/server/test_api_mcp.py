@@ -21,15 +21,20 @@ sys.path.insert(0, str(Path(__file__).parents[1] / "mcp"))
 from fake_as import FakeAS, approve, serve_protected_mcp
 
 PUBLIC = "https://chat.example.com"
-PRE = OAuthUser(client_id="crm-client", client_secret="crm-secret")
+
+
+def pre(issuer="https://as.example.com"):
+    return OAuthUser(client_id="crm-client", client_secret="crm-secret", issuer=issuer)
 
 
 @asynccontextmanager
-async def app_client(path, *servers, public_url=PUBLIC, **kw):
+async def app_client(path, *servers, public_url=PUBLIC, rate_limiter=None, **kw):
     """One replica: its own App and store handle on a shared SQLite file."""
     store = SqliteStore(str(path / "t.db"))
     settings = password_settings(public_url=public_url, files_dir=str(path / "f"), **kw)
-    app = App(echo, settings=settings, store=store, mcp_servers=list(servers))
+    app = App(
+        echo, settings=settings, store=store, mcp_servers=list(servers), rate_limiter=rate_limiter
+    )
     async with app.lifespan(), new_client(app) as c:
         c.app, c.store = app, store
         yield c
@@ -44,8 +49,8 @@ async def sign_in(c, name, *, create=True):
 @asynccontextmanager
 async def protected(**kw):
     fake = FakeAS(**kw)
-    async with serve_protected_mcp(fake) as (_issuer, url):
-        yield fake, MCPServer(name="gh", url=url, auth=PRE)
+    async with serve_protected_mcp(fake) as (issuer, url):
+        yield fake, MCPServer(name="gh", url=url, auth=pre(issuer))
 
 
 async def start(c, return_to="/"):
@@ -180,7 +185,7 @@ async def test_as_error_is_never_echoed(tmp_path, caplog):
     ],
 )  # fmt: skip
 async def test_return_to_must_be_relative(tmp_path, bad):
-    gh = MCPServer(name="gh", url="https://gh.example.com/mcp", auth=PRE)
+    gh = MCPServer(name="gh", url="https://gh.example.com/mcp", auth=pre())
     async with app_client(tmp_path, gh) as c:
         await sign_in(c, "ann")
         r = await c.post("/api/mcp/gh/connect", json={"return_to": bad})
@@ -207,7 +212,7 @@ async def test_connections_list_owner_scoped(tmp_path):
 
 async def test_csrf_and_unknown_servers(tmp_path):
     shared = MCPServer(name="web", url="https://web.example.com/mcp")
-    gh = MCPServer(name="gh", url="https://gh.example.com/mcp", auth=PRE)
+    gh = MCPServer(name="gh", url="https://gh.example.com/mcp", auth=pre())
     async with app_client(tmp_path, gh, shared) as c:
         await sign_in(c, "ann")
         for name in ("web", "nope"):
@@ -223,7 +228,7 @@ async def test_csrf_and_unknown_servers(tmp_path):
 async def test_connect_failures_have_generic_codes(tmp_path):
     async with protected() as (_fake, gh):
         no_client = MCPServer(name="gh", url=gh.url, auth=OAuthUser())
-        dead = MCPServer(name="dead", url="http://127.0.0.1:1/mcp", auth=PRE)
+        dead = MCPServer(name="dead", url="http://127.0.0.1:1/mcp", auth=pre())
         async with app_client(tmp_path, no_client, dead) as c:
             await sign_in(c, "ann")
             r = await c.post("/api/mcp/gh/connect", json={"return_to": "/"})
@@ -258,7 +263,7 @@ async def test_cimd_document(tmp_path):
 
 
 async def test_config_flag(tmp_path):
-    gh = MCPServer(name="gh", url="https://gh.example.com/mcp", auth=PRE)
+    gh = MCPServer(name="gh", url="https://gh.example.com/mcp", auth=pre())
     async with app_client(tmp_path, gh) as c:
         assert (await c.get("/api/config")).json()["mcp_connections"] is True
     web = MCPServer(name="web", url="https://web.example.com/mcp")
@@ -283,3 +288,30 @@ def test_access_log_hides_the_callback_query(caplog):
     assert "C0DE" not in caplog.text and "ST " not in caplog.text
     assert "/chat/api/mcp/oauth/callback?***" in caplog.text
     assert "/api/threads?limit=5" in caplog.text
+
+
+async def test_connect_is_rate_limited(tmp_path):
+    async def never(request, user):
+        return False
+
+    async with protected() as (fake, gh), app_client(tmp_path, gh, rate_limiter=never) as c:
+        await sign_in(c, "ann")
+        r = await c.post("/api/mcp/gh/connect", json={"return_to": "/"})
+        assert (r.status_code, r.json()) == (429, {"error": "rate_limited"})
+        assert fake.requests == []
+
+
+@pytest.mark.parametrize(
+    ("return_to", "location"),
+    [
+        ("/#mcp=connected:evil", "/#mcp=connected:gh"),
+        ("/#t=abc&mcp=failed:gh&x=1", "/#t=abc&x=1&mcp=connected:gh"),
+        ("/#%6dcp=failed:gh", "/#mcp=connected:gh"),
+        ("/#mcpx=1", "/#mcpx=1&mcp=connected:gh"),
+    ],
+)
+async def test_old_result_is_dropped_from_the_fragment(tmp_path, return_to, location):
+    async with protected() as (_fake, gh), app_client(tmp_path, gh) as c:
+        await sign_in(c, "ann")
+        r = await callback(c, await approve(await start(c, return_to)))
+        assert r.headers["location"] == location

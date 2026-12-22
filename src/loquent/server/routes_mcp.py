@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 from typing import TYPE_CHECKING
-from urllib.parse import urlsplit
+from urllib.parse import unquote, urlsplit
 
 from pydantic import BaseModel
 from starlette.requests import Request
@@ -54,9 +54,13 @@ def is_local_path(value: str) -> bool:
 
 
 def _with_result(return_to: str, result: str) -> str:
-    """``return_to`` plus ``#mcp=<result>``, after any fragment it has (``#t=<thread>``)."""
+    """``return_to`` plus ``#mcp=<result>``, after what its fragment holds (``#t=<thread>``).
+
+    An ``mcp`` key already there (an earlier result, or a forged one) is dropped.
+    """
     base, _, fragment = return_to.partition("#")
-    return f"{base}#{fragment}&mcp={result}" if fragment else f"{base}#mcp={result}"
+    kept = [p for p in fragment.split("&") if p and unquote(p.partition("=")[0]) != "mcp"]
+    return f"{base}#{'&'.join([*kept, f'mcp={result}'])}"
 
 
 def routes(deps: Deps) -> list[Route]:

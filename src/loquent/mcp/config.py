@@ -9,6 +9,7 @@ import sys
 from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
+from urllib.parse import urlsplit
 
 from pydantic import (
     BaseModel,
@@ -16,6 +17,7 @@ from pydantic import (
     Field,
     PrivateAttr,
     ValidationError,
+    field_validator,
     model_validator,
 )
 
@@ -77,13 +79,32 @@ class OAuthApp(_Model):
 
 
 class OAuthUser(_Model):
-    """OAuth authorization_code + PKCE: each chat user connects their own account."""
+    """OAuth authorization_code + PKCE: each chat user connects their own account.
+
+    ``issuer`` names the authorization server to trust, exactly as its metadata spells it.
+    Without it, whatever the MCP server advertises is used, under stricter rules: its sign-in
+    page must share the issuer's origin (unless it supports the ``iss`` parameter) and its
+    endpoints must not be literal private addresses. Required with ``client_secret``, so that
+    a compromised MCP server cannot have the secret sent to a server of its own.
+    """
 
     type: Literal["oauth"] = "oauth"
     for_: Literal["user"] = Field("user", alias="for")
     scope: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
+    issuer: str | None = None
+
+    @field_validator("issuer")
+    @classmethod
+    def _issuer_shape(cls, v: str | None) -> str | None:
+        if v is None:
+            return v
+        parts = urlsplit(v)
+        https = parts.scheme == "https" or (parts.scheme == "http" and is_loopback_url(v))
+        if not https or not parts.hostname or "?" in v or "#" in v or "@" in parts.netloc:
+            raise ValueError("issuer must be an https URL without credentials, query or fragment")
+        return v
 
 
 def _is_httpx2_auth(obj: Any) -> bool:
@@ -337,4 +358,9 @@ def validate_mcp(
         if not has_key:
             raise fail(
                 "per-user OAuth (auth.for 'user') needs a stable secret_key (LOQUENT_SECRET_KEY)"
+            )
+        if isinstance(s.auth, OAuthUser) and s.auth.client_secret and not s.auth.issuer:
+            raise fail(
+                "auth.client_secret needs auth.issuer, the authorization server it belongs to, "
+                "so that the secret is never sent anywhere else"
             )
