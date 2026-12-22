@@ -5,7 +5,8 @@
 
 - **Logs:** one redactor per ``MCPManager`` holds every server's secrets and every token. It also
   masks anything shaped like a bearer/basic credential or a ``token=...`` pair.
-- **Tool outcomes:** only the calling server's secrets and the calling user's tokens, so one
+- **Tool outcomes:** only the calling server's secrets (with its app OAuth tokens or the
+  credential its custom auth sends) and the calling user's tokens, so one
   server's configuration never alters another's results. A tool's own result gets no shape
   matching either: ordinary text such as "Basic usage" stays as it is.
 
@@ -24,7 +25,7 @@ import re
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 from loquent.mcp.config import CALLBACK_PATH
@@ -58,9 +59,18 @@ _live: weakref.WeakSet[Redactor] = weakref.WeakSet()
 
 class Redactor:
     def __init__(
-        self, secrets: Iterable[str] = (), *, logs: bool = True, shapes: bool = True
+        self,
+        secrets: Iterable[str] = (),
+        *,
+        logs: bool = True,
+        shapes: bool = True,
+        keep: int | None = None,
     ) -> None:
-        """``logs`` applies it to the SDK's log records; ``shapes`` masks credential shapes too."""
+        """``logs`` applies it to the SDK's log records; ``shapes`` masks credential shapes too.
+
+        ``keep`` is how many rotating values to remember (default ``MAX_ROTATING``).
+        """
+        self._keep = keep
         self._shapes = shapes
         self._secrets: set[str] = set()
         self._rotating: OrderedDict[str, None] = OrderedDict()
@@ -81,7 +91,7 @@ class Redactor:
         if value and len(value) >= MIN_SECRET_LEN:
             self._rotating[value] = None
             self._rotating.move_to_end(value)
-            while len(self._rotating) > MAX_ROTATING:
+            while len(self._rotating) > (self._keep or MAX_ROTATING):
                 self._rotating.popitem(last=False)
 
     @property
@@ -101,6 +111,21 @@ class Redactor:
             return text
         text = _AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)
         return _TOKEN_PAIR.sub(lambda m: f"{m.group(1)}{MASK}", text)
+
+    def redact_value(self, value: Any, *, keys: bool = False) -> Any:
+        """``redact`` every string in JSON-like data; dict keys too with ``keys``."""
+        if isinstance(value, str):
+            return self.redact(value)
+        if isinstance(value, dict):
+            return {
+                self.redact(k) if keys and isinstance(k, str) else k: self.redact_value(
+                    v, keys=keys
+                )
+                for k, v in value.items()
+            }
+        if isinstance(value, list):
+            return [self.redact_value(v, keys=keys) for v in value]
+        return value
 
 
 def _url_forms(value: str) -> set[str]:
@@ -124,6 +149,26 @@ def _basic(user: str, password: str) -> str:
     return base64.b64encode(f"{user}:{password}".encode()).decode()
 
 
+def authorization_secrets(value: str) -> set[str]:
+    """What to mask of an ``Authorization`` value: all after the scheme, and a Basic password."""
+    import base64
+
+    scheme, _, rest = value.strip().partition(" ")
+    credential = rest.strip() or scheme
+    out = {credential}
+    if rest and scheme.lower() == "basic":
+        try:
+            user, _, password = base64.b64decode(credential).decode().partition(":")
+        except ValueError:  # not base64, or not text
+            return out
+        out.add(password or user)
+    return out
+
+
+def _cookie_values(header: str) -> set[str]:
+    return {pair.partition("=")[2].strip().strip('"') for pair in header.split(";")}
+
+
 def server_secrets(server: MCPServer) -> list[str]:
     """Every configured value of ``server`` to mask. The rule is in ``MCPServer``'s docstring."""
     from loquent.mcp.config import OAuthApp, OAuthUser
@@ -135,8 +180,12 @@ def server_secrets(server: MCPServer) -> list[str]:
         if value and value in url:
             out |= _url_forms(value)
     for name, value in server.headers.items():
-        if _SECRET_NAME.search(name):
+        if name.lower() == "authorization":
+            out |= authorization_secrets(value)
+        elif _SECRET_NAME.search(name):
             out.add(_credential(value))
+        if name.lower() == "cookie":
+            out |= _cookie_values(value)
     for name, value in server.env.items():
         if _SECRET_NAME.search(name):
             out.add(value)
@@ -145,9 +194,8 @@ def server_secrets(server: MCPServer) -> list[str]:
         out |= {auth.client_secret, _basic(auth.client_id or "", auth.client_secret)}
     parts = urlsplit(url)
     user, _, password = parts.netloc.rpartition("@")[0].partition(":")
-    if password:
-        out |= _url_forms(password)
-    if password or user in server._substituted:
+    if user or password:
+        out |= _url_forms(password or user)  # a username on its own is a token
         out.add(_basic(unquote(user), unquote(password)))  # what the HTTP client sends
     for pair in parts.query.split("&"):
         name, _, value = pair.partition("=")

@@ -51,7 +51,12 @@ from pydantic import ValidationError
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
 from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth
-from loquent.mcp.redact import Redactor, install_log_filter, server_secrets
+from loquent.mcp.redact import (
+    Redactor,
+    authorization_secrets,
+    install_log_filter,
+    server_secrets,
+)
 from loquent.mcp.results import ToolOutcome, error_outcome, to_outcome
 
 if TYPE_CHECKING:
@@ -68,6 +73,10 @@ CLOSE_TIMEOUT_S = 10.0
 IDLE_TIMEOUT_S = 600.0
 IDLE_CHECK_S = 15.0
 CONNECT_COOLDOWN_S = 30.0
+# Changing credentials remembered per server for masking results: app OAuth tokens rotate
+# slowly; a custom auth may sign every request afresh.
+APP_TOKENS_KEPT = 4
+CUSTOM_CREDENTIALS_KEPT = 64
 LISTEN_BACKOFF_MAX_S = 60.0
 # What model APIs accept as a tool name (OpenAI: ^[a-zA-Z0-9_-]{1,64}$).
 _EXPOSED_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -284,16 +293,6 @@ def _leaves(exc: BaseException) -> Iterator[BaseException]:
         yield exc
 
 
-def _redact_strings(value: Any, redactor: Redactor) -> Any:
-    if isinstance(value, str):
-        return redactor.redact(value)
-    if isinstance(value, dict):
-        return {k: _redact_strings(v, redactor) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_redact_strings(v, redactor) for v in value]
-    return value
-
-
 def _broken(exc: BaseException) -> bool:
     """Whether a call failure means the session itself is unusable."""
     if isinstance(exc, MCPError):
@@ -325,7 +324,13 @@ class MCPManager:
         self.settings = settings
         # For logs: everything. For outcomes: per server, and per user while one is in use.
         self._redactor = Redactor(v for s in servers for v in server_secrets(s))
-        self._server_secrets = {s.name: Redactor(server_secrets(s), logs=False) for s in servers}
+        self._server_secrets = {
+            s.name: Redactor(
+                server_secrets(s),
+                keep=CUSTOM_CREDENTIALS_KEPT if isinstance(s.auth, CustomAuth) else APP_TOKENS_KEPT,
+            )
+            for s in servers
+        }
         self._user_tokens: weakref.WeakValueDictionary[str, Redactor] = (
             weakref.WeakValueDictionary()
         )
@@ -655,7 +660,7 @@ class MCPManager:
             requests = []
             for key, req in (result.input_requests or {}).items():
                 body = req.model_dump(mode="json", by_alias=True, exclude_none=True)
-                requests.append({"key": key, **_redact_strings(body, redactor)})
+                requests.append({"key": key, **redactor.redact_value(body)})
             return ToolOutcome(
                 text="",
                 is_error=False,
@@ -770,6 +775,9 @@ class MCPManager:
                         headers=dict(server.headers),
                         auth=self._http_auth(server, identity, conn.cid),
                         timeout=httpx2.Timeout(30.0, read=300.0),
+                        event_hooks={"request": [self._credential_recorder(server)]}
+                        if isinstance(server.auth, CustomAuth)
+                        else None,
                     )
                     await stack.enter_async_context(http)
                     transport = streamable_http_client(server.url, http_client=http)
@@ -811,7 +819,11 @@ class MCPManager:
                 # Callers put this in outcomes, so it gets the outcome's masking.
                 text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
                 conn.error = text
-                self._refused[conn.key] = (self._clock(), text, conn.cid)
+                now = self._clock()
+                self._refused = {
+                    k: v for k, v in self._refused.items() if now - v[0] < CONNECT_COOLDOWN_S
+                }
+                self._refused[conn.key] = (now, text, conn.cid)
             elif not conn.closing.is_set():
                 log.warning("mcp server %r: session ended: %s", server.name, text)
         finally:
@@ -856,6 +868,16 @@ class MCPManager:
                 return
             await anyio.sleep(backoff)
             backoff = min(backoff * 2, LISTEN_BACKOFF_MAX_S)
+
+    def _credential_recorder(self, server: MCPServer) -> Callable[[Any], Awaitable[None]]:
+        """A request hook that learns what a custom auth sends; it runs after the auth."""
+        redactor = self._server_secrets[server.name]
+
+        async def record(request: httpx2.Request) -> None:
+            for value in authorization_secrets(request.headers.get("Authorization", "")):
+                redactor.add_rotating(value)
+
+        return record
 
     def _http_auth(
         self, server: MCPServer, identity: Identity, cid: str | None

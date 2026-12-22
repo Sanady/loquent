@@ -61,7 +61,7 @@ class NoneAuth(_Model):
 
 class HeaderAuth(_Model):
     type: Literal["headers"] = "headers"
-    headers: dict[str, str]
+    headers: dict[str, str] = Field(repr=False)
 
 
 class OAuthApp(_Model):
@@ -70,7 +70,7 @@ class OAuthApp(_Model):
     type: Literal["oauth"] = "oauth"
     for_: Literal["app"] = Field("app", alias="for")
     client_id: str
-    client_secret: str
+    client_secret: str = Field(repr=False)
     issuer: str | None = None
     scope: str | None = None
     token_endpoint_auth_method: Literal["client_secret_basic", "client_secret_post"] = (
@@ -92,7 +92,7 @@ class OAuthUser(_Model):
     for_: Literal["user"] = Field("user", alias="for")
     scope: str | None = None
     client_id: str | None = None
-    client_secret: str | None = None
+    client_secret: str | None = Field(None, repr=False)
     issuer: str | None = None
 
     @field_validator("issuer")
@@ -132,6 +132,10 @@ class CustomAuth:
     must subclass ``httpx2.Auth`` (its ``auth_flow`` API matches ``httpx.Auth``). It becomes
     the ``auth`` of the SDK's ``httpx2.AsyncClient`` for that server, so it sees every MCP
     request. ``MCPServer(auth=MyAuth())`` wraps a bare ``httpx2.Auth`` in this for you.
+
+    Loquent masks the credential this puts in the ``Authorization`` header in that server's
+    results, and in logs. A credential put anywhere else (another header, a cookie, the URL or
+    the body) is **not** masked, because Loquent cannot tell that it is one.
     """
 
     type = "custom"
@@ -160,11 +164,13 @@ class MCPServer(BaseModel):
     """One MCP server: ``command`` (stdio) or ``url`` (Streamable HTTP), and how to use it.
 
     Loquent masks secrets in tool results, errors and logs. It always masks ``client_secret``,
-    OAuth tokens, a password in ``url``, and every value ``load_mcp_config`` substituted from
-    ``${VAR}``. Any other header, ``env`` or URL query value is masked only when its key looks
+    OAuth tokens, the password in ``url`` (or the username, when there is no password), and every
+    value ``load_mcp_config`` substituted from ``${VAR}``. Any other header, ``env`` or URL query value is masked only when its key looks
     secret: ``cookie``, or a name containing ``token``, ``key``, ``secret``, ``password`` or
     ``auth``. A server built in Python has no substitutions, so only the key names count: put
-    a credential under a name like those. Values under 4 characters are never masked.
+    a credential under a name like those. With a custom ``httpx2.Auth``, only what it puts in the
+    ``Authorization`` header is masked, nothing it sends elsewhere (see ``CustomAuth``). Values
+    under 4 characters are never masked.
     """
 
     model_config = ConfigDict(
@@ -174,9 +180,9 @@ class MCPServer(BaseModel):
     name: str
     command: str | None = None
     args: list[str] = []
-    env: dict[str, str] = {}
-    url: str | None = None
-    headers: dict[str, str] = {}
+    env: dict[str, str] = Field({}, repr=False)
+    url: str | None = Field(None, repr=False)
+    headers: dict[str, str] = Field({}, repr=False)
     auth: Auth = Field(default_factory=NoneAuth)
     approval: Literal["auto", "ask", "deny"] | None = None
     tools: ToolRules = Field(default_factory=ToolRules)

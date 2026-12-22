@@ -635,6 +635,100 @@ async def test_outcome_masks_only_the_calling_servers_secrets(caplog):
     assert "one-secret-1" not in caplog.text and "two-secret-2" not in caplog.text
 
 
+async def test_lone_url_username_masked(caplog):
+    caplog.set_level(logging.DEBUG)
+    basic = base64.b64encode(b"ghp_literal123:").decode()
+    async with serve_mcp() as url:
+        server = http(url.replace("//", "//ghp_literal123@"))
+        async with manager(server) as m:
+            text = f"ghp_literal123 {basic}"
+            assert (await m.call(APP, "web__echo", {"text": text})).text == "*** ***"
+    assert any(r.name == "httpx2" and "/mcp" in r.getMessage() for r in caplog.records)
+    assert "ghp_literal123" not in caplog.text and basic not in caplog.text
+    # With a password, the username is only a name.
+    assert masked(http("https://bobby:hunter22@h/mcp"), "bobby hunter22") == "bobby ***"
+    assert masked(http("https://t%40ken1:@h/mcp"), "t@ken1 t%40ken1") == "*** ***"
+
+
+class HeaderSetter(httpx2.Auth):
+    def __init__(self, value: str) -> None:
+        self.value = value
+
+    def auth_flow(self, request):
+        request.headers["Authorization"] = self.value
+        yield request
+
+
+async def test_custom_auth_credential_masked(caplog):
+    caplog.set_level(logging.DEBUG)
+    auth = HeaderSetter("Bearer custom-credential-999")
+    async with serve_mcp() as url, manager(http(url, auth=auth), http(url, name="other")) as m:
+        out = await m.call(APP, "web__error", {"echo_auth": True})
+        assert out.is_error and "you sent Bearer ***" in out.text
+        assert "custom-credential-999" not in out.text + out.summary
+        # It can change at any time, and an unknown scheme is a scheme too.
+        auth.value = "Custom custom-credential-000"
+        await m.call(APP, "web__echo", {"text": "hi"})  # known once it has been sent
+        both = {"text": "custom-credential-999 custom-credential-000"}
+        assert (await m.call(APP, "web__echo", both)).text == "*** ***"
+        # Another server's results are left alone.
+        assert (await m.call(APP, "other__echo", both)).text == both["text"]
+    assert "custom-credential" not in caplog.text
+
+
+async def test_custom_basic_auth_masks_the_password():
+    auth = httpx2.BasicAuth("bobby", "hunter22")
+    async with serve_mcp() as url, manager(http(url, auth=auth)) as m:
+        value = base64.b64encode(b"bobby:hunter22").decode()
+        out = await m.call(APP, "web__echo", {"text": f"bobby hunter22 {value}"})
+        assert out.text == "bobby *** ***"
+
+
+async def test_only_recent_app_tokens_kept_for_outcomes():
+    fake = FakeAS()
+    seen: list[str] = []
+    async with serve_protected_mcp(fake) as (issuer, url):
+        auth = OAuthApp(client_id="crm-client", client_secret="crm-secret", issuer=issuer)
+        async with manager(http(url, name="crm", auth=auth)) as m:
+            for _ in range(6):
+                fake.tokens.clear()  # revoked: the next call fetches another
+                assert not (await m.call(APP, "crm__echo", {"text": "x"})).is_error
+                seen += fake.tokens
+            assert len(set(seen)) == 6
+            out = await m.call(APP, "crm__echo", {"text": " ".join(seen)})
+            assert out.text == f"{seen[0]} {seen[1]} *** *** *** ***"
+
+
+def test_structured_content_redacted_before_escaping():
+    secret = 'pa"ss\\word'
+    res = CallToolResult(
+        content=[], structured_content={"a": [f"x {secret}"], f"k-{secret}": {"n": 1}}
+    )
+    out = to_outcome(res, max_bytes=1000, redactor=Redactor([secret], shapes=False))
+    assert json.loads(out.text) == {"a": ["x ***"], "k-***": {"n": 1}}
+
+
+def test_literal_cookie_values_masked_one_by_one():
+    server = http("https://h/mcp", headers={"Cookie": 'sid=abc-123; csrf="def=456"; x=1'})
+    assert masked(server, "sid abc-123, csrf def=456") == "sid ***, csrf ***"
+    assert masked(server, f"sent {server.headers['Cookie']}!") == "sent ***!"
+
+
+async def test_expired_refusals_are_pruned():
+    clock = Clock()
+    sock = free_socket()  # bound, never listening
+    url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+    try:
+        async with manager(http(url, name="one"), http(url, name="two"), clock=clock) as m:
+            await m.call(APP, "one__echo", {})
+            assert {name for name, _ in m._refused} == {"one"}
+            clock.now += 31
+            await m.call(APP, "two__echo", {})
+            assert {name for name, _ in m._refused} == {"two"}
+    finally:
+        sock.close()
+
+
 async def test_ordinary_text_in_results_is_left_alone():
     async with serve_mcp() as url, manager(http(url)) as m:
         text = 'Basic usage: pass token: string, or {"password": "string"}'

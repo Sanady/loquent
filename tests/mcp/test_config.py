@@ -352,8 +352,8 @@ def test_substituted_values_stay_out_of_repr_dump_and_errors(tmp_path):
     (plain,) = load_mcp_config(write(tmp_path, {"a": {"command": "x"}}), environ)
     entry = {"command": "x", "env": {"K": "${T}"}}
     (server,) = load_mcp_config(write(tmp_path, {"a": entry}), environ)
-    # The value is where the config put it, and nowhere else.
-    assert repr(server).count("s3cr3t-val") == 1
+    assert "s3cr3t-val" not in repr(server)
+    # The dump has the value where the config put it, and nowhere else.
     assert str(server.model_dump()).count("s3cr3t-val") == 1
     assert server.model_dump().keys() == plain.model_dump().keys()
 
@@ -381,3 +381,20 @@ def test_substitutions_are_remembered_per_server_only_from_the_file(tmp_path):
     assert set(server_secrets(b)) == {"second-2"}
     # Built in Python there is no substitution to remember: the key name decides.
     assert server_secrets(MCPServer(name="p", command="x", env={"MODE": "second-2"})) == []
+
+
+def test_repr_shows_no_secrets():
+    secret = "s3cr3t-val"
+    app = OAuthApp(client_id="i", client_secret=secret)
+    user = OAuthUser(client_id="i", client_secret=secret)
+    for server in (
+        MCPServer(name="a", command="x", env={"K": secret}),
+        MCPServer(name="a", url=f"https://{secret}@h/m"),
+        MCPServer(name="a", url="https://h/m", headers={"X-Key": secret}),
+        MCPServer(name="a", url="https://h/m", auth=HeaderAuth(headers={"X-Key": secret})),
+        MCPServer(name="a", url="https://h/m", auth=app),
+        MCPServer(name="a", url="https://h/m", auth=user),
+    ):
+        assert secret not in repr(server) and secret not in str(server)
+        assert secret in str(server.model_dump())
+    assert secret not in repr(app) + repr(user)

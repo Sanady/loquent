@@ -140,6 +140,8 @@ def to_outcome(
             omitted = cut
     structured = getattr(call_result, "structured_content", None)
     if not parts and structured is not None:
+        if redactor:  # first: escaping would hide a secret that has a quote or a backslash
+            structured = redactor.redact_value(structured, keys=True)
         parts = [json.dumps(structured, ensure_ascii=False, default=str)]
     text = "\n".join(parts)
     if redactor:
