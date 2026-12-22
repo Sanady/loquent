@@ -1,14 +1,17 @@
-"""Keep MCP secrets out of error text and logs.
+"""Keep MCP secrets out of tool results, error text and logs.
 
 One ``Redactor`` per ``MCPManager`` knows the configured secret values (header values,
-``client_secret``, stdio env values) and every OAuth token the manager has seen. Its
-``redact`` replaces them, plus anything shaped like a bearer/basic credential or a
-``token=...`` pair, with ``***``. It is applied to every error ``ToolOutcome.text`` and every
-log line Loquent writes about MCP.
+``client_secret``, URL passwords and query values, secret stdio env values) and every OAuth
+token the manager has seen. Its ``redact`` replaces them, plus anything shaped like a
+bearer/basic credential or a ``token=...`` pair, with ``***``. It is applied to every
+``ToolOutcome``, successful or not, and to every log line Loquent writes about MCP.
 
 The SDK and its HTTP client log on their own (an OAuth error body, an exception repr), so
 ``install_log_filter`` also puts a filter on their loggers that runs every live redactor
-over each record before any handler sees it.
+over each record before any handler sees it. The filter formats a record's traceback, redacts
+it into ``exc_text`` and drops ``exc_info``, because the exception object itself can hold a
+secret: handlers that need the live exception (Sentry, for one) get only the redacted text for
+these loggers.
 """
 
 from __future__ import annotations
@@ -19,6 +22,7 @@ import weakref
 from collections import OrderedDict
 from collections.abc import Iterable
 from typing import TYPE_CHECKING
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 from loquent.mcp.config import CALLBACK_PATH
 
@@ -36,6 +40,8 @@ _TOKEN_PAIR = re.compile(
     r"(?i)([\"']?\b(?:access_token|refresh_token|id_token|client_secret|api[_-]?key|token|"
     r"password)[\"']?\s*[:=]\s*[\"']?)[^\s\"'&,;}]+"
 )
+
+_SECRET_ENV_KEY = re.compile(r"(?i)token|key|secret|password")
 
 _live: weakref.WeakSet[Redactor] = weakref.WeakSet()
 
@@ -63,12 +69,38 @@ class Redactor:
             while len(self._rotating) > MAX_ROTATING:
                 self._rotating.popitem(last=False)
 
+    @property
+    def longest(self) -> int:
+        """Length of the longest known secret: how much of one a cut can leave behind."""
+        return max(map(len, (*self._secrets, *self._rotating)), default=0)
+
     def redact(self, text: str) -> str:
         for s in sorted({*self._secrets, *self._rotating}, key=len, reverse=True):
             if s in text:
                 text = text.replace(s, MASK)
         text = _AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)
         return _TOKEN_PAIR.sub(lambda m: f"{m.group(1)}{MASK}", text)
+
+
+def _url_secrets(url: str) -> list[str]:
+    """The password (or a lone username, which is then a token) and every query value.
+
+    Each as written, decoded, and percent-encoded the way the HTTP client may write it.
+    """
+    import base64
+
+    parts = urlsplit(url)
+    out: list[str] = []
+    userinfo = parts.netloc.rpartition("@")[0]
+    if userinfo:
+        user, _, password = userinfo.partition(":")
+        raw = password or user
+        out += [raw, unquote(raw), quote(unquote(raw), safe="")]
+        out.append(base64.b64encode(f"{unquote(user)}:{unquote(password)}".encode()).decode())
+    for pair in parts.query.split("&"):
+        raw = pair.partition("=")[2]
+        out += [raw, unquote_plus(raw), quote(unquote_plus(raw), safe="")]
+    return out
 
 
 def server_secrets(server: MCPServer) -> list[str]:
@@ -83,7 +115,11 @@ def server_secrets(server: MCPServer) -> list[str]:
         scheme, _, cred = value.partition(" ")
         if cred and scheme.lower() in ("bearer", "basic", "token"):
             out.append(cred.strip())
-    out.extend(server.env.values())
+    # Plain settings like LOG=info stay readable.
+    out.extend(server._env_refs)
+    out.extend(v for k, v in server.env.items() if _SECRET_ENV_KEY.search(k))
+    if server.url:
+        out.extend(_url_secrets(server.url))
     auth = server.auth
     if isinstance(auth, OAuthApp | OAuthUser) and auth.client_secret:
         out.append(auth.client_secret)

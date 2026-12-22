@@ -26,8 +26,18 @@ PNG = base64.b64decode(
 )
 
 
-def build(name: str = "test", *, extra_tools: tuple[str, ...] = (), **kwargs: Any) -> MCPServer:
-    """A server with every tool the manager tests need, plus ``extra_tools`` echo clones."""
+def build(
+    name: str = "test",
+    *,
+    extra_tools: tuple[str, ...] = (),
+    seen_headers: list[dict[str, str]] | None = None,
+    **kwargs: Any,
+) -> MCPServer:
+    """A server with every tool the manager tests need, plus ``extra_tools`` echo clones.
+
+    ``secret_echo`` appends the request headers it got to ``seen_headers``: Loquent redacts
+    results, so tests check credentials on the server's side.
+    """
     mcp = MCPServer(name, log_level="WARNING", **kwargs)
     for extra in extra_tools:
         mcp.add_tool(lambda text="": text, name=extra, description="An extra echo.")
@@ -80,7 +90,10 @@ def build(name: str = "test", *, extra_tools: tuple[str, ...] = (), **kwargs: An
 
     @mcp.tool(description="Return the HTTP request headers this call carried.")
     def secret_echo(ctx: Context) -> str:
-        return json.dumps(dict(ctx.headers or {}))
+        headers = dict(ctx.headers or {})
+        if seen_headers is not None:
+            seen_headers.append(headers)
+        return json.dumps(headers)
 
     @mcp.tool(description="Return the environment variable names the process started with.")
     def env() -> str:

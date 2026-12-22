@@ -60,6 +60,7 @@ class FakeAS:
         self.revoked: list[str] = []
         self.accounts: dict[str, str] = {}  # access token -> the account that approved it
         self.requests: list[str] = []
+        self.seen_headers: list[dict[str, str]] = []  # what the MCP server's secret_echo got
         # Set to answer /token or /register with this instead: (status, body).
         self.token_failure: tuple[int, dict[str, Any]] | None = None
         self.register_failure: tuple[int, dict[str, Any]] | None = None
@@ -241,7 +242,9 @@ async def serve_protected_mcp(fake: FakeAS) -> AsyncIterator[tuple[str, str]]:
                 resource_server_url=f"{base}/mcp",
                 validate_token_resource=False,  # one resource per fake; nothing to confuse
             )
-            return build("crm", token_verifier=fake, auth=auth).streamable_http_app()
+            return build(
+                "crm", seen_headers=fake.seen_headers, token_verifier=fake, auth=auth
+            ).streamable_http_app()
 
         async with serve_asgi(mcp_app) as base:
             yield issuer, f"{base}/mcp"

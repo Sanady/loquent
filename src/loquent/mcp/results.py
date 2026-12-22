@@ -1,5 +1,6 @@
-"""Turn an MCP ``CallToolResult`` into the text a model sees: joined, summarised, capped.
+"""Turn an MCP ``CallToolResult`` into the text a model sees: joined, redacted, capped.
 
+Redaction always comes before capping, so a secret that straddles the cut never leaks in part.
 Duck-typed over the SDK's content models, so this module never imports the SDK.
 """
 
@@ -7,9 +8,14 @@ from __future__ import annotations
 
 import base64
 import binascii
+import codecs
 import json
+import math
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from loquent.mcp.redact import Redactor
 
 SUMMARY_CHARS = 120
 _TEXTUAL = ("application/json", "application/xml", "application/yaml", "application/javascript")
@@ -19,7 +25,7 @@ _TEXTUAL = ("application/json", "application/xml", "application/yaml", "applicat
 class ToolOutcome:
     """What one MCP tool call produced, ready for the model and the event log.
 
-    ``bytes`` is the size of the full result text before capping. ``input_required`` and
+    ``bytes`` is the size of the full (redacted) result text before capping. ``input_required`` and
     ``request_state`` are set when the server asked for user input (MRTR) instead of
     answering; ``text`` is then empty.
     """
@@ -46,29 +52,54 @@ def _is_textual(mime: str | None) -> bool:
     return mime.startswith("text/") or mime in _TEXTUAL or mime.endswith(("+json", "+xml"))
 
 
-def _resource(res: Any) -> str:
+def _blob_text(blob: str, max_bytes: int, redactor: Redactor | None) -> tuple[str, int]:
+    """Decode a base64 text blob; returns (text, bytes left out).
+
+    A large blob is decoded only as far as the cap can show. The cut may split a secret, which
+    redaction then can't recognise, so the last ``longest`` characters are dropped as well.
+    """
+    size = _b64_len(blob)
+    longest = redactor.longest if redactor else 0
+    limit = max_bytes + 4 * longest  # a character is at most 4 bytes
+    if size <= limit:
+        return base64.b64decode(blob).decode("utf-8", errors="replace"), 0
+    head = "".join(blob[: limit // 3 * 4 + 4].split())
+    raw = base64.b64decode(head[: len(head) // 4 * 4])
+    text = codecs.getincrementaldecoder("utf-8")("replace").decode(raw)
+    if redactor:
+        text = redactor.redact(text)
+        text = text[: max(0, len(text) - longest)]
+    return text, max(1, size - len(text.encode()))
+
+
+def _resource(res: Any, max_bytes: int, redactor: Redactor | None) -> tuple[str, int]:
     text = getattr(res, "text", None)
     if isinstance(text, str):
-        return text
+        return text, 0
     blob = getattr(res, "blob", None) or ""
     mime = getattr(res, "mime_type", None)
     if _is_textual(mime):
         try:
-            return base64.b64decode(blob).decode("utf-8", errors="replace")
+            return _blob_text(blob, max_bytes, redactor)
         except (binascii.Error, ValueError):
             pass
-    return f"[{mime or 'application/octet-stream'}, {size_label(_b64_len(blob))}]"
+    return f"[{mime or 'application/octet-stream'}, {size_label(_b64_len(blob))}]", 0
 
 
-def _part(block: Any) -> str:
+def _part(block: Any, max_bytes: int, redactor: Redactor | None) -> tuple[str, int]:
+    """One content block as (text, bytes left out)."""
+    if getattr(block, "type", None) == "resource":
+        return _resource(getattr(block, "resource", None), max_bytes, redactor)
+    return _simple_part(block), 0
+
+
+def _simple_part(block: Any) -> str:
     kind = getattr(block, "type", None)
     if kind == "text":
         return str(getattr(block, "text", ""))
     if kind in ("image", "audio"):
         mime = getattr(block, "mime_type", None) or kind
         return f"[{mime}, {size_label(_b64_len(getattr(block, 'data', '') or ''))}]"
-    if kind == "resource":
-        return _resource(getattr(block, "resource", None))
     if kind == "resource_link":
         return f"[resource: {getattr(block, 'uri', '')}]"
     return f"[{kind or 'unknown'} content]"
@@ -81,23 +112,39 @@ def summarize(text: str) -> str:
     return line if len(line) <= SUMMARY_CHARS else line[: SUMMARY_CHARS - 1] + "…"
 
 
-def cap(text: str, max_bytes: int) -> tuple[str, int]:
-    """UTF-8-safe cap of ``text`` to ``max_bytes``; returns (text, full size in bytes)."""
+def cap(text: str, max_bytes: int, *, omitted: int = 0) -> tuple[str, int]:
+    """UTF-8-safe cap of ``text`` to ``max_bytes``; returns (text, full size in bytes).
+
+    ``omitted`` counts bytes that were already left out after ``text``.
+    """
     raw = text.encode("utf-8", errors="replace")  # lone surrogates become "?"
-    total = len(raw)
-    if total <= max_bytes:
+    total = len(raw) + omitted
+    if total <= max_bytes and not omitted:
         return raw.decode("utf-8"), total
     shown = raw[:max_bytes].decode("utf-8", errors="ignore")  # drop a split last character
-    note = f"\n[truncated: {max_bytes // 1024} KB of {round(total / 1024)} KB shown]"
+    note = f"\n[truncated: {max_bytes // 1024} KB of {math.ceil(total / 1024)} KB shown]"
     return shown + note, total
 
 
-def to_outcome(call_result: Any, *, max_bytes: int) -> ToolOutcome:
-    parts = [_part(b) for b in (getattr(call_result, "content", None) or [])]
+def to_outcome(
+    call_result: Any, *, max_bytes: int, redactor: Redactor | None = None
+) -> ToolOutcome:
+    parts: list[str] = []
+    omitted = 0
+    for block in getattr(call_result, "content", None) or []:
+        text, cut = _part(block, max_bytes, redactor)
+        if omitted:  # past a cut blob nothing more is shown, only counted
+            omitted += 1 + len(text.encode("utf-8", errors="replace")) + cut
+        else:
+            parts.append(text)
+            omitted = cut
     structured = getattr(call_result, "structured_content", None)
     if not parts and structured is not None:
         parts = [json.dumps(structured, ensure_ascii=False, default=str)]
-    text, total = cap("\n".join(parts), max_bytes)
+    text = "\n".join(parts)
+    if redactor:
+        text = redactor.redact(text)
+    text, total = cap(text, max_bytes, omitted=omitted)
     return ToolOutcome(
         text=text,
         is_error=bool(getattr(call_result, "is_error", False)),

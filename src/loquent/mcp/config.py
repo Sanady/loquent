@@ -10,7 +10,14 @@ from collections.abc import Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    ValidationError,
+    model_validator,
+)
 
 from loquent.settings import is_loopback_url
 
@@ -120,6 +127,8 @@ Auth = NoneAuth | HeaderAuth | OAuthApp | OAuthUser | CustomAuth
 
 
 class ToolRules(_Model):
+    """Glob lists over tool names. ``allow`` limits which tools are offered; it approves none."""
+
     allow: list[str] = []
     deny: list[str] = []
     ask: list[str] = []
@@ -139,6 +148,8 @@ class MCPServer(BaseModel):
     tools: ToolRules = Field(default_factory=ToolRules)
     timeout_s: float = Field(60, gt=0)
     max_result_kb: int = Field(100, gt=0)
+    # Values that came into ``env`` through a ``${VAR}`` reference: always treated as secret.
+    _env_refs: list[str] = PrivateAttr(default_factory=list)
 
     @model_validator(mode="before")
     @classmethod
@@ -217,6 +228,17 @@ def _expand(value: Any, environ: Mapping[str, str], name: str) -> Any:
     return value
 
 
+def _env_refs(env: Any, environ: Mapping[str, str], name: str) -> list[str]:
+    """What ``${VAR}`` references put into ``env``: each variable's value and the whole entry."""
+    out: list[str] = []
+    for value in env.values() if isinstance(env, dict) else ():
+        if isinstance(value, str):
+            used = [environ[m.group(2)] for m in _VAR.finditer(value) if not m.group(1)]
+            if used:
+                out += [*used, _expand(value, environ, name)]
+    return out
+
+
 def _resolve_entry(name: str, raw: Any, environ: Mapping[str, str]) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise MCPConfigError(f"mcp server {name!r}: expected an object")
@@ -257,13 +279,15 @@ def load_mcp_config(path: Path, environ: Mapping[str, str]) -> list[MCPServer]:
     for name, raw in entries.items():
         body = _resolve_entry(name, raw, environ)
         try:
-            servers.append(MCPServer.model_validate({**body, "name": name}))
+            server = MCPServer.model_validate({**body, "name": name})
         except ValidationError as e:
             details = "; ".join(
                 f"{'.'.join(str(x) for x in err['loc']) or 'config'}: {err['msg']}"
                 for err in e.errors()
             )
             raise MCPConfigError(f"mcp server {name!r}: {details}") from e
+        server._env_refs = _env_refs(raw.get("env"), environ, name)
+        servers.append(server)
     return servers
 
 

@@ -18,18 +18,27 @@ import pytest
 from fake_as import FakeAS, serve_protected_mcp
 from mcp.types import (
     AudioContent,
+    BlobResourceContents,
     CallToolResult,
+    ElicitRequest,
     EmbeddedResource,
+    InputRequiredResult,
     ResourceLink,
     TextContent,
     TextResourceContents,
     ToolAnnotations,
 )
-from servers import build, free_socket, serve_mcp
+from servers import build, free_socket, serve_asgi, serve_mcp
+from starlette.applications import Starlette
+from starlette.responses import PlainTextResponse
+from starlette.routing import Route
 
 from loquent import App
-from loquent.mcp.config import MCPServer, OAuthApp, ToolRules
-from loquent.mcp.manager import Identity, MCPManager, resolve_approval
+from loquent.mcp import manager as manager_mod
+from loquent.mcp import results as results_mod
+from loquent.mcp.config import MCPServer, OAuthApp, ToolRules, load_mcp_config
+from loquent.mcp.manager import Identity, MCPManager, resolve_approval, stdio_env
+from loquent.mcp.redact import Redactor, server_secrets
 from loquent.mcp.results import to_outcome
 from loquent.settings import Settings
 
@@ -46,8 +55,8 @@ def http(url: str, name: str = "web", **kw) -> MCPServer:
 
 
 @asynccontextmanager
-async def manager(*servers: MCPServer):
-    m = MCPManager(list(servers), None, Settings())
+async def manager(*servers: MCPServer, **kw):
+    m = MCPManager(list(servers), None, Settings(), **kw)
     try:
         yield m
     finally:
@@ -58,7 +67,31 @@ def by_exposed(tools):
     return {t.exposed: t for t in tools}
 
 
+class Clock:
+    """An injected monotonic clock that only moves when told to."""
+
+    def __init__(self) -> None:
+        self.now = 1000.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
 def gone(pid: int) -> bool:
+    if sys.platform == "win32":  # os.kill(pid, 0) would terminate the process there
+        import ctypes
+
+        k32 = ctypes.WinDLL("kernel32")
+        k32.OpenProcess.restype = ctypes.c_void_p
+        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
+        if not handle:
+            return True
+        try:
+            return k32.WaitForSingleObject(handle, 0) == 0  # WAIT_OBJECT_0: it has exited
+        finally:
+            k32.CloseHandle(handle)
     try:
         os.kill(pid, 0)
     except ProcessLookupError:
@@ -108,19 +141,49 @@ async def test_http_list_and_call():
 
 async def test_header_auth_sent():
     headers = {"Authorization": "Bearer tok-header-1", "X-Team": "blue"}
-    async with serve_mcp() as url, manager(http(url, headers=headers)) as m:
+    seen: list[dict[str, str]] = []
+    async with (
+        serve_mcp(build(seen_headers=seen)) as url,
+        manager(http(url, headers=headers)) as m,
+    ):
         out = await m.call(APP, "web__secret_echo", {})
-        seen = json.loads(out.text)
-        assert seen["authorization"] == "Bearer tok-header-1"
-        assert seen["x-team"] == "blue"
+        assert seen[-1]["authorization"] == "Bearer tok-header-1"
+        assert seen[-1]["x-team"] == "blue"
+        # A successful result that repeats the credential is masked too.
+        assert not out.is_error and "authorization" in out.text
+        assert "tok-header-1" not in out.text and "tok-header-1" not in out.summary
 
 
 async def test_stdio_env_minimal(monkeypatch):
     monkeypatch.setenv("LOQUENT_TEST_LEAK", "should-not-pass")
     monkeypatch.setenv("HOME", "/home/somebody")
-    async with manager(stdio(env={"FOO": "bar"})) as m:
-        out = await m.call(APP, "files__env", {})
-        assert json.loads(out.text) == ["FOO", "PATH"]
+    server = stdio(env={"FOO": "bar"})
+    async with manager(server) as m:
+        names = set(json.loads((await m.call(APP, "files__env", {})).text))
+    if sys.platform == "linux":
+        assert names == {"FOO", "PATH"}
+    else:  # the OS and Python's launcher add names of their own at startup
+        assert set(stdio_env(server)) <= names
+        assert not {"LOQUENT_TEST_LEAK", "HOME"} & names
+
+
+def test_stdio_env_builder(monkeypatch):
+    kept = ("PATH", "SYSTEMROOT", "SYSTEMDRIVE", "COMSPEC", "PATHEXT", "TEMP", "TMP")
+    for name in (*kept, "USERNAME", "SECRET_THING"):
+        monkeypatch.setenv(name, f"os-{name}")
+    monkeypatch.setattr(sys, "platform", "linux")
+    assert stdio_env(stdio(env={"FOO": "bar"})) == {"PATH": "os-PATH", "FOO": "bar"}
+    monkeypatch.setattr(sys, "platform", "win32")
+    env = stdio_env(stdio(env={"FOO": "bar", "Path": "mine", "TEMP": "t"}))
+    # Names are case-insensitive on Windows: the configured spelling replaces ours.
+    assert env == {
+        **{n: f"os-{n}" for n in kept if n not in ("PATH", "TEMP")},
+        "FOO": "bar",
+        "Path": "mine",
+        "TEMP": "t",
+    }
+    monkeypatch.delenv("COMSPEC")
+    assert "COMSPEC" not in stdio_env(stdio())
 
 
 async def test_app_oauth_client_credentials(monkeypatch):
@@ -212,8 +275,13 @@ RO = ToolAnnotations(read_only_hint=True)
         (rules(approval="auto", ask=["create_*"]), "create_x", RO, "ask"),
         (rules(deny=["x*"], ask=["x*"], allow=["x*"]), "xy", RO, "deny"),  # deny first
         (rules(ask=["x*"], allow=["x*"]), "xy", RO, "ask"),  # then ask
-        (rules(allow=["search*"]), "search_web", None, "auto"),  # then allow
-        (rules(allow=["search*"], approval="ask"), "search_web", None, "auto"),
+        (rules(ask=["x*"], allow=["y*"], approval="auto"), "xy", RO, "ask"),  # ask lists it
+        # Being on the allow list offers the tool; it does not approve it.
+        (rules(allow=["del*"]), "delete_all", None, "ask"),
+        (rules(allow=["search*"]), "search_web", RO, "auto"),
+        (rules(allow=["search*"], approval="ask"), "search_web", RO, "ask"),
+        (rules(allow=["search*"], approval="auto"), "search_web", None, "auto"),
+        (rules(allow=["search*"], approval="deny"), "search_web", RO, "deny"),
         (rules(allow=["search*"]), "lookup", RO, "deny"),  # allow-list: unlisted is denied
         (rules(allow=["search*"], approval="auto"), "lookup", None, "deny"),
         (rules(deny=["a?c"]), "abc", RO, "deny"),
@@ -375,7 +443,7 @@ async def test_crashed_stdio_child_recreated_on_next_call():
         second = int((await m.call(APP, "files__pid", {})).text)
         assert second != first
         # A child killed while idle is noticed and replaced on the next call too.
-        os.kill(second, signal.SIGKILL)
+        os.kill(second, getattr(signal, "SIGKILL", signal.SIGTERM))  # Windows: both are hard
         assert await wait_gone(second)
         await asyncio.sleep(0.2)  # the session notices the closed pipe asynchronously
         out = await m.call(APP, "files__pid", {})
@@ -393,6 +461,171 @@ async def test_app_owns_manager_and_closes_it(tmp_path):
     async with app.lifespan():
         pid = int((await app.mcp.call(APP, "files__pid", {})).text)
     assert await wait_gone(pid)
+
+
+TOKEN = "hdr-SECRET-0001"
+
+
+async def test_secret_across_the_cap_is_redacted():
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with serve_mcp() as url, manager(http(url, headers=headers, max_result_kb=1)) as m:
+        text = "x" * (1024 - 8) + TOKEN + "y" * 2000
+        out = await m.call(APP, "web__echo", {"text": text})
+        assert not out.is_error and "[truncated: 1 KB of 3 KB shown]" in out.text
+        assert "hdr-" not in out.text
+
+
+def blob_result(data: bytes) -> CallToolResult:
+    res = BlobResourceContents(
+        uri="file:///t.txt", mime_type="text/plain", blob=base64.b64encode(data).decode()
+    )
+    return CallToolResult(
+        content=[
+            EmbeddedResource(type="resource", resource=res),
+            TextContent(type="text", text="after"),
+        ]
+    )
+
+
+def test_large_text_blob_decoded_in_part_and_redacted(monkeypatch):
+    decoded: list[int] = []
+    real = base64.b64decode
+
+    def spy(data, *a, **kw):
+        decoded.append(len(data))
+        return real(data, *a, **kw)
+
+    monkeypatch.setattr(results_mod.base64, "b64decode", spy)
+    redactor = Redactor([TOKEN])
+    # Every alignment, so the end of the decoded prefix falls at each point of a secret.
+    # Text made only of secrets also shrinks below the cap once masked.
+    for pad in range(len(TOKEN)):
+        data = b"-" * pad + TOKEN.encode() * 20_000
+        out = to_outcome(blob_result(data), max_bytes=1024, redactor=redactor)
+        body, note = out.text.split("\n[truncated: ")
+        assert set(body) <= {"-", "*"}, body[-30:]
+        assert note == f"1 KB of {-(-out.bytes // 1024)} KB shown]"
+        assert len(data) <= out.bytes <= len(data) + 10
+        assert "after" not in out.text  # nothing jumps the gap
+    assert max(decoded) < 4096
+
+
+def test_truncation_note_rounds_the_total_up():
+    res = CallToolResult(content=[TextContent(type="text", text="x" * 1100)])
+    assert to_outcome(res, max_bytes=1024).text.endswith("[truncated: 1 KB of 2 KB shown]")
+
+
+async def test_input_required_messages_redacted():
+    ask = ElicitRequest.model_validate(
+        {
+            "method": "elicitation/create",
+            "params": {
+                "mode": "form",
+                "message": f"use {TOKEN}?",
+                "requestedSchema": {"type": "object", "properties": {}},
+            },
+        }
+    )
+    result = InputRequiredResult(input_requests={"k1": ask}, request_state=f"opaque-{TOKEN}")
+    server = http("https://x.example/mcp", headers={"X-Key": TOKEN})
+    async with manager(server) as m:
+        out = m._outcome(server, result)
+    assert TOKEN not in json.dumps(out.input_required)
+    assert out.input_required[0]["key"] == "k1"
+    assert out.request_state == f"opaque-{TOKEN}"  # opaque: has to go back unchanged
+
+
+def test_url_credentials_are_secrets():
+    server = http("https://bob:hunter22@host/mcp?key=abc123secret&sig=a%2Fb%2Bc9")
+    r = Redactor(server_secrets(server))
+    text = r.redact(f"GET {server.url} failed; hunter22 abc123secret a/b+c9 a%2Fb%2Bc9")
+    for secret in ("hunter22", "abc123secret", "a/b+c9", "a%2Fb%2Bc9"):
+        assert secret not in text
+    assert "host/mcp" in text
+    only_user = http("https://tok-as-user@host/mcp")
+    assert "tok-as-user" not in Redactor(server_secrets(only_user)).redact(only_user.url)
+
+
+async def test_url_credentials_not_logged(caplog):
+    caplog.set_level(logging.DEBUG)
+    async with serve_mcp() as url:
+        secret_url = url.replace("//", "//bob:hunter22@") + "?key=abc123secret"
+        async with manager(http(secret_url)) as m:
+            assert (await m.call(APP, "web__echo", {"text": "hi"})).text == "hi"
+    assert any(r.name == "httpx2" and "/mcp" in r.getMessage() for r in caplog.records)
+    assert "hunter22" not in caplog.text and "abc123secret" not in caplog.text
+
+
+def test_only_secret_looking_env_values_are_masked(tmp_path):
+    f = tmp_path / "mcp.json"
+    env = {"LOG": "info", "API_TOKEN": "literal-1", "DSN": "db://${DBPW}@h", "E": "$${DBPW}"}
+    f.write_text(json.dumps({"mcpServers": {"a": {"command": "x", "env": env}}}))
+    (server,) = load_mcp_config(f, {"DBPW": "pw-from-env"})
+    r = Redactor(server_secrets(server))
+    assert r.redact("info literal-1 pw-from-env db://pw-from-env@h ${DBPW}") == (
+        "info *** *** *** ${DBPW}"
+    )
+
+
+async def test_idle_session_closed(monkeypatch):
+    monkeypatch.setattr(manager_mod, "IDLE_CHECK_S", 0.01)
+    clock = Clock()
+    async with manager(stdio(), clock=clock) as m:
+        pid = int((await m.call(APP, "files__pid", {})).text)
+        clock.now += 599
+        await asyncio.sleep(0.1)
+        assert int((await m.call(APP, "files__pid", {})).text) == pid  # used again: timer restarts
+        clock.now += 599
+        await asyncio.sleep(0.1)
+        assert not gone(pid)
+        clock.now += 1
+        assert await wait_gone(pid)
+        assert int((await m.call(APP, "files__pid", {})).text) != pid
+
+
+async def test_idle_timeout_spares_a_call_in_flight(monkeypatch):
+    monkeypatch.setattr(manager_mod, "IDLE_CHECK_S", 0.01)
+    clock = Clock()
+    async with serve_mcp() as url, manager(http(url), clock=clock) as m:
+        await m.tools_for(APP)
+        (conn,) = m._conns.values()
+        call = asyncio.create_task(m.call(APP, "web__slow", {"seconds": 0.4}))
+        await asyncio.sleep(0.1)
+        clock.now += 10_000
+        assert (await call).text == "done"
+        await asyncio.sleep(0.1)
+        assert not conn.dead  # the idle time counts from the end of the call
+        clock.now += 600
+        await asyncio.sleep(0.1)
+        assert conn.dead and not m._conns
+
+
+async def test_failed_connect_not_retried_for_30_s():
+    hits: list[str] = []
+
+    async def down(request):
+        hits.append(request.url.path)
+        return PlainTextResponse("down", status_code=503)
+
+    app = Starlette(routes=[Route("/{path:path}", down, methods=["GET", "POST"])])
+
+    clock = Clock()
+    async with (
+        serve_asgi(lambda _base: app) as base,
+        manager(http(f"{base}/mcp"), clock=clock) as m,
+    ):
+        assert await m.tools_for(APP, budget_s=5) == []
+        first = len(hits)
+        assert first
+        clock.now += 29
+        assert await m.tools_for(APP, budget_s=5) == []
+        assert len(hits) == first
+        assert (await m.call(APP, "web__echo", {"text": "x"})).is_error
+        assert len(hits) > first  # an explicit call still tries
+        second = len(hits)
+        clock.now += 30
+        assert await m.tools_for(APP, budget_s=5) == []
+        assert len(hits) > second
 
 
 def test_identity():

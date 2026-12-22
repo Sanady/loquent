@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 from contextlib import asynccontextmanager
 from urllib.parse import parse_qs, urlsplit
@@ -551,10 +550,11 @@ async def test_redirects_stay_on_the_origin():
 # --- through the manager -----------------------------------------------------------------
 
 
-async def headers_of(m: MCPManager, user: str) -> dict:
+async def headers_of(e, m: MCPManager, user: str) -> dict:
+    """The headers the MCP server received (the result itself comes back redacted)."""
     out = await m.call(Identity.user(user), "gh__secret_echo", {})
     assert not out.is_error, out.text
-    return json.loads(out.text)
+    return e.fake.seen_headers[-1]
 
 
 async def test_manager_uses_each_users_own_token():
@@ -569,7 +569,7 @@ async def test_manager_uses_each_users_own_token():
             for user, account in (("u1", "alice"), ("u2", "bob")):
                 assert await m.is_connected(Identity.user(user), "gh")
                 assert "gh__echo" in {t.exposed for t in await m.tools_for(Identity.user(user))}
-                token = (await headers_of(m, user))["authorization"].removeprefix("Bearer ")
+                token = (await headers_of(e, m, user))["authorization"].removeprefix("Bearer ")
                 assert e.fake.accounts[token] == account
             assert not await m.is_connected(Identity.app(), "gh")
             assert not await m.is_connected(Identity.user("u3"), "gh")
@@ -577,7 +577,7 @@ async def test_manager_uses_each_users_own_token():
             await m.oauth.disconnect(e.server, "u1")
             out = await m.call(Identity.user("u1"), "gh__echo", {"text": "x"})
             assert out.is_error and "not connected" in out.text
-            await headers_of(m, "u2")
+            await headers_of(e, m, "u2")
         finally:
             await m.aclose()
 
@@ -587,10 +587,10 @@ async def test_manager_follows_other_replicas():
         m = e.manager()
         try:
             await e.connect(account="alice")
-            await headers_of(m, "u1")
+            await headers_of(e, m, "u1")
             first = next(iter(m._conns.values()))
             await e.connect(account="bob")  # reconnected elsewhere as someone else
-            token = (await headers_of(m, "u1"))["authorization"].removeprefix("Bearer ")
+            token = (await headers_of(e, m, "u1"))["authorization"].removeprefix("Bearer ")
             assert e.fake.accounts[token] == "bob"
             assert first.dead  # never the old account's session
             await e.replica().disconnect(e.server, "u1")
@@ -606,9 +606,9 @@ async def test_manager_refreshes_on_401_then_gives_up(monkeypatch):
         m = e.manager()
         try:
             await e.connect("u1", m.oauth)
-            await headers_of(m, "u1")
+            await headers_of(e, m, "u1")
             e.fake.tokens.clear()  # access tokens revoked early
-            await headers_of(m, "u1")
+            await headers_of(e, m, "u1")
             assert e.fake.refreshes == 1
             e.fake.tokens.clear()
             e.fake.refresh_tokens.clear()
