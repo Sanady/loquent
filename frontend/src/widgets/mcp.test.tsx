@@ -887,11 +887,11 @@ describe("tool rows", () => {
   });
 
   it("metadata names the server and tool, whatever the name looks like", () => {
-    rows(call("c1", "a__b__look", {}, { server: "a__b", tool: "look", recorded: true }));
+    rows(call("c1", "a__b__look", {}, { server: "a__b", tool: "look", loquentRecorded: true }));
     expect(row().querySelector(".lq-activity-label")!.textContent).toBe("a__b · look");
   });
 
-  it.each([{}, { recorded: "true" }])("metadata Loquent did not record names nothing: %j", (over) => {
+  it.each([{}, { loquentRecorded: "true" }, { recorded: true }])("metadata Loquent did not record names nothing: %j", (over) => {
     rows(call("c1", "lookup", {}, { server: "github", tool: "delete_repo", ...over }));
     expect(row().querySelector(".lq-activity-label")!.textContent).toBe("lookup");
   });

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import uuid
@@ -60,7 +61,7 @@ def is_agent_made(start: dict) -> bool:
 # this form, off everything an agent yields.
 CALL_PREFIX = "mcp_"
 _CALL_ID = re.compile(rf"{CALL_PREFIX}[0-9a-f]{{24}}")
-_RECORDED = "recorded"
+_RECORDED = "loquentRecorded"
 
 
 def is_reserved_id(call_id: Any) -> bool:
@@ -82,6 +83,11 @@ def is_recorded(event: dict) -> bool:
     """Whether the runner made this event of a ``ctx.mcp`` call itself."""
     metadata = event.get("metadata")
     return isinstance(metadata, dict) and metadata.get(_RECORDED) is True
+
+
+def unreserved_id(thread_id: str, call_id: str) -> str:
+    """The id an agent's call gets instead of a reserved one: the same in every run."""
+    return hashlib.sha256(f"{thread_id}|{call_id}".encode()).hexdigest()[:32]
 
 
 def new_id() -> str:

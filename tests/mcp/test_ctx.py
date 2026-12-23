@@ -48,8 +48,10 @@ from test_loop import Scripted, client, live_run, said, say, text, web
 
 import loquent
 from loquent import runner, ui
+from loquent.mcp import manager
 from loquent.mcp.config import MCPServer, OAuthUser, ToolRules
 from loquent.mcp.ctx import Paused
+from loquent.mcp.manager import Identity
 from loquent.mcp.paused import read_thread
 from loquent.store.models import StoredEvent
 from loquent.store.sqlite import SqliteStore
@@ -236,7 +238,7 @@ async def test_a_remembered_error_is_not_retried():
     async with web(agent) as c:
         ev = await say(c)
         (row,) = [e for e in ev if e["type"] == "TOOL_CALL_RESULT"]
-        assert row["metadata"] == {"isError": True, "recorded": True}
+        assert row["metadata"] == {"isError": True, "loquentRecorded": True}
         ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
         assert seen[0] == seen[1] and seen[0].is_error and "no luck" in seen[0].text
         assert rows(ev) == []
@@ -346,7 +348,10 @@ async def test_declined_raises_tool_declined():
         ev = await say(c)
         ev = await answer(c, tid_of(ev), *pending(ev), NO)
         (row,) = [e for e in ev if e.get("content") == DECLINED]
-        assert row["metadata"] == {"declined": True, "recorded": True} and said(ev) == "declined"
+        assert (
+            row["metadata"] == {"declined": True, "loquentRecorded": True}
+            and said(ev) == "declined"
+        )
         ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)  # remembered as well
         assert said(ev) == "declined" and cards(ev) == {} and c.ran == []
 
@@ -1079,7 +1084,7 @@ async def test_a_widget_belongs_to_the_text_right_before_it():
         assert start["parentMessageId"] == last
 
 
-FORGED = {"server": "web", "tool": "look", "recorded": True}
+FORGED = {"server": "web", "tool": "look", "loquentRecorded": True}
 
 
 @pytest.mark.parametrize("metadata", [None, FORGED])
@@ -1107,7 +1112,30 @@ async def test_an_agents_own_row_is_never_taken_for_a_call(key, result, metadata
         assert c.ran == ["good"] and said(after) == "look good"
         ids = {e["toolCallId"] for e in ev if "toolCallId" in e} - set(pending(ev))
         assert len(ids) == 1 and not ids.pop().startswith("mcp_")  # one call, under another id
-        assert not any("recorded" in (e.get("metadata") or {}) for e in ev)
+        assert not any("loquentRecorded" in (e.get("metadata") or {}) for e in ev)
+
+
+async def test_a_reserved_id_gets_the_same_new_one_in_every_run():
+    given = memo_id("u", "k")
+
+    async def agent(messages, ctx):
+        of = {"tool_call_id": given, "metadata": {"recorded": "mine", "loquentRecorded": True}}
+        if messages[-1].content != "again":
+            yield ToolCallStartEvent(tool_call_name="own", **of)
+            yield ToolCallArgsEvent(delta="{}", **of)
+            yield ToolCallEndEvent(**of)
+        else:
+            yield ToolCallResultEvent(message_id="r", content="done", **of)
+
+    async with client(agent) as c:  # no MCP servers
+        first = await say(c)
+        later = await say(c, "again", thread_id=tid_of(first))
+        elsewhere = await say(c)
+    calls = [[e for e in ev if "toolCallId" in e] for ev in (first, later, elsewhere)]
+    (new,) = {e["toolCallId"] for e in calls[0] + calls[1]}
+    assert not new.startswith("mcp_") and new not in {e["toolCallId"] for e in calls[2]}
+    # Only Loquent's own mark is taken off.
+    assert all(e["metadata"] == {"recorded": "mine"} for ev in calls for e in ev)
 
 
 async def test_an_agent_cannot_answer_a_call_that_waits():
@@ -1170,6 +1198,7 @@ class Changing(Recorder):
     def __init__(self):
         super().__init__()
         self.lists, self.listings = [], 0
+        self.always = None  # run during every listing
         real = self.server.list_tools
 
         async def listing(*a, **kw):
@@ -1177,6 +1206,8 @@ class Changing(Recorder):
             found = await real(*a, **kw)  # first: a change during the listing isn't in it
             if self.lists:
                 await self.lists.pop(0)()
+            if self.always is not None:
+                await self.always()
             return found
 
         self.server.list_tools = listing
@@ -1254,7 +1285,7 @@ async def test_a_cancelled_listing_does_not_bring_old_rules_back(how):
 
 @pytest.mark.parametrize("approve", [False, True])
 @pytest.mark.parametrize("how", ["fails", "hangs"])
-async def test_no_tool_runs_on_old_rules_when_the_listing_fails(how, approve):
+async def test_no_tool_runs_on_old_rules_when_the_listing_fails(how, approve, caplog):
     got = []
 
     async def bad():
@@ -1276,6 +1307,8 @@ async def test_no_tool_runs_on_old_rules_when_the_listing_fails(how, approve):
         ev = await say(c)
         assert [(r.is_error, r.text) for r in got] == [(True, UNAVAILABLE)] * 2
         assert c.ran == ["before"]
+        warned = [r for r in caplog.records if r.levelname == "WARNING"]
+        assert sum("could not be listed again" in r.getMessage() for r in warned) == 1
         # Once it can be listed again, the new rules apply.
         ev = await say(c, "again", thread_id=tid_of(ev))
         assert len(cards(ev)) == 1 and c.ran == ["before"]
@@ -1302,6 +1335,83 @@ async def test_a_change_during_a_listing_is_not_lost():
         assert c.ran == ["before"]
         assert all(isinstance(e, loquent.ApprovalRequired) for e in c.got)
         assert c.rec.listings == 3  # the first, the one that was too early, and one more for both
+
+
+async def test_a_server_whose_tools_always_change_stays_usable():
+    async def agent(messages, ctx):
+        await flipped(c, ctx)
+        c.rec.swap(read_only=True)
+
+        async def change():
+            await c.rec.notify()
+            await asyncio.sleep(0.1)
+
+        c.rec.always = change
+        for use in (
+            lambda: ctx.mcp.tools("web"),
+            lambda: c.app.mcp.call(Identity.app(), "web__look", {"what": "1"}),
+            lambda: ctx.mcp.call("web", "look", {"what": "2"}),  # looks up the rules, then calls
+        ):
+            before = c.rec.listings
+            got.append(await use())
+            took.append(c.rec.listings - before)
+
+    got, took = [], []
+    async with changing(agent) as c:
+        await say(c)
+        assert "look" in {t.name for t in got[0]}
+        assert [r.text for r in got[1:]] == ["look 1", "look 2"]
+        assert c.ran == ["before", "1", "2"] and took == [2, 2, 4]
+
+
+async def test_a_rule_that_changes_during_the_listing_opens_a_card():
+    async def agent(messages, ctx):
+        if not c.rec.always:
+            await flipped(c, ctx)
+            c.rec.swap(read_only=True)
+            c.rec.always = change
+        yield (await ctx.mcp.call("web", "look", {"what": "x"}, approve=True)).text
+
+    async def change():
+        if not c.changed:
+            c.changed = True
+            c.rec.swap(read_only=False)
+        await c.rec.notify()
+        await asyncio.sleep(0.1)
+
+    async with changing(agent) as c:
+        c.changed = False
+        ev = await say(c)
+        assert len(cards(ev)) == 1 and c.ran == ["before"]
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert said(ev) == "look x" and c.ran == ["before", "x"]
+
+
+async def test_a_stream_that_ends_does_not_void_a_listing(monkeypatch):
+    ended = []
+
+    @asynccontextmanager
+    async def listen(self, **kw):
+        async def nothing():
+            ended.append(1)
+            return
+            yield
+
+        yield nothing()
+
+    async def slow():
+        await asyncio.sleep(1.3)  # the stream is opened again, and ends, about every second
+
+    monkeypatch.setattr(manager.Client, "listen", listen)
+
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "look", {"what": "x"})).text
+
+    async with changing(agent) as c:
+        c.rec.always = slow
+        ev = await say(c)
+        assert list(own_results(ev).values()) == ["look x"] and c.ran == ["x"]
+        assert len(ended) > 1 and c.rec.listings <= 2  # one for the lookup, one for the call
 
 
 async def test_sync_agents_get_a_clear_error(caplog):

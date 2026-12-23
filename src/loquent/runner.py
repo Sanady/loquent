@@ -52,6 +52,7 @@ from loquent.protocol import (
     mark_agent_call,
     mark_recorded,
     new_id,
+    unreserved_id,
 )
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
@@ -290,7 +291,6 @@ class _Runner:
         # Texts ended early for a tool row, by the agent's id for them: how they started, and the
         # id under which the text goes on after the row.
         self.split_texts: dict[str, tuple[TextMessageStartEvent, str]] = {}
-        self.unreserved: dict[str, str] = {}  # reserved call ids the agent used -> new ones
         self.terminated = False
         now = clock()
         self.last_flush = now
@@ -875,11 +875,11 @@ class _Runner:
         return event.model_copy(update={"message_id": current})
 
     def unreserved_call_id(self, event: BaseEvent) -> BaseEvent:
-        """Give a call of the agent's with an id like those of ``ctx.mcp`` calls a new one."""
+        """Give a call of the agent's with an id like those of ``ctx.mcp`` calls another."""
         given = getattr(event, "tool_call_id", None)
         if not is_reserved_id(given):
             return event
-        new = self.unreserved.setdefault(given, new_id())
+        new = unreserved_id(self.run.thread_id, given)
         return event.model_copy(update={"tool_call_id": new})
 
     def unique_call_id(self, event: BaseEvent, renamed: dict[str, str]) -> BaseEvent:

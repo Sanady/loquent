@@ -120,8 +120,8 @@ function callItem(id: string, name: string, meta: Record<string, unknown>): Item
   if (widget) return { kind: "widget", id, widget, args: "", argsComplete: false };
   if (pluginWidgets.has(name)) return { kind: "widget", id, widget: "plugin", tool: name, args: "", argsComplete: false };
   // Only Loquent's own mark makes the names true: an agent can write any metadata it likes.
-  const { server, tool, recorded } = meta;
-  const origin = recorded === true && typeof server === "string" && typeof tool === "string" ? { origin: { server, tool } } : {};
+  const { server, tool, loquentRecorded } = meta;
+  const origin = loquentRecorded === true && typeof server === "string" && typeof tool === "string" ? { origin: { server, tool } } : {};
   return { kind: "tool", id, name, args: "", status: "running", ...origin };
 }
 

@@ -89,7 +89,6 @@ log = logging.getLogger("loquent.mcp")
 Approval = Literal["auto", "ask", "deny"]
 BAD_ARGUMENTS = "The tool arguments were not a valid JSON object."
 TOOL_TTL_S = 300.0
-MAX_LISTINGS = 5  # in a row, for a server whose tools change during each
 WARN_EVERY_S = 60.0
 CLOSE_TIMEOUT_S = 10.0
 IDLE_TIMEOUT_S = 600.0
@@ -332,8 +331,9 @@ class _Conn:
         self.task: asyncio.Task[None] | None = None
         self.tools: list[mt.Tool] | None = None
         self.tools_at = 0.0
-        self.changes = 0  # how often the server said, or may have said, that they changed
-        self.tools_change = 0  # ``changes`` when the listing of ``tools`` began
+        self.changes = 0  # how often the server said that its tools changed
+        self.gaps = 0  # how often it may have said so unheard, since the stream had ended
+        self.tools_as_of = (0, 0)  # ``changes`` and ``gaps`` when the listing of ``tools`` began
         self.listing: asyncio.Task[None] | None = None  # shared by everyone who waits for it
         self.listing_note: RefusalNote | None = None
         self.users = 0  # listings and calls using the session right now
@@ -352,7 +352,12 @@ class _Conn:
 
     @property
     def stale(self) -> bool:
-        return self.tools_change != self.changes
+        return self.tools_as_of != (self.changes, self.gaps)
+
+    @property
+    def changed(self) -> bool:
+        """Whether the server said that the tools changed since they were listed."""
+        return self.tools_as_of[0] != self.changes
 
     def invalidate(self) -> None:
         self.changes += 1
@@ -561,6 +566,7 @@ class MCPManager:
             return replace(error_outcome(UNAVAILABLE), moved=True)
         except TimeoutError:
             if phase.relisting:  # not run: nobody knows yet whether it may
+                self._warn_unlisted(server, "timed out")
                 return error_outcome(UNAVAILABLE)
             return error_outcome(f"The MCP tool {exposed} timed out after {server.timeout_s:g} s.")
         except NoConnection:
@@ -840,14 +846,16 @@ class MCPManager:
         raise AssertionError("unreachable")  # pragma: no cover
 
     async def _tools_of(self, conn: _Conn) -> list[mt.Tool]:
-        """The session's tools as they are now, never a list known to be outdated.
+        """The session's tools: never a list that was outdated before it was asked for.
 
         Everyone who needs the list waits for the same listing, which goes on when they give up.
+        If the tools change during it, they are listed once more, and that list will do even if
+        they change again: it is newer than the request, and stays stale for the next one.
         """
-        for _ in range(MAX_LISTINGS):
-            fresh = self._clock() - conn.tools_at < TOOL_TTL_S
-            if conn.tools is not None and fresh and not conn.stale:
-                return conn.tools
+        fresh = self._clock() - conn.tools_at < TOOL_TTL_S
+        if conn.tools is not None and fresh and not conn.stale:
+            return conn.tools
+        for _ in range(2):
             if conn.listing is None or conn.listing.done():
                 conn.listing = self._job(self._fetch_tools(conn))
             listing = conn.listing
@@ -857,15 +865,16 @@ class MCPManager:
             if (exc := listing.exception()) is not None:
                 pass_on_refusal(conn.listing_note)
                 raise exc
-        if conn.tools is not None and not conn.stale:
-            return conn.tools
-        raise _NoListing("its list of tools keeps changing")
+            if not conn.changed:  # a stream that merely ended says nothing about this list
+                break
+        assert conn.tools is not None
+        return conn.tools
 
     async def _fetch_tools(self, conn: _Conn) -> None:
         """List the tools of ``conn``. Unless that works, those it has stay outdated."""
         assert conn.client is not None
         conn.listing_note = note_refusals()
-        change = conn.changes  # one that arrives from here on may be missing from the list
+        as_of = conn.changes, conn.gaps  # later changes may be missing from the list
         tools: list[mt.Tool] = []
         cursor: str | None = None
         conn.users += 1
@@ -884,7 +893,7 @@ class MCPManager:
         finally:
             conn.users -= 1
             conn.last_used = self._clock()
-        conn.tools, conn.tools_at, conn.tools_change = tools, self._clock(), change
+        conn.tools, conn.tools_at, conn.tools_as_of = tools, self._clock(), as_of
 
     async def _tools_for_call(self, conn: _Conn, phase: _Phase) -> dict[str, mt.Tool] | None:
         """The tools by name; None when only an outdated list is to be had."""
@@ -900,9 +909,12 @@ class MCPManager:
                 raise
             if _broken(exc):
                 self._retire(conn)
-            log.warning("mcp server %r: its tools could not be listed again (%s); "
-                        "none run until they are", conn.server.name, _error_label(exc))  # fmt: skip
+            self._warn_unlisted(conn.server, _error_label(exc))
             return None
+
+    def _warn_unlisted(self, server: MCPServer, why: str) -> None:
+        self._warn(f"relist:{server.name}", f"mcp server {server.name!r}: its tools could not be "
+                   f"listed again ({why}); none run until they are")  # fmt: skip
 
     def _expose(self, listed: list[tuple[MCPServer, list[mt.Tool]]]) -> list[MCPTool]:
         by_name: dict[str, list[MCPTool]] = {}
@@ -1268,7 +1280,7 @@ class MCPManager:
             except Exception as exc:  # noqa: BLE001
                 log.debug("mcp server %r: listen ended: %s", conn.server.name,
                           self._describe(exc))  # fmt: skip
-            conn.invalidate()
+            conn.gaps += 1
             if not conn.alive:
                 self._retire(conn)  # the child exited or the server went away
                 return
