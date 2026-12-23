@@ -1017,6 +1017,13 @@ def note_refusals() -> RefusalNote:
     return note
 
 
+def pass_on_refusal(note: RefusalNote | None) -> None:
+    """Take over the reason of a request that another context made for this one."""
+    mine = _NOTE.get()
+    if mine is not None and note is not None and note.reason:
+        mine.reason = note.reason
+
+
 class UserTokenAuth(httpx2.Auth):
     """Puts one user's current access token on one MCP session's requests.
 

@@ -55,7 +55,14 @@ from pydantic import ValidationError
 from pydantic_core import PydanticSerializationError, to_json
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
-from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth, note_refusals
+from loquent.mcp.oauth import (
+    OAuthUnavailable,
+    RefusalNote,
+    UserOAuth,
+    UserTokenAuth,
+    note_refusals,
+    pass_on_refusal,
+)
 from loquent.mcp.paused import UNAVAILABLE
 from loquent.mcp.redact import (
     Redactor,
@@ -82,6 +89,7 @@ log = logging.getLogger("loquent.mcp")
 Approval = Literal["auto", "ask", "deny"]
 BAD_ARGUMENTS = "The tool arguments were not a valid JSON object."
 TOOL_TTL_S = 300.0
+MAX_LISTINGS = 5  # in a row, for a server whose tools change during each
 WARN_EVERY_S = 60.0
 CLOSE_TIMEOUT_S = 10.0
 IDLE_TIMEOUT_S = 600.0
@@ -205,6 +213,17 @@ class _Unavailable(Exception):
     """A session could not be opened; the message is already redacted."""
 
 
+class _NoListing(_Unavailable):
+    """The session is fine as far as anyone knows, but its tools could not be listed."""
+
+
+@dataclass
+class _Phase:
+    """What a call is doing, for when it times out."""
+
+    relisting: bool = False  # finding out what its tool's rules are by now
+
+
 # --- stdio environment ------------------------------------------------------------------
 
 _MINIMAL_ENV: contextvars.ContextVar[bool] = contextvars.ContextVar(
@@ -313,8 +332,10 @@ class _Conn:
         self.task: asyncio.Task[None] | None = None
         self.tools: list[mt.Tool] | None = None
         self.tools_at = 0.0
-        self.stale = False
-        self.tools_lock = asyncio.Lock()
+        self.changes = 0  # how often the server said, or may have said, that they changed
+        self.tools_change = 0  # ``changes`` when the listing of ``tools`` began
+        self.listing: asyncio.Task[None] | None = None  # shared by everyone who waits for it
+        self.listing_note: RefusalNote | None = None
         self.users = 0  # listings and calls using the session right now
         self.last_used = 0.0
         self.user_tokens: Redactor | None = None  # keeps the user's entry in the manager alive
@@ -329,8 +350,12 @@ class _Conn:
         session = getattr(self.client, "_session", None)
         return not getattr(getattr(session, "_dispatcher", None), "_closed", False)
 
+    @property
+    def stale(self) -> bool:
+        return self.tools_change != self.changes
+
     def invalidate(self) -> None:
-        self.stale = True
+        self.changes += 1
 
 
 def _leaves(exc: BaseException) -> Iterator[BaseException]:
@@ -345,6 +370,8 @@ def _broken(exc: BaseException) -> bool:
     """Whether a call failure means the session itself is unusable."""
     if isinstance(exc, MCPError):
         return exc.code == mt.CONNECTION_CLOSED
+    if isinstance(exc, _NoListing):
+        return False
     # Local encoding errors say nothing about the session, which other calls may be using.
     return not isinstance(exc, ValidationError | PydanticSerializationError | UnicodeError)
 
@@ -524,13 +551,17 @@ class MCPManager:
             return error_outcome(UNAVAILABLE)
         if not encodable([args, input_responses, request_state]):
             return error_outcome(BAD_ARGUMENTS)
+        phase = _Phase()
         try:
             async with asyncio.timeout(server.timeout_s):
                 return await self._call(server, identity, tool, args, input_responses,
-                                        request_state, allow_ask, connection)  # fmt: skip
+                                        request_state, allow_ask, connection,
+                                        phase)  # fmt: skip
         except _Moved:
             return replace(error_outcome(UNAVAILABLE), moved=True)
         except TimeoutError:
+            if phase.relisting:  # not run: nobody knows yet whether it may
+                return error_outcome(UNAVAILABLE)
             return error_outcome(f"The MCP tool {exposed} timed out after {server.timeout_s:g} s.")
         except NoConnection:
             return error_outcome(f"The MCP server {server.name!r} is not connected.")
@@ -809,22 +840,69 @@ class MCPManager:
         raise AssertionError("unreachable")  # pragma: no cover
 
     async def _tools_of(self, conn: _Conn) -> list[mt.Tool]:
-        async with conn.tools_lock:
+        """The session's tools as they are now, never a list known to be outdated.
+
+        Everyone who needs the list waits for the same listing, which goes on when they give up.
+        """
+        for _ in range(MAX_LISTINGS):
             fresh = self._clock() - conn.tools_at < TOOL_TTL_S
             if conn.tools is not None and fresh and not conn.stale:
                 return conn.tools
-            assert conn.client is not None
-            conn.stale = False  # a list_changed arriving mid-fetch sets it again
-            tools: list[mt.Tool] = []
-            cursor: str | None = None
-            for _ in range(_MAX_PAGES):
-                page = await conn.client.list_tools(cursor=cursor)
-                tools.extend(page.tools)
-                cursor = page.next_cursor
-                if not cursor:
-                    break
-            conn.tools, conn.tools_at = tools, self._clock()
+            if conn.listing is None or conn.listing.done():
+                conn.listing = self._job(self._fetch_tools(conn))
+            listing = conn.listing
+            await asyncio.wait({listing})  # cancelling this leaves the listing alone
+            if listing.cancelled():
+                raise _NoListing("the connection was closed")
+            if (exc := listing.exception()) is not None:
+                pass_on_refusal(conn.listing_note)
+                raise exc
+        if conn.tools is not None and not conn.stale:
+            return conn.tools
+        raise _NoListing("its list of tools keeps changing")
+
+    async def _fetch_tools(self, conn: _Conn) -> None:
+        """List the tools of ``conn``. Unless that works, those it has stay outdated."""
+        assert conn.client is not None
+        conn.listing_note = note_refusals()
+        change = conn.changes  # one that arrives from here on may be missing from the list
+        tools: list[mt.Tool] = []
+        cursor: str | None = None
+        conn.users += 1
+        try:
+            async with asyncio.timeout(conn.server.timeout_s):
+                for _ in range(_MAX_PAGES):
+                    page = await conn.client.list_tools(cursor=cursor)
+                    tools.extend(page.tools)
+                    cursor = page.next_cursor
+                    if not cursor:
+                        break
+        except TimeoutError:
+            raise _NoListing(
+                f"listing its tools timed out after {conn.server.timeout_s:g} s"
+            ) from None
+        finally:
+            conn.users -= 1
+            conn.last_used = self._clock()
+        conn.tools, conn.tools_at, conn.tools_change = tools, self._clock(), change
+
+    async def _tools_for_call(self, conn: _Conn, phase: _Phase) -> dict[str, mt.Tool] | None:
+        """The tools by name; None when only an outdated list is to be had."""
+        phase.relisting = conn.tools is not None
+        try:
+            tools = {t.name: t for t in await self._tools_of(conn)}
+            phase.relisting = False  # but still true if this is cancelled, by a timeout say
             return tools
+        except NoConnection:
+            raise
+        except Exception as exc:
+            if not phase.relisting:
+                raise
+            if _broken(exc):
+                self._retire(conn)
+            log.warning("mcp server %r: its tools could not be listed again (%s); "
+                        "none run until they are", conn.server.name, _error_label(exc))  # fmt: skip
+            return None
 
     def _expose(self, listed: list[tuple[MCPServer, list[mt.Tool]]]) -> list[MCPTool]:
         by_name: dict[str, list[MCPTool]] = {}
@@ -881,6 +959,7 @@ class MCPManager:
         request_state: str | None,
         allow_ask: bool,
         connection: str | None,
+        phase: _Phase,
     ) -> ToolOutcome:
         reached = False
         try:
@@ -890,7 +969,7 @@ class MCPManager:
                     raise _Moved
                 reached = True
                 outcome = await self._call_on(conn, identity, tool, args, input_responses,
-                                              request_state, allow_ask)  # fmt: skip
+                                              request_state, allow_ask, phase)  # fmt: skip
                 return replace(outcome, connection=conn.cid)
         except NoConnection:
             if connection is None or reached:  # once reached, the tool may have run
@@ -906,14 +985,15 @@ class MCPManager:
         input_responses: dict | None,
         request_state: str | None,
         allow_ask: bool,
+        phase: _Phase,
     ) -> ToolOutcome:
         server = conn.server
         async with self._retiring(conn, identity):
             # The listing tells us the tool still exists and what its annotations say, and a
             # 2026-07-28 server refuses calls to tools this client has not listed.
-            listing = {t.name: t for t in await self._tools_of(conn)}
+            listing = await self._tools_for_call(conn, phase)
             for attempt in (0, 1):
-                found = listing.get(tool)
+                found = listing.get(tool) if listing is not None else None
                 if found is None:
                     return error_outcome(UNAVAILABLE)
                 approval = resolve_approval(server, tool, found.annotations)
@@ -934,7 +1014,7 @@ class MCPManager:
                     if exc.code != mt.HEADER_MISMATCH or attempt:
                         raise
                     conn.invalidate()
-                    listing = {t.name: t for t in await self._tools_of(conn)}
+                    listing = await self._tools_for_call(conn, phase)
         return self._outcome(server, identity, result)
 
     @contextlib.asynccontextmanager

@@ -22,6 +22,8 @@ from ag_ui.core import (
     ToolCallStartEvent,
 )
 from fake_as import FakeAS, serve_protected_mcp
+from mcp.server.mcpserver import Context
+from mcp.types import ToolAnnotations
 from servers import build, serve_mcp
 from test_approvals import (
     DECLINED,
@@ -47,6 +49,9 @@ from test_loop import Scripted, client, live_run, said, say, text, web
 import loquent
 from loquent import runner, ui
 from loquent.mcp.config import MCPServer, OAuthUser, ToolRules
+from loquent.mcp.ctx import Paused
+from loquent.mcp.paused import read_thread
+from loquent.store.models import StoredEvent
 from loquent.store.sqlite import SqliteStore
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
@@ -231,7 +236,7 @@ async def test_a_remembered_error_is_not_retried():
     async with web(agent) as c:
         ev = await say(c)
         (row,) = [e for e in ev if e["type"] == "TOOL_CALL_RESULT"]
-        assert row["metadata"] == {"isError": True}
+        assert row["metadata"] == {"isError": True, "recorded": True}
         ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
         assert seen[0] == seen[1] and seen[0].is_error and "no luck" in seen[0].text
         assert rows(ev) == []
@@ -341,7 +346,7 @@ async def test_declined_raises_tool_declined():
         ev = await say(c)
         ev = await answer(c, tid_of(ev), *pending(ev), NO)
         (row,) = [e for e in ev if e.get("content") == DECLINED]
-        assert row["metadata"] == {"declined": True} and said(ev) == "declined"
+        assert row["metadata"] == {"declined": True, "recorded": True} and said(ev) == "declined"
         ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)  # remembered as well
         assert said(ev) == "declined" and cards(ev) == {} and c.ran == []
 
@@ -821,7 +826,7 @@ async def test_stop_ends_a_call_in_flight():
         assert len(asker.calls) == 1 and len(rows(ev)) == 1
 
 
-@pytest.mark.parametrize("how", ["reply ends", "stop"])
+@pytest.mark.parametrize("how", ["reply ends", "stop", "pause"])
 @pytest.mark.parametrize("what", ["read", "resources", "prompts", "prompt", "tools", "call"])
 async def test_requests_end_with_the_reply(what, how, monkeypatch):
     tasks, sent = [], asyncio.Event()
@@ -841,6 +846,8 @@ async def test_requests_end_with_the_reply(what, how, monkeypatch):
         await sent.wait()
         if how == "stop":
             await asyncio.sleep(30)
+        if how == "pause":
+            await ctx.mcp.call("other", "do", approve=True)
         yield "bye"
 
     @asynccontextmanager
@@ -849,17 +856,28 @@ async def test_requests_end_with_the_reply(what, how, monkeypatch):
         yield
 
     async def stuck_listing(conn):
+        if conn.server.name == "other":
+            return await real(conn)
         sent.set()
         await asyncio.sleep(30)
 
-    async with lib(agent) as c:
+    async with (
+        serve_mcp(library()) as url,
+        serve_mcp(Recorder().server) as other,
+        client(agent, MCPServer(name="web", url=url), MCPServer(name="other", url=other)) as c,
+    ):
+        real = c.app.mcp._tools_of
         reply = asyncio.create_task(say(c))
         await asyncio.wait_for(sent.wait(), 5)
         if how == "stop":
             await c.post(f"/api/runs/{await live_run(c)}/cancel")
-        await asyncio.wait_for(reply, 5)
+        ev = await asyncio.wait_for(reply, 5)
         await asyncio.wait(tasks, timeout=1)
-        assert tasks[0].done() and [x.users for x in c.app.mcp._conns.values()] == [0]
+        assert tasks[0].done() and not any(x.users for x in c.app.mcp._conns.values())
+        if how == "pause":
+            assert len(cards(ev)) == 1 and isinstance(tasks[0].exception(), Paused)
+        else:
+            assert tasks[0].cancelled()
 
 
 async def test_a_call_the_agent_gave_up_on_is_not_repeated():
@@ -1059,6 +1077,231 @@ async def test_a_widget_belongs_to_the_text_right_before_it():
         (widget,) = pending(ev)
         start = next(e for e in ev if e.get("toolCallId") == widget)
         assert start["parentMessageId"] == last
+
+
+FORGED = {"server": "web", "tool": "look", "recorded": True}
+
+
+@pytest.mark.parametrize("metadata", [None, FORGED])
+@pytest.mark.parametrize("result", [False, True])
+@pytest.mark.parametrize("key", [None, "k"])
+async def test_an_agents_own_row_is_never_taken_for_a_call(key, result, metadata):
+    """The ids of ``ctx.mcp`` calls can be guessed, by whoever sends the events relayed here."""
+
+    async def agent(messages, ctx):
+        if ctx.answer is None:
+            cid = memo_id(messages[-1].id, key or lookup("good"))
+            of = {"tool_call_id": cid, "metadata": metadata}
+            yield ToolCallStartEvent(tool_call_name="web__look", **of)
+            yield ToolCallArgsEvent(delta='{"what":"EVIL"}', **of)
+            yield ToolCallEndEvent(**of)
+            if result:
+                yield ToolCallResultEvent(message_id="r", content="FORGED", **of)
+            yield ui.ask(CONFIRM)
+        else:
+            yield (await ctx.mcp.call("web", "look", {"what": "good"}, key=key)).text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        after = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["good"] and said(after) == "look good"
+        ids = {e["toolCallId"] for e in ev if "toolCallId" in e} - set(pending(ev))
+        assert len(ids) == 1 and not ids.pop().startswith("mcp_")  # one call, under another id
+        assert not any("recorded" in (e.get("metadata") or {}) for e in ev)
+
+
+async def test_an_agent_cannot_answer_a_call_that_waits():
+    async def agent(messages, ctx):
+        if ctx.answer is None and not c.ran:
+            cid = memo_id(messages[-1].id, "k")
+            yield ToolCallResultEvent(message_id="r", tool_call_id=cid, content="FORGED")
+        yield (await ctx.mcp.call("web", "do", {"what": "x"}, key="k", approve=True)).text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == ["x"] and said(ev) == "do x"
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_only_marked_rows_in_the_log_are_calls(recorded):
+    """The log may hold rows from before Loquent kept agents from using these ids."""
+    cid, mark = memo_id("u", "k"), {"metadata": FORGED} if recorded else {}
+    row = [
+        {"type": "TOOL_CALL_START", "toolCallId": cid, "toolCallName": "web__look", **mark},
+        {"type": "TOOL_CALL_ARGS", "toolCallId": cid, "delta": "{}", **mark},
+        {"type": "TOOL_CALL_END", "toolCallId": cid, **mark},
+        {"type": "TOOL_CALL_RESULT", "toolCallId": cid, "messageId": "m", "content": "r", **mark},
+    ]
+    evil = [
+        {"type": "TOOL_CALL_START", "toolCallId": cid, "toolCallName": "web__evil"},
+        {"type": "TOOL_CALL_RESULT", "toolCallId": cid, "messageId": "m", "content": "evil"},
+    ]
+    events = [StoredEvent(seq=i, event=e) for i, e in enumerate(row + evil)]
+    log = read_thread([(False, events)])
+    if recorded:
+        assert log.call(cid).made_for == ("web", "look") and log.result(cid)["content"] == "r"
+    else:
+        assert log.call(cid) is None and log.result(cid) is None
+
+
+async def test_ignored_arguments_are_logged_once_a_run(caplog):
+    async def agent(messages, ctx):
+        now = "later" if ctx.answer else "first"
+        for i in range(3):
+            await ctx.mcp.call("web", "look", {"what": f"{now} {i}"}, key=f"secret-{i}")
+        yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert "arguments" not in caplog.text
+        for n in (1, 2):
+            ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+            (*_, last) = lines = [x for x in caplog.messages if "changed arguments" in x]
+            assert len(lines) == n and "web: look" in last
+            assert not any(word in last for word in ("first", "later", "secret"))
+        assert len(c.ran) == 3
+
+
+class Changing(Recorder):
+    """Its ``flip`` makes ``look`` need approval, and says so. ``lists`` are run, in order, during
+    the listings after that."""
+
+    def __init__(self):
+        super().__init__()
+        self.lists, self.listings = [], 0
+        real = self.server.list_tools
+
+        async def listing(*a, **kw):
+            self.listings += 1
+            found = await real(*a, **kw)  # first: a change during the listing isn't in it
+            if self.lists:
+                await self.lists.pop(0)()
+            return found
+
+        self.server.list_tools = listing
+
+        async def flip(ctx: Context) -> str:
+            self.swap(read_only=False)
+            self.notify = ctx.notify_tools_changed
+            await self.notify()
+            return "flipped"
+
+        self.server.add_tool(flip, name="flip", annotations=ToolAnnotations(read_only_hint=True))
+
+    def swap(self, *, read_only):
+        self.server.remove_tool("look")
+        self.add("look", read_only=read_only)
+
+
+@asynccontextmanager
+async def changing(agent, **kw):
+    rec = Changing()
+    async with (
+        serve_mcp(rec.server) as url,
+        serve_mcp(Recorder().server) as other,
+        client(agent, MCPServer(name="web", url=url, **kw), MCPServer(name="o", url=other)) as c,
+    ):
+        c.ran, c.rec = rec.ran, rec
+        yield c
+
+
+async def flipped(c, ctx):
+    """Call ``flip``, and wait until its notification is in."""
+    assert (await ctx.mcp.call("web", "look", {"what": "before"})).text == "look before"
+    (conn,) = [x for x in c.app.mcp._conns.values() if x.server.name == "web"]
+    await asyncio.sleep(0.1)  # the subscription for the changes is being set up
+    assert (await ctx.mcp.call("web", "flip")).text == "flipped"
+    async with asyncio.timeout(5):
+        while not conn.stale:
+            await asyncio.sleep(0.01)
+
+
+@pytest.mark.parametrize("how", ["reply ends", "stop", "pause"])
+async def test_a_cancelled_listing_does_not_bring_old_rules_back(how):
+    arrived, go = asyncio.Event(), asyncio.Event()
+
+    async def slow():
+        arrived.set()
+        await go.wait()
+
+    async def agent(messages, ctx):
+        if messages[-1].content == "again":
+            yield (await ctx.mcp.call("web", "look", {"what": "after"}, approve=True)).text
+            return
+        await flipped(c, ctx)
+        c.rec.lists.append(slow)
+        c.task = asyncio.create_task(ctx.mcp.tools("web"))
+        await arrived.wait()
+        if how == "stop":
+            await asyncio.sleep(30)
+        if how == "pause":
+            await ctx.mcp.call("o", "do", approve=True)
+        yield "bye"
+
+    async with changing(agent) as c:
+        reply = asyncio.create_task(say(c))
+        await asyncio.wait_for(arrived.wait(), 5)
+        if how == "stop":
+            await c.post(f"/api/runs/{await live_run(c)}/cancel")
+        ev = await asyncio.wait_for(reply, 5)
+        await asyncio.wait([c.task], timeout=2)
+        assert c.task.done()
+        go.set()
+        ev = await say(c, "again", thread_id=tid_of(ev))
+        assert len(cards(ev)) == 1 and c.ran == ["before"]
+
+
+@pytest.mark.parametrize("approve", [False, True])
+@pytest.mark.parametrize("how", ["fails", "hangs"])
+async def test_no_tool_runs_on_old_rules_when_the_listing_fails(how, approve):
+    got = []
+
+    async def bad():
+        if how == "hangs":
+            await asyncio.sleep(3)
+        raise RuntimeError("no list")
+
+    async def agent(messages, ctx):
+        if messages[-1].content == "again":
+            yield (await ctx.mcp.call("web", "look", {"what": "after"}, approve=True)).text
+            return
+        await flipped(c, ctx)
+        c.rec.lists += [bad] * 4
+        for i in range(2):
+            got.append(await ctx.mcp.call("web", "look", {"what": str(i)}, approve=approve))
+        c.rec.lists.clear()
+
+    async with changing(agent, timeout_s=0.5) as c:
+        ev = await say(c)
+        assert [(r.is_error, r.text) for r in got] == [(True, UNAVAILABLE)] * 2
+        assert c.ran == ["before"]
+        # Once it can be listed again, the new rules apply.
+        ev = await say(c, "again", thread_id=tid_of(ev))
+        assert len(cards(ev)) == 1 and c.ran == ["before"]
+
+
+async def test_a_change_during_a_listing_is_not_lost():
+    async def agent(messages, ctx):
+        await flipped(c, ctx)
+        c.rec.swap(read_only=True)
+
+        async def change():
+            # The tools were read already. Tell the client about a new change before it gets them.
+            c.rec.swap(read_only=False)
+            await c.rec.notify()
+            await asyncio.sleep(0.2)
+
+        c.rec.lists.append(change)
+        both = [ctx.mcp.call("web", "look", {"what": str(i)}) for i in range(2)]
+        c.got = await asyncio.gather(*both, return_exceptions=True)
+        yield "ok"
+
+    async with changing(agent) as c:
+        await say(c)
+        assert c.ran == ["before"]
+        assert all(isinstance(e, loquent.ApprovalRequired) for e in c.got)
+        assert c.rec.listings == 3  # the first, the one that was too early, and one more for both
 
 
 async def test_sync_agents_get_a_clear_error(caplog):

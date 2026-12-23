@@ -14,7 +14,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
-from loquent.protocol import events_to_messages, is_agent_made
+from loquent.protocol import events_to_messages, is_agent_made, is_recorded
 from loquent.ui import APPROVE_TOOL, CONNECT_TOOL, ELICIT_TOOL
 
 if TYPE_CHECKING:
@@ -29,7 +29,6 @@ UNAVAILABLE = "This tool is not available."
 TOO_LONG = "The arguments are too long for the user to approve."
 EXPIRED = "The question from this tool expired, so the call was not finished."
 NO_ANSWER = "The user did not answer."
-CALL_PREFIX = "mcp_"  # how the ids of ``ctx.mcp`` calls start
 NO_RESULT = "This call has no recorded result."
 
 
@@ -50,8 +49,7 @@ class HeldCall:
     questions: list[tuple[dict, dict]] | None = None
     # The server and tool, when the agent named them itself (``ctx.mcp``).
     target: tuple[str, str] | None = None
-    # The server and tool a stored ``ctx.mcp`` call was for. Only to compare with: the events of
-    # other agents may claim anything here.
+    # The server and tool a stored ``ctx.mcp`` call was for; None for every other call.
     made_for: tuple[str, str] | None = None
 
 
@@ -95,11 +93,15 @@ class ThreadLog:
         return self.reader.connects_since
 
     def call(self, call_id: str) -> HeldCall | None:
-        """A ``ctx.mcp`` call of an earlier run, with the user's answers about it."""
-        return self.reader.held_call(call_id)
+        """A ``ctx.mcp`` call of an earlier run, with the user's answers about it.
+
+        Only a call that Loquent recorded itself, not one from the agent's own events."""
+        call = self.reader.held_call(call_id)
+        return call if call is not None and call.made_for is not None else None
 
     def result(self, call_id: str) -> dict | None:
-        """The result event of an earlier call, unless its run was replaced."""
+        """The result Loquent recorded for an earlier ``ctx.mcp`` call, unless its run was
+        replaced."""
         return self.reader.done.get(call_id)
 
     def rerun_messages(self) -> list[Message]:
@@ -112,7 +114,7 @@ class ThreadLog:
         events: list[dict] = []
         for ev in self.history[: self.reader.given]:
             cid = str(ev.get("toolCallId", ""))
-            ours = cid.startswith(CALL_PREFIX)
+            ours = is_recorded(ev)
             if ours and ev["type"] == "TOOL_CALL_RESULT":
                 continue
             events.append(ev)
@@ -170,7 +172,7 @@ class _Reader:
         self.questions: dict[str, list[str]] = {}
         self.replies: dict[str, dict] = {}
         self.own_answers: dict[str, bool] = {}  # the agent's own loquent_connect calls
-        self.done: dict[str, dict] = {}  # call id -> the event with its last result
+        self.done: dict[str, dict] = {}  # ``ctx.mcp`` call id -> the event with its result
         self.chain = ""  # the id of the user's last message
         self.given = 0  # how much of ``history`` a function agent is given
 
@@ -247,15 +249,18 @@ class _Reader:
     def output(self, ev: dict) -> None:
         self.history.append(ev)
         kind, cid = ev.get("type"), ev.get("toolCallId")
+        recorded = is_recorded(ev)
+        if cid in self.calls and self.calls[cid].made_for is not None and not recorded:
+            return  # someone else's event with that id
         if kind == "TOOL_CALL_START":
             self.calls[cid] = HeldCall(cid, ev["toolCallName"], agent_made=is_agent_made(ev))
-            meta = ev.get("metadata") or {}
-            server, tool = meta.get("server"), meta.get("tool")
-            if cid.startswith(CALL_PREFIX) and isinstance(server, str) and isinstance(tool, str):
-                self.calls[cid].made_for = (server, tool)
+            of = (ev["metadata"].get("server"), ev["metadata"].get("tool")) if recorded else ()
+            if of and all(isinstance(name, str) for name in of):
+                self.calls[cid].made_for = of
         elif kind == "TOOL_CALL_RESULT":
             self.results.add(cid)
-            self.done[cid] = ev
+            if recorded:
+                self.done[cid] = ev
         elif cid in self.calls and not self.calls[cid].ended:
             if kind == "TOOL_CALL_ARGS":
                 self.calls[cid].args += ev["delta"]

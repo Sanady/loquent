@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import uuid
 from collections.abc import Callable, Iterable
 from typing import Any
@@ -52,6 +53,35 @@ def is_agent_made(start: dict) -> bool:
     """Whether a call was made by the agent, not opened by Loquent as a card."""
     made = (start.get("metadata") or {}).get(_AGENT_MADE) is True
     return made or start["toolCallName"] not in _HIDDEN_CALLS
+
+
+# ``ctx.mcp`` calls have ids an agent could guess (``loquent.mcp.ctx``), and what the log says about
+# them is trusted. So the runner marks the events it makes for them, and takes the mark, and ids of
+# this form, off everything an agent yields.
+CALL_PREFIX = "mcp_"
+_CALL_ID = re.compile(rf"{CALL_PREFIX}[0-9a-f]{{24}}")
+_RECORDED = "recorded"
+
+
+def is_reserved_id(call_id: Any) -> bool:
+    return isinstance(call_id, str) and _CALL_ID.fullmatch(call_id) is not None
+
+
+def mark_recorded(event: dict, recorded: bool) -> None:
+    """Put the runner's mark on a wire event, or make sure that there is none."""
+    metadata = event.get("metadata")
+    if recorded:
+        event["metadata"] = {**(metadata or {}), _RECORDED: True}
+    elif isinstance(metadata, dict) and _RECORDED in metadata:
+        event["metadata"] = {k: v for k, v in metadata.items() if k != _RECORDED}
+        if not event["metadata"]:
+            del event["metadata"]
+
+
+def is_recorded(event: dict) -> bool:
+    """Whether the runner made this event of a ``ctx.mcp`` call itself."""
+    metadata = event.get("metadata")
+    return isinstance(metadata, dict) and metadata.get(_RECORDED) is True
 
 
 def new_id() -> str:

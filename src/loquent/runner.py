@@ -45,7 +45,14 @@ from loquent.adapters.base import Adapter, AgentError
 from loquent.context import RunContext
 from loquent.mcp.paused import DECLINED, EXPIRED, HELD, TOO_LONG, UNAVAILABLE, Batch
 from loquent.mcp.results import ToolOutcome, error_outcome
-from loquent.protocol import event_to_dict, events_to_messages, mark_agent_call, new_id
+from loquent.protocol import (
+    event_to_dict,
+    events_to_messages,
+    is_reserved_id,
+    mark_agent_call,
+    mark_recorded,
+    new_id,
+)
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
 from loquent.ui import APPROVE_TOOL, CONNECT_TOOL, ELICIT_TOOL
@@ -283,6 +290,7 @@ class _Runner:
         # Texts ended early for a tool row, by the agent's id for them: how they started, and the
         # id under which the text goes on after the row.
         self.split_texts: dict[str, tuple[TextMessageStartEvent, str]] = {}
+        self.unreserved: dict[str, str] = {}  # reserved call ids the agent used -> new ones
         self.terminated = False
         now = clock()
         self.last_flush = now
@@ -292,8 +300,13 @@ class _Runner:
 
     # persistence
 
-    async def emit(self, event: BaseEvent, *, is_input: bool = False) -> None:
+    async def emit(
+        self, event: BaseEvent, *, is_input: bool = False, recorded: bool = False
+    ) -> None:
+        """``recorded``: the runner made this event for a ``ctx.mcp`` call. Never for an event
+        from anyone else, since later runs trust it."""
         data = event_to_dict(event)  # may raise for a malformed event; no seq consumed then
+        mark_recorded(data, recorded)
         self.seq += 1
         self.pending.append(StoredEvent(seq=self.seq, event=data, is_input=is_input))
         self.handle._publish(self.seq, data)
@@ -578,10 +591,11 @@ class _Runner:
                 ToolCallStartEvent(
                     tool_call_id=cid, tool_call_name=call.name,
                     metadata={"server": ask.server, "tool": call.target[1]},
-                )
+                ),
+                recorded=True,
             )  # fmt: skip
-            await self.emit(ToolCallArgsEvent(tool_call_id=cid, delta=call.args))
-            await self.emit(ToolCallEndEvent(tool_call_id=cid))
+            await self.emit(ToolCallArgsEvent(tool_call_id=cid, delta=call.args), recorded=True)
+            await self.emit(ToolCallEndEvent(tool_call_id=cid), recorded=True)
         self.waiter = ask.future
         try:
             pending = await self.act(plan, batch)
@@ -741,7 +755,8 @@ class _Runner:
             ToolCallResultEvent(
                 message_id=new_id(), tool_call_id=call_id, content=outcome, role="tool",
                 metadata=metadata,
-            )
+            ),
+            recorded=is_reserved_id(call_id),  # no call of an agent's own has such an id
         )  # fmt: skip
 
     async def hand_over(self) -> None:
@@ -800,6 +815,7 @@ class _Runner:
             if event.type in _LIFECYCLE:
                 log.warning("dropping %s yielded by adapter in run %s", event.type, self.run.id)
                 continue
+            event = self.unreserved_call_id(event)
             if self.mcp is not None:
                 event = self.unique_call_id(event, renamed)
             if event.type == EventType.TOOL_CALL_START:
@@ -857,6 +873,14 @@ class _Runner:
             self.split_texts[event.message_id] = (start, current)
             await self.emit(start.model_copy(update={"message_id": current}))
         return event.model_copy(update={"message_id": current})
+
+    def unreserved_call_id(self, event: BaseEvent) -> BaseEvent:
+        """Give a call of the agent's with an id like those of ``ctx.mcp`` calls a new one."""
+        given = getattr(event, "tool_call_id", None)
+        if not is_reserved_id(given):
+            return event
+        new = self.unreserved.setdefault(given, new_id())
+        return event.model_copy(update={"tool_call_id": new})
 
     def unique_call_id(self, event: BaseEvent, renamed: dict[str, str]) -> BaseEvent:
         """Give a call whose id the thread already uses a new one.

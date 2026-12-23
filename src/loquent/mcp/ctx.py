@@ -13,19 +13,23 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+import logging
 from collections import deque
 from collections.abc import Awaitable, Coroutine
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
-from loquent.mcp.paused import CALL_PREFIX, HeldCall
+from loquent.mcp.paused import HeldCall
 from loquent.mcp.results import NoConnection, ToolOutcome, summarize
+from loquent.protocol import CALL_PREFIX
 from loquent.ui import APPROVE_TOOL, CONNECT_TOOL, WidgetRequest
 
 if TYPE_CHECKING:
     from loquent.mcp.loop import MCPLoop, Step
     from loquent.mcp.manager import MCPTool
     from loquent.mcp.paused import ThreadLog
+
+log = logging.getLogger("loquent.mcp")
 
 
 class ApprovalRequired(Exception):
@@ -124,6 +128,7 @@ class MCPContext:
         # Done when ``_take`` has something.
         self._wake: asyncio.Future[None] = self._running_in.create_future()
         self._over: type[BaseException] | None = None
+        self._warned = False  # that arguments were ignored
         self._keys: dict[str, tuple[str, str]] = {}  # key -> the server and tool it names
 
     # -- for agents ---------------------------------------------------------------------
@@ -158,7 +163,9 @@ class MCPContext:
         ``key`` names the call instead, for arguments that change between runs. A named call runs
         once, with the arguments it was first shown with: other arguments under the same key are
         ignored until the user's next message. A key belongs to one tool of one server; using it
-        for another raises ``ValueError``.
+        for another raises ``ValueError``. In a loop, give every item its own key, such as
+        ``key=f"log-{id}"``: with one key for all, the calls are told apart by their order only,
+        and if the list changes between runs, an item may be skipped.
 
         A tool that needs approval raises ``ApprovalRequired``; with ``approve=True`` the run
         pauses for the user's answer instead. Either way ``ToolDeclined`` follows a rejection. A
@@ -268,6 +275,12 @@ class MCPContext:
                     f"ctx.mcp.call: key {key!r} is for {first[0]}: {first[1]}, "
                     f"so it can't be used for {server}: {tool}"
                 )
+            if known is not None and known.args != sent and not self._warned:
+                self._warned = True  # without the key or the arguments, which may be private
+                log.warning(
+                    "ctx.mcp.call: changed arguments for %s: %s were ignored, since the call with "
+                    "that key is on record already; in a loop, use a key per item", server, tool,
+                )  # fmt: skip
         done = self._thread.result(call.id)
         if done is None:
             if known is not None:
