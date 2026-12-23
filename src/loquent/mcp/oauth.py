@@ -83,6 +83,7 @@ REVOKE_TIMEOUT_S = 5.0
 CLOSE_TIMEOUT_S = 10.0
 REFRESH_SKEW_S = 60.0
 REFRESH_COOLDOWN_S = 30.0  # after a temporary failure
+REFUSED = "the MCP server refused the user's token"
 # After a refused refresh: how long to wait for another replica to store what it got.
 RECHECK_DELAYS_S = (0.0, 0.25, 0.75, 1.5)
 
@@ -409,7 +410,9 @@ class UserOAuth:
     ) -> Record | None:
         """The usable token record, or None when the user has to connect.
 
-        ``rejected`` is an access token the server just refused; it is not returned again.
+        ``rejected`` is an access token the server just refused. It causes at most one refresh. If
+        the provider answers with the same token, that is returned once, to retry with; refused
+        again, it counts as a temporary failure.
         Raises ``OAuthUnavailable`` when a due refresh failed for a reason that may pass.
 
         Callers that need the same tokens refreshed share one attempt and its result. After a
@@ -440,7 +443,12 @@ class UserOAuth:
                 continue  # refreshed or reconnected since the row was read: look again
             if got is None or got["access_token"] != rejected:
                 return got
-            # The shared attempt was not told of the refusal: go round for the real answer.
+            if got["gen"] != rec["gen"]:
+                # Refreshed, to the same token. A refusal of this one must not refresh again at
+                # once: the server and the provider could keep that up for ever.
+                self._cool_down((user_id, server.name, got["gen"]), REFUSED)
+                return got
+            # The shared attempt was not told of the refusal and changed nothing: go round.
 
     @staticmethod
     def _still_valid(rec: Record, rejected: str | None) -> bool:
@@ -712,6 +720,8 @@ class UserOAuth:
             if auth_server is None and issuers_match(str(meta.issuer), expected):
                 expected = str(meta.issuer)
             issuer = str(json.loads(r.content)["issuer"])
+            if len(issuer) > MAX_URL_LEN:  # as sent: parsing drops padding
+                raise OAuthSetupError("the authorization server's issuer is too long")
             assert isinstance(server.auth, OAuthUser)
             if server.auth.issuer:
                 if issuer != server.auth.issuer:
@@ -973,10 +983,12 @@ class UserTokenAuth(httpx2.Auth):
     account never carries the token of another. Without a usable token it raises, so no
     request goes out bare. A 401 gets one refresh and one retry; if the server refuses the new
     token too, that 401 stands, and the connection stays: the fault may be the server's.
+    ``refused`` then says so until a request gets through.
     """
 
     def __init__(self, oauth: UserOAuth, server: MCPServer, user_id: str, cid: str) -> None:
         self._oauth, self._server, self._user_id, self._cid = oauth, server, user_id, cid
+        self.refused: str | None = None
 
     def __repr__(self) -> str:
         return f"UserTokenAuth({self._server.name})"
@@ -996,13 +1008,16 @@ class UserTokenAuth(httpx2.Auth):
         request.headers["Authorization"] = f"Bearer {token}"
         response = yield request
         if response.status_code != 401:
+            self.refused = None
             return
         try:
             token = await self._token(rejected=token)
-        except OAuthError:
+        except OAuthError as e:
+            self.refused = str(e)
             return  # the 401 stands
         request.headers["Authorization"] = f"Bearer {token}"
-        yield request
+        response = yield request
+        self.refused = REFUSED if response.status_code == 401 else None
 
 
 __all__ = [

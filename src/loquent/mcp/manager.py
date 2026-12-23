@@ -269,6 +269,7 @@ class _Conn:
         self.tools_lock = asyncio.Lock()
         self.users = 0  # listings and calls using the session right now
         self.last_used = 0.0
+        self.auth: httpx2.Auth | None = None
         self.user_tokens: Redactor | None = None  # keeps the user's entry in the manager alive
 
     @property
@@ -280,6 +281,11 @@ class _Conn:
         # just means "assume alive"; the call path retires a broken session anyway.
         session = getattr(self.client, "_session", None)
         return not getattr(getattr(session, "_dispatcher", None), "_closed", False)
+
+    @property
+    def refused(self) -> str | None:
+        """Why the server's last answer was a 401 to the user's token, if it was one."""
+        return self.auth.refused if isinstance(self.auth, UserTokenAuth) else None
 
     def invalidate(self) -> None:
         self.stale = True
@@ -636,6 +642,8 @@ class MCPManager:
                 self._retire(conn)
             if server.per_user:
                 await self._connection_id(server, identity)  # the token may be what failed
+                if conn.refused:
+                    raise _Unavailable(conn.refused) from None
             raise
         return self._outcome(server, identity, result)
 
@@ -772,9 +780,10 @@ class MCPManager:
                     transport: Any = stdio_client(params, errlog=errlog)
                 else:
                     assert server.url is not None
+                    conn.auth = self._http_auth(server, identity, conn.cid)
                     http = httpx2.AsyncClient(
                         headers=dict(server.headers),
-                        auth=self._http_auth(server, identity, conn.cid),
+                        auth=conn.auth,
                         timeout=httpx2.Timeout(30.0, read=300.0),
                         event_hooks={"request": [self._credential_recorder(server)]}
                         if isinstance(server.auth, CustomAuth)
@@ -818,7 +827,9 @@ class MCPManager:
             text = self._describe(exc)
             if not conn.ready.is_set():
                 # Callers put this in outcomes, so it gets the outcome's masking.
-                text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
+                text = conn.refused or self._describe(
+                    exc, self._outcome_redactor(server, identity, shapes=True)
+                )
                 conn.error = text
                 now = self._clock()
                 self._refused = {

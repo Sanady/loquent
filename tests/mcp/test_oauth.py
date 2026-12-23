@@ -1300,3 +1300,98 @@ async def test_private_addresses_need_a_configured_issuer(monkeypatch, configure
             with pytest.raises(OAuthSetupError, match="private address.*auth.issuer"):
                 await oauth.start_connect(server, "u1", return_to="/")
             assert len(seen) == 1  # only the server's own metadata was fetched
+
+
+async def same_token_again(e) -> str:
+    """From now on the MCP server refuses the user's token, and every refresh returns it again."""
+    rec = await e.tokens()
+    e.fake.tokens.clear()
+    same = {k: rec[k] for k in ("access_token", "refresh_token")}
+    e.fake.token_failure = (200, {**same, "token_type": "Bearer", "expires_in": 3600})
+    return rec["access_token"]
+
+
+@pytest.mark.parametrize("callers", [1, 5])
+async def test_refresh_returning_the_same_token_is_tried_once(callers):
+    now = [0.0]
+    async with env(auth=PRE) as e:
+        await e.connect()
+        token = await same_token_again(e)
+        oauth, spent = e.replica(clock=lambda: now[0]), len(e.fake.token_requests)
+
+        async def refused_again():
+            async with asyncio.timeout(3):
+                return await oauth.credentials(e.server, "u1", rejected=token)
+
+        got = await asyncio.gather(*[refused_again() for _ in range(callers)])
+        assert {g["access_token"] for g in got} == {token}  # handed back once, to retry with
+        assert len(e.fake.token_requests) == spent + 1
+        for _ in range(3):
+            with pytest.raises(OAuthUnavailable):
+                await refused_again()
+        assert len(e.fake.token_requests) == spent + 1
+        assert await oauth.status(e.server, "u1") == "connected"  # not marked broken
+        now[0] += oauth_mod.REFRESH_COOLDOWN_S
+        assert (await refused_again())["access_token"] == token
+        assert len(e.fake.token_requests) == spent + 2
+
+
+async def test_joining_a_refresh_that_returns_the_refused_token():
+    async with env(auth=PRE) as e:
+        await e.connect()
+        token = await same_token_again(e)
+        rec = await e.tokens()
+        rec["refresh_at"] = 1.0  # due anyway, so the first caller reports no refusal
+        await MCPSecrets(e.store, SecretBox(KEY)).set_tokens("user:u1", "gh", rec)
+        e.fake.token_delay, spent = 0.05, len(e.fake.token_requests)
+        async with asyncio.timeout(3):
+            got = await asyncio.gather(
+                e.oauth.credentials(e.server, "u1"),
+                e.oauth.credentials(e.server, "u1", rejected=token),
+            )
+        assert [g["access_token"] for g in got] == [token, token]
+        assert len(e.fake.token_requests) == spent + 1
+
+
+async def test_manager_call_refreshes_once_when_the_token_stays_the_same():
+    async with env(auth=PRE) as e:
+        e.server = e.server.model_copy(update={"timeout_s": 3.0})
+        m = e.manager()
+        try:
+            await e.connect("u1", m.oauth)
+            await headers_of(e, m, "u1")
+            token = await same_token_again(e)
+            spent = len(e.fake.token_requests)
+            for _ in range(2):  # the second one falls in the cooldown
+                out = await m.call(Identity.user("u1"), "gh__echo", {"text": "x"})
+                assert len(e.fake.token_requests) == spent + 1
+                assert out.is_error and "refused the user's token" in out.text
+            assert await m.oauth.status(e.server, "u1") == "connected"
+            e.fake.tokens[token] = time.time() + 3600  # the server comes to its senses
+            await headers_of(e, m, "u1")
+            assert len(e.fake.token_requests) == spent + 1
+        finally:
+            await m.aclose()
+
+
+async def test_new_session_refused_with_the_same_token():
+    async with env(auth=PRE) as e:
+        e.server = e.server.model_copy(update={"timeout_s": 3.0})
+        m = e.manager()
+        try:
+            await e.connect("u1", m.oauth)
+            await same_token_again(e)
+            spent = len(e.fake.token_requests)
+            out = await m.call(Identity.user("u1"), "gh__echo", {"text": "x"})
+            assert len(e.fake.token_requests) == spent + 1
+            assert out.is_error and "refused the user's token" in out.text
+        finally:
+            await m.aclose()
+
+
+async def test_padded_issuer_is_refused(caplog):
+    async with env(auth=PUBLIC_CLIENT) as e:
+        e.fake.metadata_extra = {"issuer": e.issuer + " " * 100_000}  # equal once parsed
+        with pytest.raises(OAuthSetupError) as ei:
+            await e.oauth.start_connect(e.server, "u1", return_to="/")
+        assert len(str(ei.value)) < 500 and "too long" in str(ei.value)
