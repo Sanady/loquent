@@ -1,6 +1,8 @@
 """A custom ``store=`` written for Loquent 0.2 keeps working."""
 
 import logging
+import runpy
+import sys
 from datetime import UTC, datetime, timedelta
 
 import httpx
@@ -145,6 +147,71 @@ async def test_stale_runs_are_found_without_mcp(cls, tmp_path, caplog):
         assert (await c.get("/api/mcp/connections")).status_code < 500
     (warning,) = store_warnings(caplog)
     assert cls.__name__ in warning.getMessage()
+
+
+# Names imported only under TYPE_CHECKING, and no ``from __future__ import annotations``: fine
+# on Python 3.14, where nothing evaluates an annotation until somebody asks for it.
+LAZY_STORE = """
+class LazyStore(V02Store):
+    async def finish_run(
+        self, run_id: str, status: RunStatus, error: models.Text | None = None{extra}
+    ) -> Nothing:
+        seen.append({seen})
+        await self._s.finish_run(run_id, status, error)
+"""
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 14), reason="annotations are evaluated lazily from Python 3.14 on"
+)
+@pytest.mark.parametrize("new", [False, True], ids=["old-style", "new-style"])
+async def test_annotations_that_cannot_be_evaluated(new, tmp_path, caplog):
+    seen = []
+    scope = {"V02Store": V02Store, "seen": seen}
+    source = LAZY_STORE.format(
+        extra=", *, heartbeat_at: datetime | None = None" if new else "",
+        seen="heartbeat_at" if new else "None",
+    )
+    path = tmp_path / "lazy_store.py"
+    path.write_text(source)
+    store = runpy.run_path(str(path), init_globals=scope)["LazyStore"]()
+    app = App(lambda messages: "hello", store=store, files_dir=str(tmp_path))
+    async with app.lifespan(), client_for(app) as c:
+        await c.post("/api/runs", json={"input": {"type": "message", "content": "hi"}})
+        (thread,) = (await c.get("/api/threads")).json()
+        stale = await store.create_run(thread["id"])
+        await make_stale(store._s, stale.id)
+        read = (await store.get_run(stale.id)).heartbeat_at
+        assert (await c.get(f"/api/runs/{stale.id}/events")).json()["status"] == "interrupted"
+    assert seen == [None, read if new else None]
+    assert len(store_warnings(caplog)) == (0 if new else 1)
+
+
+async def test_a_failed_startup_check_fails_every_time(tmp_path):
+    """A mounted app has no startup: every request must report it, not just the first."""
+
+    class Unfinished(V02Store):
+        finish_run = property(lambda self: getattr(self, "missing_method"))  # noqa: B009
+        open = 0
+
+        async def init(self):
+            await super().init()
+            self.open += 1
+
+        async def close(self):
+            await super().close()
+            self.open -= 1
+
+    store = Unfinished()
+    app = App(lambda messages: "hello", store=store, files_dir=str(tmp_path))
+    async with client_for(app) as c:
+        for _ in range(3):
+            with pytest.raises(AttributeError, match="missing_method"):
+                await c.get("/healthz")
+    with pytest.raises(AttributeError, match="missing_method"):
+        async with app.lifespan():
+            pass
+    assert store.open == 0  # nothing is left open behind the error
 
 
 async def test_todays_store_gets_the_heartbeat_and_no_warning(tmp_path, caplog):

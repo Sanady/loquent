@@ -6,6 +6,7 @@ import asyncio
 import inspect
 import logging
 import os
+import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -77,6 +78,21 @@ def _checked(overrides: dict[str, Any]) -> dict[str, Any]:
     return overrides
 
 
+def _parameter_names(fn: Callable[..., Any]) -> set[str]:
+    """The parameters of ``fn``; empty when it has no readable signature."""
+    kw: dict[str, Any] = {}
+    if sys.version_info >= (3, 14):
+        # From 3.14 on, reading a signature evaluates its annotations, which may well use names
+        # imported only under TYPE_CHECKING. This format leaves those unresolved.
+        import annotationlib
+
+        kw["annotation_format"] = annotationlib.Format.FORWARDREF
+    try:
+        return set(inspect.signature(fn, **kw).parameters)
+    except (TypeError, ValueError):
+        return set()
+
+
 class _LifecycleStore:
     """Makes ``init``/``close`` idempotent and reference-counted.
 
@@ -95,12 +111,8 @@ class _LifecycleStore:
 
     def _takes_heartbeat(self) -> bool:
         if self._checks_heartbeat is None:
-            try:
-                params = inspect.signature(self._store.finish_run).parameters
-            except (TypeError, ValueError):
-                params = {}
             # It has to be there by name: a bare **kwargs may just pass it on to an older store.
-            self._checks_heartbeat = "heartbeat_at" in params
+            self._checks_heartbeat = "heartbeat_at" in _parameter_names(self._store.finish_run)
             if not self._checks_heartbeat:
                 log.warning(
                     "%s.finish_run does not accept heartbeat_at; add it (see loquent.store.Store) "
@@ -125,20 +137,26 @@ class _LifecycleStore:
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
 
+    async def _start(self) -> None:
+        """Open and check the store once. Ready only when both worked, so a failure repeats."""
+        if self._ready:
+            return
+        await self._store.init()
+        try:
+            self._takes_heartbeat()  # here, so that any warning comes at startup
+        except BaseException:
+            await self._store.close()
+            raise
+        self._ready = True
+
     async def init(self) -> None:
         async with self._lock:
+            await self._start()
             self._users += 1
-            if not self._ready:
-                await self._store.init()
-                self._ready = True
-                self._takes_heartbeat()  # any warning belongs at startup
 
     async def ensure(self) -> None:
         async with self._lock:
-            if not self._ready:
-                await self._store.init()
-                self._ready = True
-                self._takes_heartbeat()  # any warning belongs at startup
+            await self._start()
 
     async def close(self) -> None:
         async with self._lock:
