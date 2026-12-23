@@ -51,11 +51,17 @@ export function Shell({ widget, children, ...rest }: { widget: string; children:
   );
 }
 
-const ISSUES: Record<AnswerIssue["kind"], string> = {
-  refused: "Your answer wasn’t sent. Please try again.",
-  open: "The connection was lost, and no answer is recorded. Please choose again.",
-  unsure: "We can’t tell yet whether your answer arrived.",
+const OPEN = {
+  lost: "The connection was lost, and no answer is recorded.",
+  server: "Something went wrong on the server, and no answer is recorded.",
+  stopped: "Stopped. No answer is recorded.",
 };
+
+function issueText({ kind, why }: AnswerIssue): string {
+  if (kind === "refused") return "Your answer wasn’t sent. Please try again.";
+  if (kind === "unsure") return "We can’t tell yet whether your answer arrived.";
+  return `${why ? OPEN[why] : "No answer is recorded."} Please choose again.`;
+}
 
 /** What is wrong with the answer to a widget, if anything, with a way to find out more. */
 export function AnswerIssueNote({ id, onCheck }: { id: string; onCheck?: () => void }) {
@@ -65,7 +71,7 @@ export function AnswerIssueNote({ id, onCheck }: { id: string; onCheck?: () => v
   return (
     <div className="lq-widget-issue">
       <p className="lq-widget-error" role="alert">
-        {ISSUES[issue.kind]}
+        {issueText(issue)}
       </p>
       {issue.kind === "unsure" && (
         <button

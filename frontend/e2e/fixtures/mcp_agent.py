@@ -1,4 +1,4 @@
-"""Agent for mcp.spec.ts: "book" calls ``web.book`` (approval, then questions), "slow" and
+"""Agent for mcp.spec.ts: "book" calls ``web.book`` (approval, then questions), "wait_long" and
 "survey" those tools, anything else ``gh.echo`` (the user has to connect first)."""
 
 from loquent import NotConnected, ToolDeclined
@@ -11,7 +11,7 @@ async def agent(messages, ctx):
     try:
         if "book" in text:
             result = await ctx.mcp.call("web", "book", {"hotel_id": HOTEL}, approve=True)
-        elif text in ("slow", "survey"):
+        elif text in ("wait_long", "survey"):
             result = await ctx.mcp.call("web", text, {}, approve=True)
         else:
             result = await ctx.mcp.call("gh", "echo", {"text": "Hello from GitHub"})

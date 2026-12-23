@@ -115,6 +115,11 @@ describe("component css", () => {
       }
     }
     expect([...fixed].sort()).toEqual([...FIXED_IN_MCP_CARDS]);
+    // Fixed on every element, not just somewhere: the rules for all of them name each property.
+    // e2e/mcp.spec.ts checks the built CSS.
+    const every = "\\.lq-mcp-card :where\\(:not\\([^)]*\\)\\)";
+    const all = [...css.matchAll(new RegExp(`(?:\\.lq-mcp-card,\\s*${every}|${every},\\s*\\.lq-mcp-card)\\s*\\{([^{}]*)\\}`, "g"))].map((m) => m[1]).join("");
+    expect([...all.matchAll(/([\w-]+)\s*:[^;]*!important/g)].map((m) => m[1]).sort()).toEqual([...FIXED_IN_MCP_CARDS]);
   });
 
   it("text-subtle colors non-text decoration only (chevrons, icons), never text", () => {

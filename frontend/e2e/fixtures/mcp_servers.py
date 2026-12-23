@@ -1,7 +1,7 @@
 """The MCP servers for mcp.spec.ts, on three ports from ``sys.argv[1]`` up.
 
 - port: ``web``, whose ``book`` tool needs approval and asks two questions, then a third;
-  ``slow`` takes 20 seconds and ``survey`` asks 20 questions in one form
+  ``wait_long`` takes 20 seconds and ``survey`` asks 20 questions in one form
 - port + 1: a sign-in service that approves everyone at once (the fake of the MCP tests)
 - port + 2: ``gh``, an MCP server that only accepts that service's tokens
 """
@@ -76,7 +76,7 @@ def web():
             )
         return f"Booked {hotel_id}: {ctx.request_state} {json.dumps(given)}"
 
-    async def slow() -> str:
+    async def wait_long() -> str:
         await asyncio.sleep(20)
         return "Done after all"
 
@@ -89,7 +89,7 @@ def web():
         )
 
     server.add_tool(book, name="book", structured_output=False)
-    server.add_tool(slow, name="slow", structured_output=False)
+    server.add_tool(wait_long, name="wait_long", structured_output=False)
     server.add_tool(survey, name="survey", structured_output=False)
     return server
 

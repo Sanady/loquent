@@ -612,7 +612,7 @@ describe("store", () => {
     expect(s.getState().busy).toBe(false);
   });
 
-  it("stop before RUN_STARTED waits for the server, gives up after a while, and a later send works", async () => {
+  it("stop before RUN_STARTED aborts the POST, and a later send works", async () => {
     const signals: AbortSignal[] = [];
     const api = fakeApi({
       startRun: vi.fn((_b: RunBody, signal?: AbortSignal) => {
@@ -629,9 +629,6 @@ describe("store", () => {
     const p = s.getState().send("a", []);
     await vi.advanceTimersByTimeAsync(0);
     await s.getState().stop();
-    expect(signals[0].aborted).toBe(false); // the server may have started the run
-    expect(s.getState().starting).toBe(true);
-    await vi.advanceTimersByTimeAsync(5000);
     expect(signals[0].aborted).toBe(true);
     expect(await p).toBe(false);
     expect(s.getState().starting).toBe(false);
@@ -640,31 +637,56 @@ describe("store", () => {
     expect(api.startRun).toHaveBeenCalledTimes(2);
   });
 
-  it("stop before RUN_STARTED cancels the run once the server names it", async () => {
-    let open!: () => void;
-    const accepted = new Promise<void>((r) => (open = r));
-    let end!: () => void;
-    const cancelled = new Promise<void>((r) => (end = r));
+  it("stop before RUN_STARTED in a thread frees the composer at once, though reading the thread would hang", async () => {
+    const hang = (_b: RunBody, signal?: AbortSignal) =>
+      (async function* () {
+        await new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))));
+        yield* [] as StreamedEvent[];
+      })();
+    const api = fakeApi({ startRun: vi.fn(hang), thread: vi.fn(async () => detail([], null)) });
+    const s = createAppStore(api);
+    await s.getState().openThread("t1");
+    api.thread.mockImplementation(() => new Promise(() => {}));
+    for (const start of [() => s.getState().send("a", []), () => s.getState().regenerate()]) {
+      const p = start();
+      await vi.advanceTimersByTimeAsync(0);
+      await s.getState().stop();
+      expect(s.getState()).toMatchObject({ starting: false, busy: false });
+      expect(await p).toBe(false);
+    }
+  });
+
+  it("a regenerated run is shown even when reading the thread again hangs", async () => {
     const api = fakeApi({
-      startRun: vi.fn(() =>
-        (async function* () {
-          await accepted;
-          yield { seq: 1, event: started("r1") };
-          await cancelled;
-          yield { seq: 2, event: { type: "RUN_FINISHED", outcome: { type: "cancelled" } } as AgUiEvent };
-        })(),
-      ),
-      cancel: vi.fn(async () => (end(), { ok: true })),
+      startRun: vi.fn(() => stream(seqd([started("r2"), ...text("m2", "New"), { type: "RUN_FINISHED" }]))),
+      thread: vi.fn(async () => detail([], null)),
     });
     const s = createAppStore(api);
-    const p = s.getState().send("a", []);
+    await s.getState().openThread("t1");
+    api.thread.mockImplementation(() => new Promise(() => {}));
+    void s.getState().regenerate();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(messages(s)).toEqual(["assistant:New"]);
+    expect(s.getState().busy).toBe(false);
+  });
+
+  it("after leaving a thread whose answer is unsettled, stop still ends an upload in the new one", async () => {
+    const api = fakeApi({
+      startRun: vi.fn(() => stream([], "drop")),
+      thread: vi.fn(async () => detail([], null)),
+      upload: vi.fn(() => new Promise(() => {})),
+    });
+    const s = createAppStore(api);
+    await s.getState().openThread("t1");
+    api.thread.mockImplementation(() => new Promise(() => {}));
+    void s.getState().answer("k1", {});
     await vi.advanceTimersByTimeAsync(0);
+    s.getState().newThread();
+    void s.getState().send("a", [new File(["x"], "a.txt")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.getState().starting).toBe(true);
     await s.getState().stop();
-    await s.getState().stop(); // a second press changes nothing
-    open();
-    expect(await p).toBe(true);
-    expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r1");
-    expect(s.getState().view.run).toBe("cancelled");
+    expect(s.getState()).toMatchObject({ starting: false, busy: false });
   });
 
   it("a send during openThread's fetch is refused and not overwritten", async () => {

@@ -337,9 +337,16 @@ Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 
 #### Fixed in the MCP cards
 
-Your CSS can't change these on or inside `widget-approve`, `widget-connect` and `widget-elicit`:
+Your CSS can't change these on `widget-approve`, `widget-connect` and `widget-elicit`, or on any
+element inside them (except icons, `<option>` and text for screen readers only):
 
-`-webkit-line-clamp`, `-webkit-text-fill-color`, `background`, `box-sizing`, `clip-path`, `color`, `content-visibility`, `display`, `filter`, `flex-wrap`, `float`, `font-size`, `grid-template-columns`, `height`, `letter-spacing`, `line-height`, `mask`, `max-height`, `max-width`, `min-width`, `opacity`, `overflow`, `overflow-wrap`, `pointer-events`, `position`, `rotate`, `scale`, `text-indent`, `text-overflow`, `text-transform`, `top`, `transform`, `translate`, `visibility`, `white-space`, `width`, `word-break`, `z-index`, `zoom`
+`-webkit-line-clamp`, `-webkit-text-fill-color`, `background`, `box-sizing`, `clip-path`, `color`, `content-visibility`, `display`, `filter`, `flex-wrap`, `float`, `font-size`, `grid-template-columns`, `height`, `letter-spacing`, `line-height`, `mask`, `max-height`, `max-width`, `min-width`, `opacity`, `overflow`, `overflow-wrap`, `pointer-events`, `position`, `rotate`, `scale`, `text-indent`, `text-overflow`, `top`, `transform`, `translate`, `visibility`, `white-space`, `width`, `word-break`, `z-index`, `zoom`
+
+Their colours still come from the theme tokens, which are the theme author's trusted choice:
+nothing stops tokens that don't contrast, and with those these cards can be unreadable. If you
+set colour tokens, check that `text` and `text-muted` have a contrast of at least 4.5:1 on
+`surface`, `surface-raised` and `code-bg`, `danger` on `surface-raised`, and `accent-text` on
+`accent` and `accent-hover`.
 
 <!-- gen:contract:end -->
 

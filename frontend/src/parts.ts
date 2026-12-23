@@ -113,7 +113,8 @@ export type StateValue = "streaming" | "running" | "done" | "error" | "stopped";
 /**
  * CSS properties that are fixed on and inside Loquent's MCP cards (`widget-approve`,
  * `widget-connect`, `widget-elicit`): styles/components/mcp.css sets them !important in its
- * layer, so other CSS, !important or not, can't hide what the user is asked or by whom.
+ * layer, so other CSS, !important or not, can't hide what the user is asked or by whom. Each
+ * is fixed on every element, except icons, <option> and text for screen readers only.
  * Restyle the cards with tokens, and with every property that is not listed.
  */
 export const FIXED_IN_MCP_CARDS: readonly string[] = [
@@ -146,7 +147,6 @@ export const FIXED_IN_MCP_CARDS: readonly string[] = [
   "scale",
   "text-indent",
   "text-overflow",
-  "text-transform",
   "top",
   "transform",
   "translate",

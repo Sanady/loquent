@@ -1,4 +1,6 @@
 import { expect, test, type Page } from "@playwright/test";
+import { FIXED_IN_MCP_CARDS } from "../src/parts";
+import { THEMES } from "../src/themes";
 import { MCP_PORT } from "./ports";
 
 // The MCP cards against real MCP servers (e2e/fixtures/mcp_servers.py): approving a call,
@@ -83,7 +85,7 @@ const lastRun = async (page: Page) => {
 
 test("Approve, then a quick Stop: the call is stopped, and the card says Approved", async ({ page }) => {
   await slowReplies(page, 800);
-  await send(page, "slow");
+  await send(page, "wait_long");
   const approve = card(page, "approve");
   await approve.getByRole("button", { name: "Approve" }).click();
   await page.getByRole("button", { name: "Stop" }).click();
@@ -91,6 +93,35 @@ test("Approve, then a quick Stop: the call is stopped, and the card says Approve
   await expect(page.getByText("Stopped", { exact: true }).last()).toBeVisible();
   await expect(page.getByText(/wasn.t sent/)).toHaveCount(0);
   await expect.poll(() => lastRun(page)).toBe("cancelled"); // well before the tool's 20 seconds
+});
+
+test("Stop while the card is finding out what became of the answer: the server's run is cancelled", async ({ page }) => {
+  // The server takes the answer, but the reply is lost; then reading the thread takes a while.
+  await page.addInitScript(() => {
+    const real = window.fetch;
+    let lost = false;
+    window.fetch = async (input, init) => {
+      const res = await real(input, init);
+      if (init?.method === "POST" && String(input).endsWith("api/runs") && String(init.body).includes("tool_result")) {
+        lost = true;
+        throw new TypeError("network error");
+      }
+      if (lost && /api\/threads\/[^/]+$/.test(String(input))) await new Promise((r) => setTimeout(r, 1500));
+      return res;
+    };
+  });
+  const cancels: string[] = [];
+  page.on("request", (r) => void (r.method() === "POST" && r.url().endsWith("/cancel") && cancels.push(r.url())));
+  await send(page, "wait_long");
+  const approve = card(page, "approve");
+  const reading = page.waitForRequest((r) => r.method() === "GET" && /api\/threads\/[^/]+$/.test(r.url()));
+  await approve.getByRole("button", { name: "Approve" }).click();
+  await reading;
+  await page.getByRole("button", { name: "Stop" }).click();
+  await expect(approve.getByText("Approved")).toBeVisible();
+  await expect.poll(() => cancels.length).toBe(1);
+  await expect.poll(() => lastRun(page)).toBe("cancelled"); // well before the tool's 20 seconds
+  await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
 });
 
 test("the connection drops after the server took the answer: the card says Approved", async ({ page }) => {
@@ -192,6 +223,127 @@ test.describe("css that would hide what a card says", () => {
       await expect(c.getByText("Scroll to see everything")).toBeVisible();
     });
   }
+});
+
+/** The contrast of every text and field in a card against what is drawn behind it, worst first. */
+const contrasts = (page: Page, selector: string) =>
+  page.locator(selector).evaluateAll((cards) => {
+    const ctx = document.createElement("canvas").getContext("2d", { willReadFrequently: true })!;
+    type Rgba = [number, number, number, number];
+    const parse = (c: string): Rgba => {
+      ctx.clearRect(0, 0, 1, 1);
+      ctx.fillStyle = c;
+      ctx.fillRect(0, 0, 1, 1);
+      const [r, g, b, a] = ctx.getImageData(0, 0, 1, 1).data;
+      return [r, g, b, a / 255];
+    };
+    const over = (top: Rgba, under: Rgba): Rgba => [0, 1, 2].map((i) => top[i] * top[3] + under[i] * (1 - top[3])).concat(1) as Rgba;
+    const lum = (c: Rgba) => [0.2126, 0.7152, 0.0722].reduce((sum, w, i) => sum + w * (c[i] / 255 <= 0.04045 ? c[i] / 255 / 12.92 : ((c[i] / 255 + 0.055) / 1.055) ** 2.4), 0);
+    /** Every colour that may be behind an element: a gradient counts with each of its stops. */
+    const behind = (el: Element | null): Rgba[] => {
+      if (!el) return [[255, 255, 255, 1]];
+      const s = getComputedStyle(el);
+      const stops = s.backgroundImage.match(/\b(?:rgba?|color|oklab|oklch|lab)\([^()]*\)/g);
+      const own = (stops ?? [s.backgroundColor]).map(parse);
+      return own.every((c) => c[3] === 1) ? own : own.flatMap((c) => behind(el.parentElement).map((u) => over(c, u)));
+    };
+    const out: { text: string; ratio: number }[] = [];
+    const measure = (el: Element, text: string) => {
+      const s = getComputedStyle(el);
+      for (const fill of [s.color, s.webkitTextFillColor])
+        for (const bg of behind(el)) {
+          const [a, b] = [lum(over(parse(fill), bg)), lum(bg)];
+          out.push({ text: `${el.tagName} ${text.trim().slice(0, 30)}`, ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) });
+        }
+    };
+    for (const el of cards) {
+      const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
+      while (texts.nextNode()) {
+        const at = texts.currentNode.parentElement!;
+        if (texts.currentNode.textContent!.trim() && !at.closest(".lq-sr")) measure(at, texts.currentNode.textContent!);
+      }
+      el.querySelectorAll("input:not([type=checkbox]), select").forEach((f) => measure(f, f.id));
+    }
+    return out.sort((a, b) => a.ratio - b.ratio);
+  });
+
+const COLOURS: Record<string, string> = {
+  none: "",
+  "dark buttons": "button { background: #111; color: #fff }",
+  "dark labels": "label, dt, dd { background: #222; color: #fff }",
+  "light labels": "label, dt, dd { background: #fff; color: #222 }",
+  "everything, with !important": "p, span, bdi, div, pre, dl, form, fieldset, label, input, select, option, a, button, button:hover { background: #777 !important; color: #888 !important; -webkit-text-fill-color: #888 !important }",
+};
+for (const theme of THEMES) {
+  test(`css that sets background and colour together leaves the cards readable: ${theme}`, async ({ page }) => {
+    const bad: string[] = [];
+    const measure = async (state: string, kind: string, least: number) => {
+      for (const [name, css] of Object.entries(COLOURS)) {
+        const tag = await page.addStyleTag({ content: `*, *::before { transition: none !important } ${css}` });
+        const seen = await contrasts(page, `[data-lq-part~="widget-${kind}"]`);
+        expect(seen.length).toBeGreaterThan(least);
+        bad.push(...seen.filter((x) => x.ratio < 4.5).map((x) => `${state}, ${name}: ${x.text} ${x.ratio.toFixed(2)}`));
+        await tag.evaluate((el) => (el as Element).remove());
+      }
+    };
+    await page.goto(`/?theme=${theme}`);
+    await expect(page.locator("html")).toHaveAttribute("data-lq-theme", theme);
+    await page.getByRole("textbox", { name: "Message" }).fill("book");
+    await page.getByRole("button", { name: "Send message" }).click();
+    const approve = card(page, "approve").getByRole("button", { name: "Approve" });
+    await expect(approve).toBeEnabled();
+    await measure("approve", "approve", 8);
+    for (const name of ["Approve", "Reject"]) {
+      await card(page, "approve").getByRole("button", { name }).hover();
+      await measure(`${name} hovered`, "approve", 8);
+    }
+    await approve.click();
+    const form = card(page, "elicit").first();
+    await expect(form.getByRole("button", { name: "Send answer to web" })).toBeEnabled();
+    await measure("approved", "approve", 6);
+    await form.getByRole("button", { name: "Send answer to web" }).click();
+    await expect(form.getByText("This field is required.")).toHaveCount(2);
+    await measure("questions", "elicit", 30);
+    await card(page, "elicit").nth(1).getByRole("button", { name: "Done" }).click();
+    await form.getByLabel("City").fill("Oslo");
+    await form.getByLabel("Arrival").fill("2026-02-28T10:00");
+    await form.getByRole("button", { name: "Send answer to web" }).click();
+    await expect(form.getByText("Answered")).toBeVisible();
+    await measure("answered", "elicit", 20);
+    expect([...new Set(bad)]).toEqual([]);
+  });
+}
+
+/** For each fixed property a value that would show if it took effect. */
+const OTHER: Record<string, string> = {
+  "-webkit-line-clamp": "1", "-webkit-text-fill-color": "red", background: "red", "box-sizing": "content-box", "clip-path": "inset(50%)", color: "red",
+  "content-visibility": "hidden", display: "inline-table", filter: "blur(3px)", "flex-wrap": "wrap-reverse", float: "right", "font-size": "3px",
+  "grid-template-columns": "1px 1px 1px", height: "7px", "letter-spacing": "-1em", "line-height": "1px", mask: "linear-gradient(red, blue)", "max-height": "5px",
+  "max-width": "5px", "min-width": "999px", opacity: "0.1", overflow: "clip", "overflow-wrap": "break-word", "pointer-events": "none", position: "relative",
+  rotate: "9deg", scale: "0.1", "text-indent": "-999px", "text-overflow": "ellipsis", top: "33px", transform: "scale(0.1)", translate: "99px",
+  visibility: "hidden", "white-space": "pre", width: "9px", "word-break": "break-all", "z-index": "-7", zoom: "0.2",
+};
+test("every property the contract calls fixed is fixed on every element of the cards", async ({ page }) => {
+  expect(Object.keys(OTHER).sort()).toEqual([...FIXED_IN_MCP_CARDS]);
+  await send(page, "book");
+  await card(page, "approve").getByRole("button", { name: "Approve" }).click();
+  await expect(card(page, "elicit").first().getByRole("button", { name: "Send answer to web" })).toBeEnabled();
+  await page.evaluate(() => document.fonts.ready);
+  const changed = await page.evaluate((other) => {
+    const cards = '[data-lq-part~="widget-approve"], [data-lq-part~="widget-elicit"]';
+    const els = [...document.querySelectorAll(cards)].flatMap((c) => [c, ...c.querySelectorAll(":not(.lq-sr, option, svg, svg *)")]);
+    const read = (prop: string) => els.map((e) => getComputedStyle(e).getPropertyValue(prop));
+    const style = document.head.appendChild(document.createElement("style"));
+    const out: string[] = [];
+    for (const [prop, value] of Object.entries(other)) {
+      style.textContent = "* { transition: none !important }";
+      const before = read(prop);
+      style.textContent += `:is(${cards}), :is(${cards}) * { ${prop}: ${value} !important }`;
+      read(prop).forEach((v, i) => v !== before[i] && out.push(`${prop} on ${els[i].tagName}.${els[i].className}`));
+    }
+    return [...new Set(out)];
+  }, OTHER);
+  expect(changed).toEqual([]);
 });
 
 test("a long form names who asks wherever it is scrolled, and long titles leave room for the answers", async ({ page }) => {

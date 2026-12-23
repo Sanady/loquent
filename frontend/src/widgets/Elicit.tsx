@@ -32,9 +32,7 @@ function FormBody({ item, fields, server, disabled, send }: Answering & { item: 
       }}
     >
       <p className="lq-widget-hint lq-mcp-legend">
-        <span className="lq-mcp-said">
-          Text beside a coloured line is from <bdi>{server}</bdi>.
-        </span>
+        Text beside a coloured line is from <bdi>{server}</bdi>.
       </p>
       <fieldset className="lq-widget-group" disabled={disabled} aria-label="Your answer">
         <FieldInputs {...form} />

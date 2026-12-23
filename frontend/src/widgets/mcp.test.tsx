@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type RunBody } from "../api/client";
 import { MessageList } from "../components/MessageList";
@@ -410,6 +410,95 @@ describe("what became of an answer", () => {
     expect(api.startRun).toHaveBeenCalledOnce();
   });
 
+  /** A read of the thread that is answered by hand. */
+  function slowThread() {
+    const replies: ((d: unknown) => void)[] = [];
+    return { replies, thread: vi.fn(() => new Promise((r) => replies.push(r))) };
+  }
+
+  it("Stop while the thread is read again: its run is cancelled once it is known", async () => {
+    const { replies, thread } = slowThread();
+    const { api, store } = live({ startRun: throwing(new TypeError("network")), thread, runEvents: vi.fn(async () => ({ status: "cancelled", events: [] })) });
+    fireEvent.click(button("Approve"));
+    await waitFor(() => expect(replies).toHaveLength(1));
+    await act(() => store.getState().stop());
+    expect(api.cancel).not.toHaveBeenCalled();
+    await act(async () => replies[0](stored([...events, started("r2"), result("k1", { approved: true })], "running", "r2")));
+    expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+    expect(c().getByText("Approved")).toBeTruthy();
+    await waitFor(() => expect(store.getState().view.run).toBe("cancelled"), { timeout: 3000 });
+  });
+
+  it("a read of the thread that hangs ends in a card to check again, and a free composer", async () => {
+    vi.useFakeTimers();
+    try {
+      const { store } = live({
+        startRun: vi.fn(async function* (_b: RunBody, signal?: AbortSignal) {
+          await new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))));
+        }),
+        thread: slowThread().thread,
+      });
+      fireEvent.click(button("Approve"));
+      await act(() => store.getState().stop());
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(c().getByText(/can.t tell yet/)).toBeTruthy();
+      expect(button("Check again")).toBeTruthy();
+      expect(store.getState()).toMatchObject({ starting: false, busy: false });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a late reply to Check again never replaces a newer message", async () => {
+    vi.useFakeTimers();
+    try {
+      const { replies, thread } = slowThread();
+      const { api, store } = live({ startRun: throwing(new TypeError("network")), thread });
+      fireEvent.click(button("Approve"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(async () => replies[0](Promise.reject(new TypeError("network"))));
+      fireEvent.click(button("Check again"));
+      await act(() => store.getState().stop());
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      api.startRun.mockImplementation(async function* () {
+        const id = { messageId: "new" };
+        yield* [started("r3"), { type: "TEXT_MESSAGE_START", role: "user", ...id }, { type: "TEXT_MESSAGE_CONTENT", ...id, delta: "Something new" }, { type: "TEXT_MESSAGE_END", ...id }, finished()].map((event, i) => ({ seq: i + 1, event }));
+      });
+      await act(async () => void (await store.getState().send("Something new", [])));
+      expect(screen.getByText("Something new")).toBeTruthy();
+      await act(async () => replies[1](stored(approved, "succeeded", "r2")));
+      expect(screen.getByText("Something new")).toBeTruthy();
+      expect(store.getState().view.runId).toBe("r3");
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("says why no answer is recorded: a lost connection, the server, or the user's own Stop", async () => {
+    live({ startRun: throwing(new ApiError(502, "http_error")) });
+    fireEvent.click(button("Approve"));
+    expect((await c().findByRole("alert")).textContent).toMatch(/^Something went wrong on the server, and no answer is recorded/);
+    cleanup();
+    live({ startRun: throwing(new TypeError("network")) });
+    fireEvent.click(button("Approve"));
+    expect((await c().findByRole("alert")).textContent).toMatch(/^The connection was lost, and no answer is recorded/);
+    cleanup();
+    vi.useFakeTimers();
+    try {
+      const { store } = live({
+        startRun: vi.fn(async function* (_b: RunBody, signal?: AbortSignal) {
+          await new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))));
+        }),
+      });
+      fireEvent.click(button("Approve"));
+      await act(() => store.getState().stop());
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(c().getByRole("alert").textContent).toMatch(/^Stopped\. No answer is recorded/);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("an ordinary widget can check again too", async () => {
     const es = [started(), ...user(), ...call("w", "loquent_confirm", { message: "Sure?" }), finished(["w"])];
     const thread = vi.fn(async (): Promise<unknown> => Promise.reject(new TypeError("network")));
@@ -653,7 +742,8 @@ describe("elicit", () => {
   it("marks labels and descriptions as the server's words, and hints as its own", () => {
     show(paused([form({ at: { type: "string", title: "When", format: "date-time", description: "Your local time" }, ok: { type: "boolean", title: "Agree" } })], ["k1"]));
     const said = [...card("elicit").querySelectorAll(".lq-mcp-said")].map((e) => e.textContent);
-    expect(said).toEqual(["Text beside a coloured line is from web.", "When", "Your local time", "Agree"]);
+    expect(said).toEqual(["When", "Your local time", "Agree"]);
+    expect(card("elicit").querySelector(".lq-mcp-legend")!.textContent).toBe("Text beside a coloured line is from web.");
     const hint = screen.getByText(/^In your time zone/);
     expect(hint.closest(".lq-mcp-said")).toBeNull();
     const described = screen.getByLabelText("When").getAttribute("aria-describedby")!.split(" ").map((id) => document.getElementById(id)!.textContent);
