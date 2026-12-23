@@ -43,6 +43,7 @@ from .deps import (
 from .security import SecurityHeadersMiddleware
 
 if TYPE_CHECKING:
+    from loquent.mcp.loop import ToolLimiter
     from loquent.mcp.manager import MCPManager
 
 log = logging.getLogger("loquent.server")
@@ -66,6 +67,7 @@ def create_app(
     rate_limiter: RateLimiter | None = None,
     plugins: PluginSet | None = None,
     mcp: MCPManager | None = None,
+    tool_limiter: ToolLimiter | None = None,
 ) -> Starlette:
     """Build the Starlette app. ``plugins`` defaults to loading ``settings.plugins_dir``.
 
@@ -88,6 +90,7 @@ def create_app(
         cookie_path=root_path or "/",
         plugins=plugins,
         mcp=mcp,
+        tool_limiter=tool_limiter,
     )
 
     routes: list[BaseRoute] = [

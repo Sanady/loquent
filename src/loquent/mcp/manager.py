@@ -347,6 +347,7 @@ class MCPManager:
         self._listed: dict[str, tuple[str, str]] = {}
         self._collided: set[str] = set()
         self._warned: dict[str, float] = {}
+        self._said: set[str] = set()
         # Session key -> (when the connect failed, the error, the user's connection id).
         self._refused: dict[tuple[str, str], tuple[float, str, str | None]] = {}
         self._client_info = mt.Implementation(name="loquent", version=_version())
@@ -416,40 +417,33 @@ class MCPManager:
         *,
         input_responses: dict | None = None,
         request_state: str | None = None,
+        allow_ask: bool = True,
     ) -> ToolOutcome:
-        """Run one tool. Never raises: failures, timeouts and unknown tools are error outcomes."""
+        """Run one tool. Never raises: failures, timeouts and unknown tools are error outcomes.
+
+        With ``allow_ask=False`` a tool that resolves to ``ask`` at call time is refused, so
+        one that stopped being read-only after it was offered can't run unapproved. The caller
+        logs the call (``MCPLoop.execute``).
+        """
         target = self._resolve(exposed)
         if target is None:
             return error_outcome(UNAVAILABLE)
         server, tool = target
         if server.per_user and identity.user_id is None:
             return error_outcome(UNAVAILABLE)
-        started = time.monotonic()
         try:
             async with asyncio.timeout(server.timeout_s):
-                outcome = await self._call(server, identity, tool, args, input_responses,
-                                           request_state)  # fmt: skip
+                return await self._call(server, identity, tool, args, input_responses,
+                                        request_state, allow_ask)  # fmt: skip
         except TimeoutError:
-            outcome = error_outcome(
-                f"The MCP tool {exposed} timed out after {server.timeout_s:g} s."
-            )
+            return error_outcome(f"The MCP tool {exposed} timed out after {server.timeout_s:g} s.")
         except _NotConnected:
-            outcome = error_outcome(f"The MCP server {server.name!r} is not connected.")
+            return error_outcome(f"The MCP server {server.name!r} is not connected.")
         except Exception as exc:  # noqa: BLE001  (a tool call must never crash the run)
             log.warning("mcp server %r: calling %s failed: %s", server.name, tool,
                         self._describe(exc))  # fmt: skip
             text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
-            outcome = error_outcome(f"The MCP server {server.name!r} failed: {text}")
-        log.debug(
-            "mcp call server=%s tool=%s user=%s duration_ms=%d outcome=%s result_bytes=%d",
-            server.name,
-            tool,
-            identity.user_id or "-",
-            (time.monotonic() - started) * 1000,
-            "error" if outcome.is_error else "input_required" if outcome.input_required else "ok",
-            outcome.bytes,
-        )
-        return outcome
+            return error_outcome(f"The MCP server {server.name!r} failed: {text}")
 
     async def is_connected(self, identity: Identity, server: str | MCPServer) -> bool:
         """App-wide servers are always connected; for a per-user one the stored tokens decide."""
@@ -463,9 +457,30 @@ class MCPManager:
             return False
         return await self.oauth.status(s, identity.user_id) == "connected"
 
+    async def unconnected(self, identity: Identity) -> list[str]:
+        """The per-user servers this user has to connect (or connect again) first."""
+        if identity.user_id is None:
+            return []
+        return [
+            s.name
+            for s in self._servers.values()
+            if s.per_user and not await self.is_connected(identity, s)
+        ]
+
     def server_of(self, exposed: str) -> MCPServer | None:
         target = self._resolve(exposed)
         return target[0] if target else None
+
+    def target_of(self, exposed: str) -> tuple[str, str] | None:
+        """The server name and original tool name behind an exposed name."""
+        target = self._resolve(exposed)
+        return (target[0].name, target[1]) if target else None
+
+    def warn_once(self, key: str, message: str) -> None:
+        """Log a warning the first time ``key`` comes up in this process."""
+        if key not in self._said:
+            self._said.add(key)
+            log.warning("%s", self._redactor.redact(message))
 
     async def aclose(self) -> None:
         """Close every session and stop every stdio child. The manager can be reused after."""
@@ -595,9 +610,11 @@ class MCPManager:
         args: dict,
         input_responses: dict | None,
         request_state: str | None,
+        allow_ask: bool,
     ) -> ToolOutcome:
         async with self._session(server, identity) as conn:
-            return await self._call_on(conn, identity, tool, args, input_responses, request_state)
+            return await self._call_on(conn, identity, tool, args, input_responses,
+                                       request_state, allow_ask)  # fmt: skip
 
     async def _call_on(
         self,
@@ -607,6 +624,7 @@ class MCPManager:
         args: dict,
         input_responses: dict | None,
         request_state: str | None,
+        allow_ask: bool,
     ) -> ToolOutcome:
         server = conn.server
         try:
@@ -617,7 +635,8 @@ class MCPManager:
                 found = listing.get(tool)
                 if found is None:
                     return error_outcome(UNAVAILABLE)
-                if resolve_approval(server, tool, found.annotations) == "deny":
+                approval = resolve_approval(server, tool, found.annotations)
+                if approval == "deny" or (approval == "ask" and not allow_ask):
                     return error_outcome(UNAVAILABLE)
                 assert conn.client is not None
                 try:

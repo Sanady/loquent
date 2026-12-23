@@ -21,6 +21,8 @@ from ag_ui.core import (
 )
 from pydantic import TypeAdapter
 
+from loquent.ui import APPROVE_TOOL, ELICIT_TOOL
+
 _EVENT_ADAPTER: TypeAdapter[Any] = TypeAdapter(Event)
 
 _TEXT_ROLES = {
@@ -29,6 +31,11 @@ _TEXT_ROLES = {
     "system": SystemMessage,
     "developer": DeveloperMessage,
 }
+
+
+# Cards Loquent itself opens around an MCP call. The agent never made these calls, so its
+# history leaves them and their answers out.
+_HIDDEN_CALLS = frozenset({APPROVE_TOOL, ELICIT_TOOL})
 
 
 def new_id() -> str:
@@ -53,6 +60,7 @@ def events_to_messages(events: Iterable[dict]) -> list[Message]:
     slots: list[dict] = []  # ordered message builders
     texts: dict[str, dict] = {}  # message id -> slot (text or assistant-for-tool-calls)
     calls: dict[str, dict] = {}  # tool call id -> in-flight call
+    hidden: set[str] = set()  # ids of calls the agent must not see
 
     def assistant_slot(message_id: str) -> dict:
         slot = texts.get(message_id)
@@ -77,6 +85,10 @@ def events_to_messages(events: Iterable[dict]) -> list[Message]:
             slot = texts.get(ev["messageId"])
             if slot is not None:
                 slot["content"] = (slot["content"] or "") + ev["delta"]
+        elif t == "TOOL_CALL_START" and ev["toolCallName"] in _HIDDEN_CALLS:
+            hidden.add(ev["toolCallId"])
+        elif ev.get("toolCallId") in hidden:
+            continue
         elif t == "TOOL_CALL_START":
             calls[ev["toolCallId"]] = {
                 "id": ev["toolCallId"],

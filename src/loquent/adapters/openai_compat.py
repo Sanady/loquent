@@ -50,7 +50,9 @@ def _to_openai_messages(messages: list[Any]) -> list[dict[str, Any]]:
     """Convert AG-UI history to OpenAI messages.
 
     OpenAI rejects tool calls that have no tool result, so unanswered calls (and tool
-    results with no matching call) are dropped, as are assistant messages left empty.
+    results with no matching call) are dropped, as are assistant messages left empty. The
+    results must also follow directly, so one turn stored as several assistant messages (a
+    message per call, or text after a call) is sent as one.
     """
     result_positions: dict[str, int] = {}
     for i, m in enumerate(messages):
@@ -76,10 +78,15 @@ def _to_openai_messages(messages: list[Any]) -> list[dict[str, Any]]:
             content = _text(m.content)
             if not content and not calls:
                 continue
+            kept_ids.update(c["id"] for c in calls)
+            last = out[-1] if out else {}
+            if last.get("role") == "assistant" and last.get("tool_calls"):
+                last["tool_calls"].extend(calls)
+                last["content"] = "\n\n".join(t for t in (last["content"], content) if t) or None
+                continue
             msg: dict[str, Any] = {"role": "assistant", "content": content or None}
             if calls:
                 msg["tool_calls"] = calls
-                kept_ids.update(c["id"] for c in calls)
             out.append(msg)
         elif isinstance(m, ToolMessage) and m.tool_call_id in kept_ids:
             out.append(
@@ -128,8 +135,10 @@ class OpenAICompatAdapter:
                 yield resp
                 return
         log.warning(
-            "model endpoint answered HTTP 400 to a request with tools; retrying without tools "
-            "(widgets are unavailable; pass --no-widgets or LOQUENT_WIDGETS=false to skip this)"
+            "model endpoint answered HTTP 400 to a request with tools for model %r; retrying "
+            "without tools (widgets and MCP tools are unavailable; without MCP servers, pass "
+            "--no-widgets or LOQUENT_WIDGETS=false to skip this)",
+            self._model,
         )
         plain = {k: v for k, v in body.items() if k != "tools"}
         async with self._client.stream("POST", self._url, json=plain, headers=headers) as resp:

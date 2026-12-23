@@ -13,6 +13,11 @@ from ag_ui.core import Tool
 CONFIRM_TOOL = "loquent_confirm"
 SELECT_TOOL = "loquent_select"
 FORM_TOOL = "loquent_form"
+# Loquent's own cards for MCP tools. The runner opens them; only ``loquent_connect`` is ever
+# offered to a model, and only by ``loquent.mcp.loop`` when there is something to connect.
+APPROVE_TOOL = "loquent_approve"
+CONNECT_TOOL = "loquent_connect"
+ELICIT_TOOL = "loquent_elicit"
 
 MAX_OPTIONS = 20
 _FIELD_TYPES = {"string", "number", "integer", "boolean"}
@@ -349,6 +354,14 @@ def _validate_form(args: dict, answer: dict) -> None:
     check_form_values(args.get("schema"), answer)
 
 
+def _validate_flag(field: str) -> Callable[[dict, Any], None]:
+    def validate(args: dict, answer: dict) -> None:
+        if not isinstance(answer.get(field), bool):
+            raise InvalidAnswer(f"answer needs boolean {field!r}")
+
+    return validate
+
+
 Validator = Callable[[dict, Any], None]
 
 
@@ -357,18 +370,21 @@ class WidgetRegistry:
 
     ``REGISTRY`` holds the built-ins and is frozen; each app works on its own ``copy()``
     with its plugin tools added, so apps in one process never share plugin tools.
+
+    Tools registered with ``offered=False`` are internal: their answers are validated like any
+    widget's, but ``tools()`` leaves them out and an agent calling one opens nothing.
     """
 
     def __init__(self) -> None:
-        self._entries: dict[str, tuple[Tool, Validator]] = {}
+        self._entries: dict[str, tuple[Tool, Validator, bool]] = {}
         self._frozen = False
 
-    def register(self, tool: Tool, validator: Validator) -> None:
+    def register(self, tool: Tool, validator: Validator, *, offered: bool = True) -> None:
         if self._frozen:
             raise RuntimeError("this widget registry is frozen; register on a copy()")
         if self.conflicts(tool.name):
             raise ValueError(f"widget tool name collision: {tool.name}")
-        self._entries[tool.name] = (tool, validator)
+        self._entries[tool.name] = (tool, validator, offered)
 
     def conflicts(self, name: str) -> bool:
         """Whether ``name`` matches a registered tool, ignoring case."""
@@ -388,8 +404,13 @@ class WidgetRegistry:
     def is_widget(self, name: Any) -> bool:
         return isinstance(name, str) and name in self._entries
 
+    def is_internal(self, name: Any) -> bool:
+        """Whether ``name`` is a widget tool that only Loquent itself may open."""
+        return self.is_widget(name) and not self._entries[name][2]
+
     def tools(self) -> list[Tool]:
-        return [tool for tool, _ in self._entries.values()]
+        """The widget tools to offer to every agent."""
+        return [tool for tool, _, offered in self._entries.values() if offered]
 
     def validate(self, name: str, args: Any, answer: Any) -> None:
         """Raise InvalidAnswer (and only InvalidAnswer) unless `answer` is valid for the call."""
@@ -412,6 +433,16 @@ REGISTRY = WidgetRegistry()
 REGISTRY.register(_CONFIRM, _validate_confirm)
 REGISTRY.register(_SELECT, _validate_select)
 REGISTRY.register(_FORM, _validate_form)
+REGISTRY.register(
+    Tool(name=APPROVE_TOOL, description="Approve an MCP tool call.", parameters={}),
+    _validate_flag("approved"),
+    offered=False,
+)
+REGISTRY.register(
+    Tool(name=CONNECT_TOOL, description="Connect an account.", parameters={}),
+    _validate_flag("connected"),
+    offered=False,
+)
 REGISTRY.freeze()
 
 # Kept for compatibility: the built-in tools, as before.

@@ -15,7 +15,12 @@ class AgentError(Exception):
 
 
 class Adapter(Protocol):
-    """Adapters yield content events only; the runner emits RUN_STARTED/FINISHED/ERROR."""
+    """Adapters yield content events only; the runner emits RUN_STARTED/FINISHED/ERROR.
+
+    With MCP servers configured, ``run`` may be called several times in one run: once more
+    after each turn whose tool calls Loquent answered, with the results in the messages. An
+    adapter that ignores ``input.tools`` opts out with ``receives_tools = False``.
+    """
 
     supports_widgets: bool
     supports_attachments: bool

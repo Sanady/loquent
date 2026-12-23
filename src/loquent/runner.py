@@ -3,7 +3,11 @@
 Each chat reply runs as an ``asyncio.Task`` that is independent of any HTTP listener. It
 persists every event to the store in batches, keeps a heartbeat, polls the store's cancel
 flag, and always ends with a terminal status. Housekeeping (flush, heartbeat, cancel poll)
-runs inside the main loop by timestamp, including while the adapter is slow to yield.
+runs inside the main loop by timestamp, including while the adapter or a tool is slow.
+
+With MCP servers configured (``mcp``), a run is a loop of agent turns: read a whole turn, run
+the MCP tools it called, record the results, and call the agent again with them. Without, the
+agent is called once and stops at its first widget call.
 """
 
 from __future__ import annotations
@@ -13,8 +17,9 @@ import logging
 import math
 import time
 from collections.abc import AsyncIterator, Callable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ag_ui.core import (
     PROTOCOL_VERSION,
@@ -25,13 +30,18 @@ from ag_ui.core import (
     RunFinishedEvent,
     RunStartedEvent,
     TextMessageEndEvent,
+    ToolCallResultEvent,
 )
 
 from loquent.adapters.base import Adapter, AgentError
 from loquent.context import RunContext
-from loquent.protocol import event_to_dict
+from loquent.protocol import event_to_dict, events_to_messages, new_id
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
+
+if TYPE_CHECKING:
+    from loquent.mcp.loop import MCPLoop
+    from loquent.mcp.results import ToolOutcome
 
 HEARTBEAT_INTERVAL_S = 5
 STALE_AFTER_S = 30
@@ -42,10 +52,16 @@ ADAPTER_CLOSE_TIMEOUT_S = 5
 FINAL_FLUSH_ATTEMPTS = 3
 
 GENERIC_ERROR = "The agent ran into an error."
+STEP_LIMIT_ERROR = "The agent used too many tools in one reply (limit {n})."
 
 log = logging.getLogger("loquent.runner")
 
 _LIFECYCLE = {EventType.RUN_STARTED, EventType.RUN_FINISHED, EventType.RUN_ERROR}
+_CALL_EVENTS = {
+    EventType.TOOL_CALL_ARGS,
+    EventType.TOOL_CALL_END,
+    EventType.TOOL_CALL_RESULT,
+}
 _END = object()  # stream sentinel
 _DONE = object()  # adapter exhausted
 
@@ -98,6 +114,21 @@ class RunHandle:
 
 class _CancelRequested(Exception):
     pass
+
+
+class _StepLimit(Exception):
+    """The agent asked for more tool calls than one run may make."""
+
+
+@dataclass
+class _Call:
+    """A tool call of the current turn."""
+
+    id: str
+    name: str
+    args: str = ""
+    ended: bool = False
+    resolved: bool = False  # the agent ran it itself and yielded the result
 
 
 class _AdapterPump:
@@ -170,7 +201,15 @@ class _Runner:
         input_events: list[BaseEvent],
         handle: RunHandle,
         clock: Callable[[], float],
+        mcp: MCPLoop | None = None,
     ) -> None:
+        self.mcp = mcp
+        self.pump: _AdapterPump | None = None
+        self.base_messages = list(input.messages)
+        self.own_events: list[dict] = []  # this run's agent events (kept only with ``mcp``)
+        self.call_ids = {  # ids the thread already uses
+            c.id for m in input.messages for c in getattr(m, "tool_calls", None) or []
+        }
         self.store = store
         self.adapter = adapter
         self.run = run
@@ -183,7 +222,6 @@ class _Runner:
         self.pending: list[StoredEvent] = []
         self.flush_failing = False
         self.open_texts: dict[str, None] = {}  # ordered set of unclosed text message ids
-        self.tool_names: dict[str, str] = {}
         self.terminated = False
         now = clock()
         self.last_flush = now
@@ -197,6 +235,8 @@ class _Runner:
         self.seq += 1
         self.pending.append(StoredEvent(seq=self.seq, event=data, is_input=is_input))
         self.handle._publish(self.seq, data)
+        if self.mcp is not None and not is_input:
+            self.own_events.append(data)
         if event.type == EventType.TEXT_MESSAGE_START and not is_input:
             self.open_texts[event.message_id] = None
         elif event.type == EventType.TEXT_MESSAGE_END:
@@ -272,6 +312,30 @@ class _Runner:
             if await self.tick():
                 raise _CancelRequested
 
+    async def wait_for_tool(self, task: asyncio.Task[ToolOutcome]) -> ToolOutcome:
+        """Wait for a tool, doing housekeeping meanwhile; a stop request cancels the tool."""
+        task.add_done_callback(_consume_result)
+        try:
+            while True:
+                timeout = max(0.0, self._next_deadline() - self.clock())
+                await asyncio.wait({task}, timeout=timeout)
+                if task.cancelled():
+                    raise RuntimeError("the tool call was cancelled")
+                if task.done():
+                    return task.result()
+                if await self.tick():
+                    raise _CancelRequested
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task}, timeout=ADAPTER_CLOSE_TIMEOUT_S)
+
+    async def check_cancel(self) -> None:
+        """Ask the store now, whenever it was last asked."""
+        self.last_cancel_check = -math.inf
+        if await self.tick():
+            raise _CancelRequested
+
     # terminal events
 
     async def close_open_texts(self) -> None:
@@ -300,54 +364,144 @@ class _Runner:
         for event in self.input_events:
             await self.emit(event, is_input=True)
 
-        pump: _AdapterPump | None = None
         try:
             if await self.tick():
                 raise _CancelRequested
-            pump = _AdapterPump(self.adapter.run(self.input, self.ctx))
-            pending_call = await self.consume(pump)
-            await pump.close(cancel=False)
+            pending = await self.turns()
             outcome: dict = {"type": "success"}
-            if pending_call is not None:
-                outcome["pendingToolCallIds"] = [pending_call]
+            if pending:
+                outcome["pendingToolCallIds"] = pending
             await self.finished(outcome)
             return "succeeded", None
         except _CancelRequested:
-            if pump is not None:
-                await pump.close(cancel=True)
+            if self.pump is not None:
+                await self.pump.close(cancel=True)
             await self.finished({"type": "cancelled"})
             return "cancelled", None
+        except _StepLimit as e:
+            log.warning("run %s reached max_tool_steps", self.run.id)
+            await self.errored(str(e))
+            return "failed", str(e)
         except Exception as e:
             log.exception("agent error in run %s", self.run.id)
             message = str(e) if isinstance(e, AgentError) and str(e) else GENERIC_ERROR
-            if pump is not None:
-                await pump.close(cancel=True)
+            if self.pump is not None:
+                await self.pump.close(cancel=True)
             await self.errored(message)
             return "failed", message
         finally:
-            if pump is not None:
-                await pump.close(cancel=True)  # no-op unless leaving abnormally
+            if self.pump is not None:
+                await self.pump.close(cancel=True)  # no-op unless leaving abnormally
 
-    async def consume(self, pump: _AdapterPump) -> str | None:
-        """Forward adapter events until it ends (None) or stops on a widget call (its id)."""
+    async def turns(self) -> list[str]:
+        """Call the agent until it is done; returns the ids of calls the user has to answer."""
+        steps = 0
+        while True:
+            self.pump = _AdapterPump(self.adapter.run(self.input, self.ctx))
+            calls = await self.consume(self.pump)
+            await self.pump.close(cancel=False)
+            mcp = self.mcp
+            if mcp is None:
+                return [c.id for c in calls]
+            if not calls:
+                return []
+            kinds = [mcp.classify(c.name, mcp.identity) for c in calls]
+            # --- Task 6: turns that need the user -------------------------------------------
+            # A call that needs the user holds back the whole turn: nothing runs, and what did
+            # not run stays recorded without a result, to be settled when the answers are in.
+            # Task 6 adds "ask" and "connect" here; until then they are refused below.
+            waiting = [c.id for c, kind in zip(calls, kinds, strict=True) if kind == "widget"]
+            if waiting:
+                return waiting
+            # ---------------------------------------------------------------------------------
+            if steps + len(calls) > mcp.max_steps:
+                raise _StepLimit(STEP_LIMIT_ERROR.format(n=mcp.max_steps))
+            steps += len(calls)
+            await self.close_open_texts()
+            for call, kind in zip(calls, kinds, strict=True):
+                await self.check_cancel()
+                if kind == "auto":
+                    await self.flush()  # the call is on record before it has any effect
+                    outcome = await self.wait_for_tool(
+                        asyncio.create_task(
+                            mcp.execute(mcp.identity, call.id, call.name, call.args)
+                        )
+                    )
+                else:
+                    outcome = mcp.unavailable()
+                await self.emit(
+                    ToolCallResultEvent(
+                        message_id=new_id(),
+                        tool_call_id=call.id,
+                        content=outcome.text,
+                        role="tool",
+                        metadata={"isError": True} if outcome.is_error else None,
+                    )
+                )
+                await self.flush()
+            await self.check_cancel()
+            messages = self.base_messages + events_to_messages(self.own_events)
+            self.input = self.input.model_copy(update={"messages": messages})
+            self.ctx = replace(self.ctx, messages=messages)
+
+    async def consume(self, pump: _AdapterPump) -> list[_Call]:
+        """Forward one agent turn and return the tool calls left for Loquent or the user.
+
+        Without MCP this stops right after the first widget call and returns only that one.
+        With it, the turn is read to its end, and every finished call the agent did not answer
+        itself is returned, in order.
+        """
+        calls: dict[str, _Call] = {}
+        renamed: dict[str, str] = {}
         while True:
             event = await self.next_event(pump)
             if event is _DONE:
-                return None
+                if self.mcp is None:
+                    return []
+                return [c for c in calls.values() if c.ended and not c.resolved]
             if not isinstance(event, BaseEvent):
                 raise TypeError(f"adapter yielded a non-event: {type(event).__name__}")
             if event.type in _LIFECYCLE:
                 log.warning("dropping %s yielded by adapter in run %s", event.type, self.run.id)
                 continue
+            if self.mcp is not None:
+                event = self.unique_call_id(event, renamed)
             await self.emit(event)
             if event.type == EventType.TOOL_CALL_START:
-                self.tool_names[event.tool_call_id] = event.tool_call_name
-            elif event.type == EventType.TOOL_CALL_END and self.ctx.widget_registry.is_widget(
-                self.tool_names.get(event.tool_call_id, "")
-            ):
-                return event.tool_call_id
+                calls[event.tool_call_id] = _Call(event.tool_call_id, event.tool_call_name)
+            elif event.type in _CALL_EVENTS and event.tool_call_id in calls:
+                call = calls[event.tool_call_id]
+                if event.type == EventType.TOOL_CALL_ARGS:
+                    call.args += event.delta
+                elif event.type == EventType.TOOL_CALL_RESULT:
+                    call.resolved = True
+                else:
+                    call.ended = True
+                    registry = self.ctx.widget_registry
+                    if (
+                        self.mcp is None
+                        and registry.is_widget(call.name)
+                        and not registry.is_internal(call.name)
+                    ):
+                        return [call]
             if await self.tick():
                 raise _CancelRequested
+
+    def unique_call_id(self, event: BaseEvent, renamed: dict[str, str]) -> BaseEvent:
+        """Give a call whose id the thread already uses a new one.
+
+        Some model servers number their calls from zero in every response. Results are matched
+        by id, so a repeated id would mix up two calls once a run has several turns.
+        """
+        if event.type == EventType.TOOL_CALL_START:
+            given = event.tool_call_id
+            if given in self.call_ids:
+                renamed[given] = new_id()
+            self.call_ids.add(renamed.get(given, given))
+        elif event.type not in _CALL_EVENTS:
+            return event
+        new = renamed.get(event.tool_call_id)
+        return event if new is None else event.model_copy(update={"tool_call_id": new})
 
     async def execute(self) -> None:
         status: RunStatus = "failed"
@@ -385,12 +539,16 @@ def start_run(
     ctx: RunContext,
     input_events: list[BaseEvent],
     clock: Callable[[], float] = time.monotonic,
+    mcp: MCPLoop | None = None,
 ) -> RunHandle:
-    """Start a run in the background. It runs to completion whether or not anyone listens."""
+    """Start a run in the background. It runs to completion whether or not anyone listens.
+
+    ``mcp`` is the run's ``MCPLoop``, already offered; without it no tool is ever run.
+    """
     handle = RunHandle(run.id)
     runner = _Runner(
         store=store, adapter=adapter, run=run, input=input, ctx=ctx,
-        input_events=list(input_events), handle=handle, clock=clock,
+        input_events=list(input_events), handle=handle, clock=clock, mcp=mcp,
     )  # fmt: skip
     task = asyncio.create_task(runner.execute(), name=f"loquent-run-{run.id}")
     _LIVE_TASKS.add(task)

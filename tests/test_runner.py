@@ -338,6 +338,19 @@ async def test_non_widget_tool_call_does_not_stop_run(store):
     assert live[-1]["outcome"] == {"type": "success"}
 
 
+@pytest.mark.parametrize("name", ["loquent_approve", "loquent_connect"])
+async def test_agent_cannot_open_an_internal_widget(store, name):
+    events = [
+        ToolCallStartEvent(tool_call_id="c1", tool_call_name=name),
+        ToolCallEndEvent(tool_call_id="c1"),
+        *text("a1", "done"),
+    ]
+    _, handle = await begin(store, FakeAdapter(gen_of(events)))
+    live = [e async for _, e in handle.stream()]
+    assert "done" in [e.get("delta") for e in live]
+    assert live[-1]["outcome"] == {"type": "success"}
+
+
 async def test_adapter_exception_yields_generic_run_error_without_secret(store, caplog):
     async def fn():
         yield TextMessageStartEvent(message_id="a1", role="assistant")

@@ -63,6 +63,7 @@ async def _aclose(gen: Any) -> None:
 class FunctionAdapter:
     supports_widgets = True
     supports_attachments = True
+    receives_tools = False  # a function never sees ``input.tools``, so it is not given MCP tools
 
     def __init__(self, fn: Callable) -> None:
         self._arity = _arity(fn)

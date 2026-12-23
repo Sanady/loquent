@@ -159,6 +159,7 @@ class App:
             rate_limiter,  # type: ignore[arg-type]
             plugins=self.plugins,
             mcp=self.mcp,
+            tool_limiter=tool_limiter,
         )
 
     @asynccontextmanager

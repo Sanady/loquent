@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from functools import partial
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from ag_ui.core import (
     BaseEvent,
@@ -28,6 +28,9 @@ from loquent.store.models import Run, RunInProgress, Thread, User
 from loquent.ui import InvalidAnswer
 
 from .deps import ApiError, Deps, invalid_input, json_body, not_found, public_user
+
+if TYPE_CHECKING:
+    from loquent.mcp.loop import MCPLoop
 
 log = logging.getLogger("loquent.server")
 
@@ -164,7 +167,16 @@ def routes(deps: Deps) -> list[Route]:
     settings = deps.settings
     allowed_headers = {h.lower() for h in settings.forward_headers} - _NEVER_FORWARD
     registry = deps.plugins.registry
-    widget_tools = registry.tools() if adapter.supports_widgets and settings.widgets else []
+    widgets_on = adapter.supports_widgets and settings.widgets
+    widget_tools = registry.tools() if widgets_on else []
+
+    def mcp_loop(user: PublicUser) -> MCPLoop | None:
+        """The run's MCP tools, when servers are configured and the agent can be given tools."""
+        if deps.mcp is None or not getattr(adapter, "receives_tools", True):
+            return None
+        from loquent.mcp.loop import MCPLoop  # imports the SDK, so never without servers
+
+        return MCPLoop(deps.mcp, settings, deps.tool_limiter, registry=registry, user=user)
 
     def forwarded_props(request: Request, user: User, page_query: dict[str, str]) -> dict:
         headers = {
@@ -279,19 +291,24 @@ def routes(deps: Deps) -> list[Route]:
             history = await store.thread_events(thread.id)
             messages = events_to_messages(history + [event_to_dict(e) for e in input_events])
             fp = forwarded_props(request, user, body.page_query)
+            who = PublicUser(id=user.id, username=user.username)
+            tools = list(widget_tools)
+            loop = mcp_loop(who)
+            if loop is not None:
+                tools += await loop.offer(loop.identity, widgets_on=widgets_on)
             agent_input = RunAgentInput(
                 thread_id=thread.id, run_id=run.id, state={}, messages=messages,
-                tools=list(widget_tools), context=[],
+                tools=tools, context=[],
                 forwarded_props=fp,
             )  # fmt: skip
             ctx = RunContext(
                 thread_id=thread.id, run_id=run.id,
-                user=PublicUser(id=user.id, username=user.username), messages=messages,
+                user=who, messages=messages,
                 forwarded_props=fp, files=files, widget_registry=registry,
             )  # fmt: skip
             handle = start_run(
                 store=store, adapter=adapter, run=run, input=agent_input, ctx=ctx,
-                input_events=input_events,
+                input_events=input_events, mcp=loop,
             )  # fmt: skip
         except BaseException:
             log.exception("could not start run %s", run.id)
