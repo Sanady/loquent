@@ -20,6 +20,7 @@ from ag_ui.core import (
 
 from loquent.context import RunContext
 from loquent.protocol import new_id
+from loquent.signatures import signature
 from loquent.ui import WidgetRequest
 
 _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -27,7 +28,7 @@ _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_O
 
 def _arity(fn: Callable) -> int:
     try:
-        params = inspect.signature(fn).parameters.values()
+        params = signature(fn).parameters.values()
     except (TypeError, ValueError) as e:
         raise TypeError(f"cannot inspect signature of {fn!r}") from e
     n = sum(1 for p in params if p.kind in _POSITIONAL)

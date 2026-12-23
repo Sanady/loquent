@@ -3,10 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import logging
 import os
-import sys
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from datetime import datetime
@@ -35,6 +33,7 @@ from loquent.plugins import load_plugins
 from loquent.server.app import create_app
 from loquent.server.deps import RateLimiter
 from loquent.settings import Settings
+from loquent.signatures import signature
 from loquent.store.base import Store
 from loquent.store.factory import open_store
 from loquent.store.models import RunStatus
@@ -80,15 +79,8 @@ def _checked(overrides: dict[str, Any]) -> dict[str, Any]:
 
 def _parameter_names(fn: Callable[..., Any]) -> set[str]:
     """The parameters of ``fn``; empty when it has no readable signature."""
-    kw: dict[str, Any] = {}
-    if sys.version_info >= (3, 14):
-        # From 3.14 on, reading a signature evaluates its annotations, which may well use names
-        # imported only under TYPE_CHECKING. This format leaves those unresolved.
-        import annotationlib
-
-        kw["annotation_format"] = annotationlib.Format.FORWARDREF
     try:
-        return set(inspect.signature(fn, **kw).parameters)
+        return set(signature(fn).parameters)
     except (TypeError, ValueError):
         return set()
 
