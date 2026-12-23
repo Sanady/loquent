@@ -304,13 +304,17 @@ def routes(deps: Deps) -> list[Route]:
             loop = mcp_loop(who)
             inputs = [event_to_dict(e) for e in input_events]
             thread_log = None
-            if loop is None:
+            if loop is not None or not isinstance(inp, MessageInput):
+                thread_log = await load_thread(store, thread.id, current_run=run.id, inputs=inputs)
+                if loop is None and not (thread_log.batch and thread_log.batch.calls):
+                    thread_log = None  # nothing from MCP servers configured earlier is waiting
+            if thread_log is None:
                 messages = events_to_messages(await store.thread_events(thread.id) + inputs)
             else:
-                thread_log = await load_thread(store, thread.id, current_run=run.id, inputs=inputs)
                 messages = thread_log.messages()
                 # A run that only records one of several answers needs no tools.
-                if thread_log.batch is None or not thread_log.batch.waiting:
+                waiting = thread_log.batch is not None and thread_log.batch.waiting
+                if loop is not None and not waiting:
                     tools += await loop.offer(loop.identity, widgets_on=widgets_on)
             agent_input = RunAgentInput(
                 thread_id=thread.id, run_id=run.id, state={}, messages=messages,

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ag_ui.core import Tool
 
+from loquent.mcp.display import arguments_text
 from loquent.mcp.manager import (
     BAD_ARGUMENTS,
     UNAVAILABLE,
@@ -61,6 +62,7 @@ class Step:
     tool: str = ""
     args: dict | None = None
     approved: bool = False  # the user approved exactly this call
+    connection: str | None = None  # per-user servers: the user's connection it may run over
     own_card: bool = False  # the agent's own call is the Connect card
     connected: bool = False
 
@@ -181,12 +183,22 @@ class MCPLoop:
             return "unknown"
         return "own"
 
-    def needs_user(self, exposed: str, args: str) -> bool:
-        """Whether a finished call can only be settled by the user, as far as is known offhand."""
-        kind = self.classify(exposed, self.identity)
-        if kind == "ask":
-            return _parse_args(args) is not None
-        return kind == "widget" or (kind == "connect" and self._sign_in_server(args) is not None)
+    async def needs_user(self, call: HeldCall) -> bool:
+        """Whether a finished call can only be settled by the user."""
+        return any(s.waits for s in await self.plan([call]))
+
+    def approve_card(self, step: Step) -> dict:
+        """The arguments of the approval card for ``step``."""
+        text, cut = arguments_text(step.call.args)
+        return {
+            "call_id": step.call.id,
+            "server": step.server,
+            "tool": step.tool,
+            "args": step.args,
+            "args_text": text,
+            **({"args_truncated": True} if cut else {}),
+            "fingerprint": self._manager.fingerprint(step.server, step.connection or ""),
+        }
 
     async def plan(self, calls: Sequence[HeldCall], batch: Batch | None = None) -> list[Step]:
         """What to do with each call of a turn, except the agent's own ones.
@@ -194,7 +206,7 @@ class MCPLoop:
         ``batch`` is given when a later run settles the turn, with the user's answers. The tool
         rules and connections are always today's, not those of when the user was asked.
         """
-        connected: dict[str, bool] = {}
+        connected: dict[str, str | None] = {}
         steps = []
         for call in calls:
             kind = self.classify(call.name, self.identity)
@@ -207,7 +219,7 @@ class MCPLoop:
         return steps
 
     async def _plan_tool(
-        self, call: HeldCall, kind: Kind, batch: Batch | None, connected: dict[str, bool]
+        self, call: HeldCall, kind: Kind, batch: Batch | None, connected: dict[str, str | None]
     ) -> Step:
         if call.answer is False:
             return Step(call, "decline")
@@ -225,16 +237,20 @@ class MCPLoop:
         step = Step(call, "run", server, tool, args)
         if args is None:
             return step  # can't run: execute() answers with what is wrong
-        if not await self._is_connected(server, connected):
+        connection = await self._connection(server, connected)
+        if connection is None:
             refused = batch is not None and batch.connects.get(server) is False
             step.action = "unconnected" if refused or not self._widgets_on else "connect"
             return step
-        # An approval is for the call the user was shown, and only while there are cards.
+        step.connection = connection or None
+        # An approval is for the call the user was shown, on the server and the connection it
+        # had then, and only while there are cards.
         step.approved = (
             call.answer is True
             and self._widgets_on
             and call.shown is not None
             and _same(call.shown, {"server": server, "tool": tool, "args": args})
+            and self._manager.matches(call.shown.get("fingerprint"), server, connection)
         )
         if step.approved:
             return step
@@ -247,18 +263,18 @@ class MCPLoop:
         return step
 
     async def _plan_connect(
-        self, call: HeldCall, batch: Batch | None, connected: dict[str, bool]
+        self, call: HeldCall, batch: Batch | None, connected: dict[str, str | None]
     ) -> Step:
         server = self._sign_in_server(call.args)
         if server is None:
             return Step(call, "refuse")
         step = Step(call, "connection", server, own_card=batch is None)
-        step.connected = await self._is_connected(server, connected)
+        step.connected = await self._connection(server, connected) is not None
         refused = batch is not None and batch.connects.get(server) is False
         if not step.connected and self._widgets_on and not refused:
             step.action = "connect"
-        elif call.answer is False or (call.answer is True and step.connected):
-            step.action = "answered"  # else an answer in the history claims too much: correct it
+        elif call.answer is step.connected:
+            step.action = "answered"  # else the answer in the history is wrong by now: correct it
         return step
 
     def _sign_in_server(self, args: str) -> str | None:
@@ -266,13 +282,14 @@ class MCPLoop:
         server = (_parse_args(args) or {}).get("server")
         return server if self._manager.is_per_user(server) else None
 
-    async def _is_connected(self, server: str, known: dict[str, bool]) -> bool:
+    async def _connection(self, server: str, known: dict[str, str | None]) -> str | None:
+        """The user's connection to ``server``, if any; see ``MCPManager.connection_id``."""
         if server not in known:
             try:
-                known[server] = await self._manager.is_connected(self.identity, server)
+                known[server] = await self._manager.connection_id(self.identity, server)
             except Exception as exc:  # noqa: BLE001
                 log.warning("could not read an mcp connection (%s)", type(exc).__name__)
-                known[server] = False
+                known[server] = None
         return known[server]
 
     def unavailable(self) -> ToolOutcome:
@@ -289,11 +306,13 @@ class MCPLoop:
         args: str | dict,
         *,
         approved: bool = False,
+        connection: str | None = None,
     ) -> ToolOutcome:
         """Run one call and log it. Raises nothing but ``CancelledError``.
 
         Unless ``approved``, a tool that needs approval by now (its rules or annotations are
-        checked again at call time) is refused. Timeouts and result caps are the manager's.
+        checked again at call time) is refused. With ``connection``, the outcome is ``moved``,
+        and nothing ran, if that is no longer the user's connection. Timeouts and result caps are the manager's.
         """
         target = self._manager.target_of(exposed)
         server, tool = target or self._targets.get(exposed, ("-", "-"))
@@ -308,8 +327,12 @@ class MCPLoop:
             elif not await self._allowed(server, tool):
                 label, outcome = "rate_limited", error_outcome(RATE_LIMITED)
             else:
-                outcome = await self._manager.call(identity, exposed, parsed, allow_ask=approved)
+                outcome = await self._manager.call(
+                    identity, exposed, parsed, allow_ask=approved, connection=connection
+                )
                 label = "error" if outcome.is_error else "ok"
+                if outcome.moved:
+                    label = "connection_changed"
                 if outcome.input_required is not None:
                     # Task 7 (elicitation) turns this into a question to the user.
                     label, outcome = "input_required", self.unavailable()

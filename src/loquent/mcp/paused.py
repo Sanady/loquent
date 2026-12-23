@@ -25,6 +25,7 @@ if TYPE_CHECKING:
 
 HELD = "heldToolCallIds"
 DECLINED = "The user declined to run this tool."
+UNAVAILABLE = "This tool is not available."
 NO_ANSWER = "The user did not answer."
 NO_RESULT = "This call has no recorded result."
 

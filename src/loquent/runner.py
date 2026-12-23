@@ -41,7 +41,7 @@ from ag_ui.core import (
 
 from loquent.adapters.base import Adapter, AgentError
 from loquent.context import RunContext
-from loquent.mcp.paused import DECLINED, HELD
+from loquent.mcp.paused import DECLINED, HELD, UNAVAILABLE
 from loquent.protocol import event_to_dict, events_to_messages, mark_agent_call, new_id
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
@@ -49,7 +49,7 @@ from loquent.ui import APPROVE_TOOL, CONNECT_TOOL
 
 if TYPE_CHECKING:
     from loquent.mcp.loop import MCPLoop, Step
-    from loquent.mcp.paused import ThreadLog
+    from loquent.mcp.paused import Batch, ThreadLog
     from loquent.mcp.results import ToolOutcome
 
 HEARTBEAT_INTERVAL_S = 5
@@ -230,9 +230,12 @@ class _Runner:
         self.thread = thread
         self.steps = 0  # tool calls settled in this run
         self.held: list[str] = []  # calls that wait for the user's answers
+        self.moved: set[str] = set()  # approved calls whose connection changed under them
         self.pump: _AdapterPump | None = None
         self.base_messages = list(input.messages)
-        self.own_events: list[dict] = []  # this run's agent events (kept only with ``mcp``)
+        self.own_events: list[
+            dict
+        ] = []  # this run's agent events (kept only with ``thread``/``mcp``)
         self.call_ids = {  # ids the thread already uses
             c.id for m in input.messages for c in getattr(m, "tool_calls", None) or []
         }
@@ -262,7 +265,7 @@ class _Runner:
         self.seq += 1
         self.pending.append(StoredEvent(seq=self.seq, event=data, is_input=is_input))
         self.handle._publish(self.seq, data)
-        if self.mcp is not None and not is_input:
+        if (self.mcp is not None or self.thread is not None) and not is_input:
             self.own_events.append(data)
         if event.type == EventType.TEXT_MESSAGE_START and not is_input:
             self.open_texts[event.message_id] = None
@@ -470,12 +473,14 @@ class _Runner:
     async def turns(self) -> list[str]:
         """Call the agent until it is done; returns the ids of calls the user has to answer."""
         batch = self.thread.batch if self.thread is not None else None
-        if self.mcp is not None and batch is not None:
+        if batch is not None:
             if batch.waiting:  # other answers are still missing: nothing of that turn runs yet
                 self.held = [c.id for c in batch.calls]
                 return batch.waiting
             if batch.calls:
-                if pending := await self.act(await self.mcp.plan(batch.calls, batch)):
+                if self.mcp is None:
+                    await self.drop(batch)
+                elif pending := await self.act(await self.mcp.plan(batch.calls, batch)):
                     return pending
                 await self.hand_over()
         while True:
@@ -508,7 +513,7 @@ class _Runner:
         if pausing:
             return await self.pause(plan)
         self.steps += tools
-        for step in plan:
+        for i, step in enumerate(plan):
             await self.check_cancel()
             call = step.call
             if step.action == "run":
@@ -516,10 +521,22 @@ class _Runner:
                 outcome = await self.wait_for_tool(
                     asyncio.create_task(
                         mcp.execute(
-                            mcp.identity, call.id, call.name, call.args, approved=step.approved
+                            mcp.identity,
+                            call.id,
+                            call.name,
+                            call.args,
+                            approved=step.approved,
+                            connection=step.connection if step.approved else None,
                         )
                     )
                 )
+                if outcome.moved and self.thread is not None and call.id not in self.moved:
+                    # Not run: the user reconnected, maybe as someone else, or disconnected.
+                    # Ask again about this call and what follows; what already ran is settled.
+                    self.moved.add(call.id)
+                    self.steps -= sum(s.is_tool for s in plan[i:])
+                    rest = [s.call for s in plan[i:]]
+                    return await self.act(await mcp.plan(rest, self.thread.batch))
                 await self.result(call.id, outcome)
             elif step.action == "decline":
                 await self.result(call.id, DECLINED, {"declined": True})
@@ -531,6 +548,14 @@ class _Runner:
                 await self.result(call.id, mcp.unavailable())
             await self.flush()
         return []
+
+    async def drop(self, batch: Batch) -> None:
+        """Settle a paused turn when no MCP server is configured any more: nothing can run."""
+        for call in batch.calls:
+            if call.answer is False and call.shown is not None:
+                await self.result(call.id, DECLINED, {"declined": True})
+            else:
+                await self.result(call.id, UNAVAILABLE, {"isError": True})
 
     async def pause(self, plan: list[Step]) -> list[str]:
         """Open the cards a turn needs. Its calls stay without a result, to be settled later."""
@@ -547,8 +572,7 @@ class _Runner:
                 continue
             self.held.append(call.id)
             if step.action == "approve":
-                args = {"call_id": call.id, "server": step.server, "tool": step.tool}
-                pending.append(await self.open_card(APPROVE_TOOL, {**args, "args": step.args}))
+                pending.append(await self.open_card(APPROVE_TOOL, self.mcp.approve_card(step)))
             elif step.action == "connect" and step.own_card:
                 pending.append(call.id)
             elif step.action == "connect" and step.server not in asked:  # one card per server
@@ -606,17 +630,20 @@ class _Runner:
         except _CancelRequested:
             raise
         except Exception:
-            if not any(self.needs_user(c) for c in calls.values()):
+            for call in calls.values():
+                if await self.needs_user(call):
+                    break
+            else:
                 raise
             log.exception("agent error after a call for the user in run %s", self.run.id)
             await pump.close(cancel=True)
         return [c for c in calls.values() if c.ended and not c.resolved]
 
-    def needs_user(self, call: _Call) -> bool:
+    async def needs_user(self, call: _Call) -> bool:
         """Whether ``call`` is complete and can only be answered by the user."""
         if not call.ended or call.resolved or self.mcp is None:
             return False
-        return self.mcp.needs_user(call.name, call.args)
+        return await self.mcp.needs_user(call)
 
     async def read_turn(self, pump: _AdapterPump, calls: dict[str, _Call]) -> _Call | None:
         """Forward events, collecting ``calls``; returns the widget call it stopped at, if any."""
@@ -656,7 +683,7 @@ class _Runner:
                         and not registry.is_internal(call.name)
                     ):
                         return call
-                    if call.deadline == math.inf and self.needs_user(call):
+                    if call.deadline == math.inf and await self.needs_user(call):
                         call.deadline = self.clock() + TURN_TAIL_S
                         deadline = min(deadline, call.deadline)
             if await self.tick():

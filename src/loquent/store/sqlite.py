@@ -281,7 +281,13 @@ class SqliteStore:
         now = _now()
         cutoff = _iso(now - timedelta(seconds=stale_after_s))
         async with self._lock:
-            await self.db.execute("BEGIN IMMEDIATE")
+            try:
+                await self.db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e):
+                    raise
+                # Others kept the database busy for all of the timeout: the caller may try again.
+                raise RunInProgress(thread_id) from e
             try:
                 live = await self._one(
                     "SELECT 1 FROM runs WHERE thread_id=? AND status='running' "

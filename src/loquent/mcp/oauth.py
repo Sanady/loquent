@@ -396,6 +396,11 @@ class UserOAuth:
         self._changed(server, user_id)
         return Finished(server.name, rec["return_to"])
 
+    async def connection_id(self, server: MCPServer, user_id: str) -> str | None:
+        """What names the user's connection while it lasts; None when there is no usable one."""
+        rec, status = await self._load(server, user_id)
+        return rec["cid"] if rec is not None and status == "connected" else None
+
     async def status(self, server: MCPServer, user_id: str) -> Status:
         return (await self._load(server, user_id))[1]
 

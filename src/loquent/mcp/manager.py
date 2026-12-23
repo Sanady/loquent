@@ -27,15 +27,19 @@ import asyncio
 import contextlib
 import contextvars
 import fnmatch
+import hashlib
+import hmac
+import json
 import logging
 import os
 import re
+import secrets as pysecrets
 import sys
 import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 import anyio
@@ -52,6 +56,7 @@ from pydantic_core import PydanticSerializationError, to_json
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
 from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth, note_refusals
+from loquent.mcp.paused import UNAVAILABLE
 from loquent.mcp.redact import (
     Redactor,
     authorization_secrets,
@@ -67,7 +72,6 @@ if TYPE_CHECKING:
 log = logging.getLogger("loquent.mcp")
 
 Approval = Literal["auto", "ask", "deny"]
-UNAVAILABLE = "This tool is not available."
 BAD_ARGUMENTS = "The tool arguments were not a valid JSON object."
 TOOL_TTL_S = 300.0
 WARN_EVERY_S = 60.0
@@ -153,6 +157,10 @@ def resolve_approval(server: MCPServer, tool_name: str, annotations: Any) -> App
 
 class _NotConnected(Exception):
     """A per-user server this user has not connected, or has to connect again."""
+
+
+class _Moved(Exception):
+    """The user's connection is no longer the one the call was approved for."""
 
 
 class _Unavailable(Exception):
@@ -455,11 +463,14 @@ class MCPManager:
         input_responses: dict | None = None,
         request_state: str | None = None,
         allow_ask: bool = True,
+        connection: str | None = None,
     ) -> ToolOutcome:
         """Run one tool. Never raises: failures, timeouts and unknown tools are error outcomes.
 
         With ``allow_ask=False`` a tool that resolves to ``ask`` at call time is refused, so
-        one that stopped being read-only after it was offered can't run unapproved. The caller
+        one that stopped being read-only after it was offered can't run unapproved. With
+        ``connection`` (see ``connection_id``), the call only runs over that connection of the
+        user's; otherwise nothing runs and the outcome is ``moved``. The caller
         logs the call (``MCPLoop.execute``).
         """
         target = self._resolve(exposed)
@@ -473,7 +484,9 @@ class MCPManager:
         try:
             async with asyncio.timeout(server.timeout_s):
                 return await self._call(server, identity, tool, args, input_responses,
-                                        request_state, allow_ask)  # fmt: skip
+                                        request_state, allow_ask, connection)  # fmt: skip
+        except _Moved:
+            return replace(error_outcome(UNAVAILABLE), moved=True)
         except TimeoutError:
             return error_outcome(f"The MCP tool {exposed} timed out after {server.timeout_s:g} s.")
         except _NotConnected:
@@ -515,6 +528,40 @@ class MCPManager:
         if identity.user_id is None or self.oauth is None:
             return False
         return await self.oauth.status(s, identity.user_id) == "connected"
+
+    async def connection_id(self, identity: Identity, server: str) -> str | None:
+        """What names the user's connection to a per-user server; None when not connected.
+
+        Empty for an app-wide server, which has none and is always connected.
+        """
+        s = self._servers.get(server)
+        if s is None:
+            return None
+        if not s.per_user:
+            return ""
+        if identity.user_id is None or self.oauth is None:
+            return None
+        return await self.oauth.connection_id(s, identity.user_id)
+
+    def fingerprint(self, server: str, connection: str, *, salt: str | None = None) -> str:
+        """What an approval is bound to: the server's address and the user's connection to it.
+
+        A URL can hold secrets and browsers see this, so it is a salted hash, keyed with
+        ``secret_key`` when there is one. Every replica with the same config can check it.
+        """
+        s = self._servers[server]
+        salt = salt or pysecrets.token_hex(16)
+        key = self.settings.secret_key.get_secret_value() if self.settings.secret_key else ""
+        bound = json.dumps(["loquent-approval", salt, s.name, s.url, s.command, s.args, connection])
+        return f"{salt}:{hmac.new(key.encode(), bound.encode(), hashlib.sha256).hexdigest()}"
+
+    def matches(self, fingerprint: Any, server: str, connection: str) -> bool:
+        """Whether ``fingerprint`` was made for this server and connection as they are now."""
+        salt, _, digest = fingerprint.partition(":") if isinstance(fingerprint, str) else ("",) * 3
+        if not salt or not digest or server not in self._servers:
+            return False
+        now = self.fingerprint(server, connection, salt=salt)
+        return hmac.compare_digest(now.encode(), fingerprint.encode())
 
     async def unconnected(self, identity: Identity) -> list[str]:
         """The per-user servers this user has to connect (or connect again) first."""
@@ -686,10 +733,21 @@ class MCPManager:
         input_responses: dict | None,
         request_state: str | None,
         allow_ask: bool,
+        connection: str | None,
     ) -> ToolOutcome:
-        async with self._session(server, identity) as conn:
-            return await self._call_on(conn, identity, tool, args, input_responses,
-                                       request_state, allow_ask)  # fmt: skip
+        reached = False
+        try:
+            async with self._session(server, identity) as conn:
+                # The session only ever uses the tokens of its own connection.
+                if connection is not None and conn.cid != connection:
+                    raise _Moved
+                reached = True
+                return await self._call_on(conn, identity, tool, args, input_responses,
+                                           request_state, allow_ask)  # fmt: skip
+        except _NotConnected:
+            if connection is None or reached:  # once reached, the tool may have run
+                raise
+            raise _Moved from None
 
     async def _call_on(
         self,
