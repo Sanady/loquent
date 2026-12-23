@@ -10,17 +10,26 @@ import asyncio
 import json
 import logging
 import time
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
+from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal
 
 from ag_ui.core import Tool
 
-from loquent.mcp.manager import BAD_ARGUMENTS, UNAVAILABLE, Identity, MCPManager, encodable
+from loquent.mcp.manager import (
+    BAD_ARGUMENTS,
+    UNAVAILABLE,
+    Identity,
+    MCPManager,
+    encodable,
+    resolve_approval,
+)
 from loquent.mcp.results import ToolOutcome, error_outcome
 from loquent.ui import CONNECT_TOOL, REGISTRY, RESERVED_PREFIX, WidgetRegistry
 
 if TYPE_CHECKING:
     from loquent.context import PublicUser
+    from loquent.mcp.paused import Batch, HeldCall
     from loquent.settings import Settings
 
 log = logging.getLogger("loquent.mcp")
@@ -29,6 +38,40 @@ RATE_LIMITED = "Rate limited; try again later"
 
 Kind = Literal["auto", "ask", "deny", "unknown", "connect", "widget", "own"]
 ToolLimiter = Callable[["PublicUser | None", str, str], Awaitable[bool]]
+Action = Literal[
+    "widget",  # the user answers the call itself
+    "approve",  # needs an approval card
+    "connect",  # needs the user to connect ``server`` first
+    "run",
+    "refuse",
+    "decline",
+    "unconnected",  # the user did not connect the server
+    "connection",  # the agent's own loquent_connect call: tell it how that went
+    "answered",  # nothing left to do
+]
+
+
+@dataclass
+class Step:
+    """What to do with one call of a turn."""
+
+    call: HeldCall
+    action: Action
+    server: str = ""
+    tool: str = ""
+    args: dict | None = None
+    approved: bool = False  # the user approved exactly this call
+    own_card: bool = False  # the agent's own call is the Connect card
+    connected: bool = False
+
+    @property
+    def waits(self) -> bool:
+        return self.action in ("widget", "approve", "connect")
+
+    @property
+    def is_tool(self) -> bool:
+        """Whether it counts toward the step limit: anything but questions to the user."""
+        return self.action != "widget" and self.call.name != CONNECT_TOOL
 
 
 def _parse_args(args: str | dict) -> dict | None:
@@ -61,6 +104,7 @@ class MCPLoop:
         self._answers_unknown = answers_unknown
         self._targets: dict[str, tuple[str, str]] = {}  # exposed name -> server, tool
         self._kinds: dict[str, Kind] = {}  # what offer() found, by exposed name
+        self._widgets_on = False
         self.max_steps = settings.max_tool_steps
         self.identity = Identity.user(user.id) if user is not None else Identity.app()
 
@@ -70,6 +114,7 @@ class MCPLoop:
         ``deny`` tools are left out, and so are ``ask`` tools and ``loquent_connect`` when
         there are no widgets to ask with. A name that is also a widget tool is skipped.
         """
+        self._widgets_on = widgets_on
         try:
             listed = await self._manager.tools_for(identity)
         except Exception as exc:  # noqa: BLE001  (a run must not fail because of MCP)
@@ -136,8 +181,105 @@ class MCPLoop:
             return "unknown"
         return "own"
 
+    def needs_user(self, exposed: str, args: str) -> bool:
+        """Whether a finished call can only be settled by the user, as far as is known offhand."""
+        kind = self.classify(exposed, self.identity)
+        if kind == "ask":
+            return _parse_args(args) is not None
+        return kind == "widget" or (kind == "connect" and self._sign_in_server(args) is not None)
+
+    async def plan(self, calls: Sequence[HeldCall], batch: Batch | None = None) -> list[Step]:
+        """What to do with each call of a turn, except the agent's own ones.
+
+        ``batch`` is given when a later run settles the turn, with the user's answers. The tool
+        rules and connections are always today's, not those of when the user was asked.
+        """
+        connected: dict[str, bool] = {}
+        steps = []
+        for call in calls:
+            kind = self.classify(call.name, self.identity)
+            if call.name == CONNECT_TOOL and (batch is not None or kind == "connect"):
+                steps.append(await self._plan_connect(call, batch, connected))
+            elif batch is None and kind == "widget":
+                steps.append(Step(call, "widget"))
+            elif batch is not None or kind != "own":
+                steps.append(await self._plan_tool(call, kind, batch, connected))
+        return steps
+
+    async def _plan_tool(
+        self, call: HeldCall, kind: Kind, batch: Batch | None, connected: dict[str, bool]
+    ) -> Step:
+        if call.answer is False:
+            return Step(call, "decline")
+        target = self._manager.target_of(call.name)
+        cfg = self._manager.server_of(call.name)
+        if kind == "deny" or self._registry.conflicts(call.name):
+            return Step(call, "refuse")
+        if target is None or cfg is None:
+            # execute() finds no such tool either; it logs that for one this run offered.
+            return Step(call, "run" if kind in ("auto", "ask") else "refuse")
+        if resolve_approval(cfg, target[1], None) == "deny":  # by name; the server may be away
+            return Step(call, "refuse")
+        server, tool = target
+        args = _parse_args(call.args)
+        step = Step(call, "run", server, tool, args)
+        if args is None:
+            return step  # can't run: execute() answers with what is wrong
+        if not await self._is_connected(server, connected):
+            refused = batch is not None and batch.connects.get(server) is False
+            step.action = "unconnected" if refused or not self._widgets_on else "connect"
+            return step
+        # An approval is for the call the user was shown, and only while there are cards.
+        step.approved = (
+            call.answer is True
+            and self._widgets_on
+            and call.shown is not None
+            and _same(call.shown, {"server": server, "tool": tool, "args": args})
+        )
+        if step.approved:
+            return step
+        if kind == "ask":
+            step.action = "approve"
+        elif kind != "auto" and batch is None:
+            step.action = "refuse"  # not offered in this run
+        # Else it runs unapproved, which execute() refuses for a tool that needs approval. That
+        # includes a held call whose server is too slow to have listed its tools in this run.
+        return step
+
+    async def _plan_connect(
+        self, call: HeldCall, batch: Batch | None, connected: dict[str, bool]
+    ) -> Step:
+        server = self._sign_in_server(call.args)
+        if server is None:
+            return Step(call, "refuse")
+        step = Step(call, "connection", server, own_card=batch is None)
+        step.connected = await self._is_connected(server, connected)
+        refused = batch is not None and batch.connects.get(server) is False
+        if not step.connected and self._widgets_on and not refused:
+            step.action = "connect"
+        elif call.answer is False or (call.answer is True and step.connected):
+            step.action = "answered"  # else an answer in the history claims too much: correct it
+        return step
+
+    def _sign_in_server(self, args: str) -> str | None:
+        """The per-user server a ``loquent_connect`` call names, if there is such a server."""
+        server = (_parse_args(args) or {}).get("server")
+        return server if self._manager.is_per_user(server) else None
+
+    async def _is_connected(self, server: str, known: dict[str, bool]) -> bool:
+        if server not in known:
+            try:
+                known[server] = await self._manager.is_connected(self.identity, server)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("could not read an mcp connection (%s)", type(exc).__name__)
+                known[server] = False
+        return known[server]
+
     def unavailable(self) -> ToolOutcome:
         return error_outcome(UNAVAILABLE)
+
+    def not_connected(self, server: str) -> ToolOutcome:
+        return error_outcome(f"The MCP server {server!r} is not connected.")
 
     async def execute(
         self,
@@ -197,6 +339,11 @@ class MCPLoop:
             return False
 
 
+def _same(a: dict, b: dict) -> bool:
+    """Whether ``a`` has everything in ``b``, compared as JSON (so 1 is not true)."""
+    return all(json.dumps(a.get(k), sort_keys=True) == json.dumps(b[k], sort_keys=True) for k in b)
+
+
 def _object_schema(schema: dict) -> dict:
     """``schema`` as model APIs insist on it: an object with ``properties``, even if empty.
 
@@ -222,4 +369,4 @@ def _connect_tool(servers: list[str]) -> Tool:
     )
 
 
-__all__ = ["BAD_ARGUMENTS", "RATE_LIMITED", "Kind", "MCPLoop", "ToolLimiter"]
+__all__ = ["BAD_ARGUMENTS", "RATE_LIMITED", "Kind", "MCPLoop", "Step", "ToolLimiter"]

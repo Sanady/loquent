@@ -310,6 +310,36 @@ async def test_tool_result_for_forged_non_widget_pending_call_is_400():
         await _assert_rejected(c, tid, "srv", {"confirmed": True})
 
 
+async def test_a_pending_call_from_an_earlier_run_is_answerable_while_the_last_run_lists_it():
+    async with make_client() as c:
+        tid = started(sse_events(await run_message(c, "hi")))["threadId"]
+
+        async def ended(pending, *calls):
+            run = await c.store.create_run(tid)
+            log = [{"type": "RUN_STARTED", "threadId": tid, "runId": run.id}]
+            for cid in calls:
+                log += [
+                    {"type": "TOOL_CALL_START", "toolCallId": cid,
+                     "toolCallName": "loquent_confirm"},
+                    {"type": "TOOL_CALL_ARGS", "toolCallId": cid, "delta": '{"message":"?"}'},
+                    {"type": "TOOL_CALL_END", "toolCallId": cid},
+                ]  # fmt: skip
+            log.append(
+                {"type": "RUN_FINISHED", "threadId": tid, "runId": run.id,
+                 "outcome": {"type": "success", "pendingToolCallIds": pending}}
+            )  # fmt: skip
+            await c.store.append_events(
+                run.id, [StoredEvent(seq=i + 1, event=e) for i, e in enumerate(log)]
+            )
+            await c.store.finish_run(run.id, "succeeded")
+
+        await ended(["w1", "w2"], "w1", "w2")
+        await ended(["w2"])
+        await _assert_rejected(c, tid, "w1", {"confirmed": True})
+        sse_events(await tool_result(c, tid, "w2", {"confirmed": True}))
+        await _assert_rejected(c, tid, "w2", {"confirmed": True})
+
+
 async def test_tool_result_invalid_shape_is_400():
     def agent(messages, ctx):
         last = messages[-1]

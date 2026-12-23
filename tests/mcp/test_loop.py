@@ -504,21 +504,6 @@ async def test_tool_that_stops_being_read_only_after_offer_does_not_run():
     assert results(ev) == [UNAVAILABLE] and not ran
 
 
-async def test_ask_and_connect_calls_never_run_yet():
-    """Until approvals exist, a call that needs the user is refused, not run."""
-    seen = []
-
-    async def limiter(user, server, tool):
-        seen.append(tool)
-        return True
-
-    agent = Scripted([*call("web__echo", {"text": "x"}), *call("loquent_connect")], text("ok"))
-    async with web(agent, approval="ask", tool_limiter=limiter) as c:
-        ev = await say(c)
-    assert "web__echo" in agent.tools()
-    assert results(ev) == [UNAVAILABLE] * 2 and seen == []
-
-
 async def test_tool_limiter_refusal_result():
     seen = []
 
@@ -613,11 +598,11 @@ async def test_internal_widgets_not_in_agent_history():
              "content": "{}"},
         ]  # fmt: skip
     messages = events_to_messages(ev)
-    assert [m.tool_calls[0].function.name for m in messages if m.role == "assistant"] == [
-        "loquent_connect",
-        "web__x",
-    ]
-    assert [m.tool_call_id for m in messages if m.role == "tool"] == ["c2", "c3"]
+    assert [m.tool_calls[0].function.name for m in messages if m.role == "assistant"] == ["web__x"]
+    assert [m.tool_call_id for m in messages if m.role == "tool"] == ["c3"]
+    for e in ev:
+        e["metadata"] = {"agentMade": True}
+    assert len([m for m in events_to_messages(ev) if m.role == "tool"]) == 4
 
 
 async def test_several_widgets_in_one_turn_all_become_pending_and_nothing_runs():
@@ -728,7 +713,7 @@ async def test_repeated_call_ids_are_made_unique():
 
 
 async def test_results_persisted_and_not_reexecuted_on_reconnect(tmp_path):
-    """A stored result, and a stored call without one, both survive a resume elsewhere unrun."""
+    """A resume elsewhere keeps the stored result and runs only the call that was held back."""
     ran = []
 
     async def limiter(user, server, tool):
@@ -754,9 +739,10 @@ async def test_results_persisted_and_not_reexecuted_on_reconnect(tmp_path):
             body = {"type": "tool_result", "tool_call_id": "w", "answer": {"confirmed": True}}
             r = await c.post("/api/runs", json={"thread_id": st["threadId"], "input": body})
             assert said(sse_events(r)) == "resumed"
-    assert ran == ["echo"]
+            await c.get(f"/api/threads/{st['threadId']}")
+    assert ran == ["echo", "echo"]  # each call once: "held" only when the answer was in
     answers = {m.tool_call_id: m.content for m in agent.inputs[-1].messages if m.role == "tool"}
-    assert answers == {"c1": "once", "w": '{"confirmed":true}'}
+    assert answers == {"c1": "once", "c2": "held", "w": '{"confirmed":true}'}
 
 
 def widget_then(*rest):
@@ -954,3 +940,18 @@ assert not bad and "loquent.mcp.loop" not in sys.modules, bad
 """
     server_tests = str(Path(__file__).parents[1] / "server")
     subprocess.run([sys.executable, "-c", code], check=True, timeout=30, cwd=server_tests)
+
+
+@pytest.mark.parametrize("servers", [True, False])
+async def test_a_cut_off_model_stream_fails_the_run_only_with_servers(servers):
+    tc = {"index": 0, "id": "c1", "function": {"name": "web__echo", "arguments": "{}"}}
+    body = f"data: {json.dumps({'choices': [{'delta': {'tool_calls': [tc]}}]})}\n\n"
+    http = httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda r: httpx.Response(200, text=body))
+    )
+    agent = OpenAICompatAdapter("http://llm/v1", "m", client=http)
+    async with web(agent) if servers else client(agent) as c:
+        ev = await say(c)
+    assert ev[-1]["type"] == ("RUN_ERROR" if servers else "RUN_FINISHED")
+    assert ("TOOL_CALL_END" in [e["type"] for e in ev]) == (not servers)
+    assert results(ev) == []

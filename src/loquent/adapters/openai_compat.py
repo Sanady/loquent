@@ -217,7 +217,11 @@ class OpenAICompatAdapter:
                 if not (finished or text_open or calls):
                     raise AgentError(_INVALID)
                 names = [c["name"] for c in calls.values() if c["name"]]
-                if not finished and not all(map(ctx.widget_registry.is_widget, names)):
+                if (
+                    ctx.runs_tools
+                    and not finished
+                    and not all(map(ctx.widget_registry.is_widget, names))
+                ):
                     # Cut off: the arguments may be incomplete, so nothing may be run on them.
                     raise AgentError(_INVALID)
         except AgentError as e:

@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 
 import httpx
 import pytest
@@ -383,8 +384,12 @@ async def test_400_retry_happens_only_once_and_only_with_tools():
     assert len(seen) == 1
 
 
-async def test_cut_off_stream_yields_no_tool_calls():
-    """Neither finish_reason nor [DONE]: the arguments may be incomplete, however they parse."""
+@pytest.mark.parametrize("runs_tools", [True, False])
+async def test_cut_off_stream_yields_no_tool_calls_when_they_would_run(runs_tools):
+    """Neither finish_reason nor [DONE]: the arguments may be incomplete, however they parse.
+
+    Without MCP servers nothing runs on them, and the call is shown as it always was.
+    """
     tc = {"index": 0, "id": "c1", "function": {"name": "web__delete", "arguments": "{}"}}
     body = "".join(f"data: {json.dumps(delta(**d))}\n\n" for d in ({"content": "so"},
                                                                  {"tool_calls": [tc]}))  # fmt: skip
@@ -393,7 +398,11 @@ async def test_cut_off_stream_yields_no_tool_calls():
         thread_id="t", run_id="r", state={}, messages=[], tools=[], context=[], forwarded_props={}
     )
     got = []
-    with pytest.raises(AgentError):
-        async for e in adapter.run(inp, RunContext(thread_id="t", run_id="r")):
+    message = ["TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"]
+    with pytest.raises(AgentError) if runs_tools else nullcontext():
+        async for e in adapter.run(
+            inp, RunContext(thread_id="t", run_id="r", runs_tools=runs_tools)
+        ):
             got.append(e)
-    assert types(got) == ["TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"]
+    tool = [] if runs_tools else ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+    assert types(got) == message + tool

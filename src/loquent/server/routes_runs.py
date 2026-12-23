@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from loquent.context import FileRef, PublicUser, RunContext
+from loquent.mcp.paused import load_thread
 from loquent.protocol import encode_sse, event_to_dict, events_to_messages, new_id
 from loquent.runner import GENERIC_ERROR, STALE_AFTER_S, effective_status, start_run
 from loquent.store.models import Run, RunInProgress, Thread, User
@@ -100,8 +101,9 @@ async def pending_widget_call(
 
     The call must be a widget tool's TOOL_CALL_START (a built-in ``loquent_*`` widget or a
     plugin's widget tool, see ``WidgetRegistry.is_widget``) in the thread's last non-superseded run,
-    that run must have ended with RUN_FINISHED listing it in ``pendingToolCallIds``, and no
-    TOOL_CALL_RESULT for it may exist yet. Anything else is ``invalid_answer``.
+    or in an earlier one if several answers were pending and came one by one. The last run must
+    have ended with RUN_FINISHED listing it in ``pendingToolCallIds``, and no TOOL_CALL_RESULT
+    for it may exist yet. Anything else is ``invalid_answer``.
     """
     store = deps.store
     runs = [r for r in await store.list_runs(thread_id) if not r.superseded and r.id != ignore_run]
@@ -114,6 +116,11 @@ async def pending_widget_call(
     pending = outcome.get("pendingToolCallIds") if isinstance(outcome, dict) else None
     if not isinstance(pending, list) or tool_call_id not in pending:
         raise invalid_answer()
+    for run in reversed(runs[:-1]):
+        if any(e.get("toolCallId") == tool_call_id and e.get("type") == "TOOL_CALL_START"
+               for e in events):  # fmt: skip
+            break
+        events = [e.event for e in await store.list_events(run.id)]
     name: str | None = None
     parts: list[str] = []
     for e in events:
@@ -291,16 +298,20 @@ def routes(deps: Deps) -> list[Route]:
         try:
             if supersede is not None:
                 await store.mark_superseded(supersede.id)
-            history = await store.thread_events(thread.id)
             fp = forwarded_props(request, user, body.page_query)
             who = PublicUser(id=user.id, username=user.username)
             tools = list(widget_tools)
             loop = mcp_loop(who)
-            messages = events_to_messages(
-                history + [event_to_dict(e) for e in input_events], group_turns=loop is not None
-            )
-            if loop is not None:
-                tools += await loop.offer(loop.identity, widgets_on=widgets_on)
+            inputs = [event_to_dict(e) for e in input_events]
+            thread_log = None
+            if loop is None:
+                messages = events_to_messages(await store.thread_events(thread.id) + inputs)
+            else:
+                thread_log = await load_thread(store, thread.id, current_run=run.id, inputs=inputs)
+                messages = thread_log.messages()
+                # A run that only records one of several answers needs no tools.
+                if thread_log.batch is None or not thread_log.batch.waiting:
+                    tools += await loop.offer(loop.identity, widgets_on=widgets_on)
             agent_input = RunAgentInput(
                 thread_id=thread.id, run_id=run.id, state={}, messages=messages,
                 tools=tools, context=[],
@@ -313,7 +324,7 @@ def routes(deps: Deps) -> list[Route]:
             )  # fmt: skip
             handle = start_run(
                 store=store, adapter=adapter, run=run, input=agent_input, ctx=ctx,
-                input_events=input_events, mcp=loop,
+                input_events=input_events, mcp=loop, thread=thread_log,
             )  # fmt: skip
         except BaseException:
             log.exception("could not start run %s", run.id)

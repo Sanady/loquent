@@ -1,0 +1,194 @@
+"""What a thread's stored events say about a turn that waits, or waited, for the user.
+
+A turn that needs the user runs nothing. Its run ends with ``pendingToolCallIds`` (the cards and
+widgets to answer) and, in the event's metadata, ``heldToolCallIds`` (the agent's calls to settle
+once every answer is in). Everything a later run needs is read back from those events, so the
+answers may arrive one by one, on any replica. Nothing here trusts the browser: an answer only
+says yes or no to a card Loquent opened, and the call that runs is the one the agent made.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterable, Sequence
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from loquent.protocol import events_to_messages, is_agent_made
+from loquent.ui import APPROVE_TOOL, CONNECT_TOOL
+
+if TYPE_CHECKING:
+    from ag_ui.core import Message
+
+    from loquent.store.base import Store
+    from loquent.store.models import StoredEvent
+
+HELD = "heldToolCallIds"
+DECLINED = "The user declined to run this tool."
+NO_ANSWER = "The user did not answer."
+NO_RESULT = "This call has no recorded result."
+
+
+@dataclass
+class HeldCall:
+    """A call the agent made in the paused turn, exactly as it was stored."""
+
+    id: str
+    name: str
+    args: str = ""
+    ended: bool = False
+    agent_made: bool = False
+    # The user's answer: to the call's approval card, or to the call itself when the agent
+    # called ``loquent_connect``. None when there is no answer that still counts.
+    answer: bool | None = None
+    shown: dict | None = None  # the approval card's args: what the answer is about
+
+
+@dataclass
+class Batch:
+    """The paused turn the current run continues."""
+
+    calls: list[HeldCall]  # still to settle, in the agent's order
+    waiting: list[str]  # ids the user has yet to answer
+    connects: dict[str, bool] = field(default_factory=dict)  # server -> last Connect answer
+
+
+@dataclass
+class ThreadLog:
+    history: list[dict]
+    batch: Batch | None
+    unanswered: set[str]  # calls of paused turns that the user left for a new message
+
+    def messages(self, more: Iterable[dict] = ()) -> list[Message]:
+        """The agent's view of the thread, plus ``more`` events: every call has a result."""
+        return events_to_messages(
+            [*self.history, *more],
+            group_turns=True,
+            fill=lambda cid: NO_ANSWER if cid in self.unanswered else NO_RESULT,
+        )
+
+
+def _object(text: Any) -> dict:
+    try:
+        value = json.loads(text)
+    except (TypeError, ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
+def _ids(value: Any) -> list[str]:
+    return [i for i in value if isinstance(i, str)] if isinstance(value, list) else []
+
+
+class _Reader:
+    def __init__(self) -> None:
+        self.history: list[dict] = []
+        self.calls: dict[str, HeldCall] = {}
+        self.results: set[str] = set()
+        self.unanswered: set[str] = set()
+        self.pending: list[str] = []
+        self.held: list[str] = []
+        self.approvals: dict[str, tuple[dict, bool]] = {}  # call id -> card args, answer
+        self.connects: dict[str, bool] = {}
+        self.own_answers: dict[str, bool] = {}  # the agent's own loquent_connect calls
+
+    def run(self, superseded: bool, events: Sequence[StoredEvent]) -> None:
+        self.inputs([e.event for e in events if e.is_input])
+        if superseded:
+            # Regenerate or Retry replaced this run, which may have used the answers given so
+            # far. They don't count again: the user is asked anew. A run without events was
+            # discarded before it started, and has used nothing.
+            if events:
+                self.approvals.clear()
+                self.connects.clear()
+            return
+        for e in events:
+            if not e.is_input:
+                self.output(e.event)
+        last = events[-1].event if events else {}
+        outcome = last.get("outcome") if last.get("type") == "RUN_FINISHED" else None
+        pending = _ids(outcome.get("pendingToolCallIds")) if isinstance(outcome, dict) else []
+        held = _ids((last.get("metadata") or {}).get(HELD)) if pending else []
+        if not set(held) <= set(self.held):  # another turn
+            self.connects.clear()
+        self.pending, self.held = pending, held
+
+    def inputs(self, events: Iterable[dict]) -> None:
+        """What the user sent. It stays in the thread even when its run is superseded."""
+        for ev in events:
+            self.history.append(ev)
+            if ev.get("type") == "TEXT_MESSAGE_START":  # a new message: the thread moves on
+                self.unanswered.update(self.pending, self.held)
+                self.pending, self.held = [], []
+            elif ev.get("type") == "TOOL_CALL_RESULT":
+                self.results.add(ev["toolCallId"])
+                self.answer(ev["toolCallId"], _object(ev.get("content")))
+
+    def answer(self, card_id: str, answer: dict) -> None:
+        if card_id not in self.pending:
+            return
+        self.pending = [i for i in self.pending if i != card_id]
+        card = self.calls.get(card_id)
+        if card is None:
+            return
+        args = _object(card.args)
+        if card.name == APPROVE_TOOL and not card.agent_made:
+            if isinstance(args.get("call_id"), str):
+                self.approvals[args["call_id"]] = (args, answer.get("approved") is True)
+        elif card.name == CONNECT_TOOL and isinstance(args.get("server"), str):
+            self.connects[args["server"]] = answer.get("connected") is True
+            if card.agent_made:
+                self.own_answers[card_id] = answer.get("connected") is True
+
+    def output(self, ev: dict) -> None:
+        self.history.append(ev)
+        kind, cid = ev.get("type"), ev.get("toolCallId")
+        if kind == "TOOL_CALL_START":
+            self.calls[cid] = HeldCall(cid, ev["toolCallName"], agent_made=is_agent_made(ev))
+        elif kind == "TOOL_CALL_RESULT":
+            self.results.add(cid)
+        elif cid in self.calls and not self.calls[cid].ended:
+            if kind == "TOOL_CALL_ARGS":
+                self.calls[cid].args += ev["delta"]
+            elif kind == "TOOL_CALL_END":
+                self.calls[cid].ended = True
+
+    def batch(self) -> Batch | None:
+        calls = []
+        for cid in self.held:
+            call = self.calls.get(cid)
+            if call is None or not call.ended:
+                continue
+            if call.name == CONNECT_TOOL:
+                call.answer = self.own_answers.get(cid)
+            elif cid in self.results:
+                continue
+            elif cid in self.approvals:
+                call.shown, call.answer = self.approvals[cid]
+            calls.append(call)
+        if not calls and not self.pending:
+            return None
+        return Batch(calls, list(self.pending), dict(self.connects))
+
+
+def read_thread(
+    runs: Iterable[tuple[bool, Sequence[StoredEvent]]], inputs: Iterable[dict] = ()
+) -> ThreadLog:
+    """Read a thread's runs, oldest first as ``(superseded, events)``, then the new input."""
+    reader = _Reader()
+    for superseded, events in runs:
+        reader.run(superseded, events)
+    reader.inputs(inputs)
+    return ThreadLog(reader.history, reader.batch(), reader.unanswered)
+
+
+async def load_thread(
+    store: Store, thread_id: str, *, current_run: str, inputs: Iterable[dict]
+) -> ThreadLog:
+    """The thread as ``current_run`` finds it. Call it only once that run holds the thread."""
+    runs = [
+        (r.superseded, await store.list_events(r.id))
+        for r in await store.list_runs(thread_id)
+        if r.id != current_run
+    ]
+    return read_thread(runs, inputs)

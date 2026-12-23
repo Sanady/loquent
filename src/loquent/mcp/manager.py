@@ -535,6 +535,12 @@ class MCPManager:
         target = self._resolve(exposed)
         return (target[0].name, target[1]) if target else None
 
+    def is_per_user(self, server: Any) -> bool:
+        """Whether ``server`` names a server that each user connects with their own account."""
+        return (
+            isinstance(server, str) and server in self._servers and self._servers[server].per_user
+        )
+
     def owns_name(self, exposed: str) -> bool:
         """Whether ``exposed`` is in a configured server's ``<server>__`` namespace."""
         return any(exposed.startswith(f"{name}__") for name in self._servers)

@@ -53,6 +53,9 @@ class RunContext:
     files: list[FileRef] = field(default_factory=list)
     # The app's widget tools (built-ins plus its plugins' tools).
     widget_registry: WidgetRegistry = field(default_factory=lambda: REGISTRY, repr=False)
+    # Set by the runner when Loquent runs the MCP tools the agent calls. An adapter must then
+    # never yield a call that may be incomplete.
+    runs_tools: bool = field(default=False, repr=False)
 
     @property
     def answer(self) -> WidgetAnswer | None:

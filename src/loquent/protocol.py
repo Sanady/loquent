@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from typing import Any
 
 from ag_ui.core import (
@@ -22,7 +22,7 @@ from ag_ui.core import (
 )
 from pydantic import TypeAdapter
 
-from loquent.ui import APPROVE_TOOL, ELICIT_TOOL
+from loquent.ui import APPROVE_TOOL, CONNECT_TOOL, ELICIT_TOOL
 
 _EVENT_ADAPTER: TypeAdapter[Any] = TypeAdapter(Event)
 
@@ -35,9 +35,9 @@ _TEXT_ROLES = {
 
 
 # Cards Loquent itself opens around an MCP call. The agent never made these calls, so its
-# history leaves them and their answers out. When the agent does call one (a model making up a
-# name), the runner marks that call, and the refusal stays visible to it.
-_HIDDEN_CALLS = frozenset({APPROVE_TOOL, ELICIT_TOOL})
+# history leaves them and their answers out. When the agent does call one (``loquent_connect``,
+# or a name a model made up), the runner marks that call, and it stays visible to the agent.
+_HIDDEN_CALLS = frozenset({APPROVE_TOOL, CONNECT_TOOL, ELICIT_TOOL})
 _AGENT_MADE = "agentMade"
 
 
@@ -48,9 +48,10 @@ def mark_agent_call(event: ToolCallStartEvent) -> ToolCallStartEvent:
     return event.model_copy(update={"metadata": {**(event.metadata or {}), _AGENT_MADE: True}})
 
 
-def _is_hidden(start: dict) -> bool:
+def is_agent_made(start: dict) -> bool:
+    """Whether a call was made by the agent, not opened by Loquent as a card."""
     made = (start.get("metadata") or {}).get(_AGENT_MADE) is True
-    return start["toolCallName"] in _HIDDEN_CALLS and not made
+    return made or start["toolCallName"] not in _HIDDEN_CALLS
 
 
 def new_id() -> str:
@@ -70,14 +71,15 @@ def encode_sse(seq: int, event: BaseEvent | dict) -> str:
     return f"id: {seq}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
-def _group_turns(slots: list[dict]) -> list[dict]:
+def _group_turns(slots: list[dict], fill: Callable[[str], str] | None = None) -> list[dict]:
     """Put a turn's calls in one assistant message, directly followed by all their results.
 
     Calls without a parent message, text after a call, and results that arrive once the turn
-    is over would otherwise be spread out in a way model APIs refuse.
+    is over would otherwise be spread out in a way model APIs refuse. A later result for the
+    same call replaces the earlier one, and ``fill`` gives the text for a call without any.
     """
     out: list[dict] = []
-    results: dict[int, list[dict]] = {}  # position in ``out`` -> its calls' results
+    results: dict[int, dict[str, dict]] = {}  # position in ``out`` -> its calls' results, by id
     owner: dict[str, int] = {}  # call id -> position in ``out``
     current: dict | None = None  # the message with calls that is still being added to
     for slot in slots:
@@ -87,7 +89,7 @@ def _group_turns(slots: list[dict]) -> list[dict]:
             if at is None:
                 out.append(slot)
             else:
-                results.setdefault(at, []).append(slot)
+                results.setdefault(at, {})[slot["tool_call_id"]] = slot
             continue
         if slot["role"] != "assistant":
             current = None
@@ -104,14 +106,26 @@ def _group_turns(slots: list[dict]) -> list[dict]:
             owner[call.id] = len(out) - 1
         if current is None and slot["tool_calls"]:
             current = slot
-    return [s for i, slot in enumerate(out) for s in (slot, *results.get(i, []))]
+    if fill is not None:
+        for call_id, at in owner.items():
+            results.setdefault(at, {}).setdefault(
+                call_id,
+                {"role": "tool", "id": f"none-{call_id}", "content": fill(call_id),
+                 "tool_call_id": call_id},
+            )  # fmt: skip
+    return [s for i, slot in enumerate(out) for s in (slot, *results.get(i, {}).values())]
 
 
-def events_to_messages(events: Iterable[dict], *, group_turns: bool = False) -> list[Message]:
+def events_to_messages(
+    events: Iterable[dict],
+    *,
+    group_turns: bool = False,
+    fill: Callable[[str], str] | None = None,
+) -> list[Message]:
     """Rebuild chat messages from a stored event log, in order of first appearance.
 
-    ``group_turns`` (used with MCP servers) keeps each turn's tool calls and results together;
-    see ``_group_turns``.
+    ``group_turns`` (used with MCP servers) keeps each turn's tool calls and results together
+    and, with ``fill``, gives every call a result; see ``_group_turns``.
     """
     slots: list[dict] = []  # ordered message builders
     texts: dict[str, dict] = {}  # message id -> slot (text or assistant-for-tool-calls)
@@ -141,7 +155,7 @@ def events_to_messages(events: Iterable[dict], *, group_turns: bool = False) -> 
             slot = texts.get(ev["messageId"])
             if slot is not None:
                 slot["content"] = (slot["content"] or "") + ev["delta"]
-        elif t == "TOOL_CALL_START" and _is_hidden(ev):
+        elif t == "TOOL_CALL_START" and not is_agent_made(ev):
             hidden.add(ev["toolCallId"])
         elif ev.get("toolCallId") in hidden:
             continue
@@ -179,7 +193,7 @@ def events_to_messages(events: Iterable[dict], *, group_turns: bool = False) -> 
             )
 
     out: list[Message] = []
-    for s in _group_turns(slots) if group_turns else slots:
+    for s in _group_turns(slots, fill) if group_turns else slots:
         if s["role"] == "tool":
             out.append(
                 ToolMessage(id=s["id"], content=s["content"], tool_call_id=s["tool_call_id"])
