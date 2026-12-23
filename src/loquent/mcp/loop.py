@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Any, Literal
 
 from ag_ui.core import Tool
 
-from loquent.mcp.manager import UNAVAILABLE, Identity, MCPManager
+from loquent.mcp.manager import BAD_ARGUMENTS, UNAVAILABLE, Identity, MCPManager, encodable
 from loquent.mcp.results import ToolOutcome, error_outcome
-from loquent.ui import CONNECT_TOOL, REGISTRY, WidgetRegistry
+from loquent.ui import CONNECT_TOOL, REGISTRY, RESERVED_PREFIX, WidgetRegistry
 
 if TYPE_CHECKING:
     from loquent.context import PublicUser
@@ -26,19 +26,19 @@ if TYPE_CHECKING:
 log = logging.getLogger("loquent.mcp")
 
 RATE_LIMITED = "Rate limited; try again later"
-BAD_ARGUMENTS = "The tool arguments were not a valid JSON object."
 
-Kind = Literal["auto", "ask", "deny", "unknown", "connect", "widget"]
+Kind = Literal["auto", "ask", "deny", "unknown", "connect", "widget", "own"]
 ToolLimiter = Callable[["PublicUser | None", str, str], Awaitable[bool]]
 
 
 def _parse_args(args: str | dict) -> dict | None:
-    if isinstance(args, str):
-        try:
+    try:
+        if isinstance(args, str):
             args = json.loads(args) if args.strip() else {}
-        except (ValueError, RecursionError):
-            return None
-    return args if isinstance(args, dict) else None
+        json.dumps(args, allow_nan=False)  # NaN and Infinity parse, but are not JSON
+    except (TypeError, ValueError, RecursionError):
+        return None
+    return args if isinstance(args, dict) and encodable(args) else None
 
 
 class MCPLoop:
@@ -50,11 +50,16 @@ class MCPLoop:
         *,
         registry: WidgetRegistry = REGISTRY,
         user: PublicUser | None = None,
+        answers_unknown: bool = False,
     ) -> None:
+        """``answers_unknown``: the agent is a bare model, so every tool it calls is one it
+        thinks it was given, and a name nobody knows deserves an answer too."""
         self._manager = manager
         self._limiter = tool_limiter
         self._registry = registry
         self._user = user
+        self._answers_unknown = answers_unknown
+        self._targets: dict[str, tuple[str, str]] = {}  # exposed name -> server, tool
         self._kinds: dict[str, Kind] = {}  # what offer() found, by exposed name
         self.max_steps = settings.max_tool_steps
         self.identity = Identity.user(user.id) if user is not None else Identity.app()
@@ -67,10 +72,14 @@ class MCPLoop:
         """
         try:
             listed = await self._manager.tools_for(identity)
-            unconnected = await self._manager.unconnected(identity) if widgets_on else []
         except Exception as exc:  # noqa: BLE001  (a run must not fail because of MCP)
             log.warning("could not list mcp tools (%s); none are offered", type(exc).__name__)
-            return []
+            listed = []
+        try:
+            unconnected = await self._manager.unconnected(identity) if widgets_on else []
+        except Exception as exc:  # noqa: BLE001
+            log.warning("could not read mcp connections (%s)", type(exc).__name__)
+            unconnected = []
         kinds: dict[str, Kind] = {}
         tools: list[Tool] = []
         hidden: list[str] = []
@@ -81,6 +90,7 @@ class MCPLoop:
                     f"mcp tool name {t.exposed!r} is also a widget tool's name; it is skipped",
                 )
                 continue
+            self._targets[t.exposed] = (t.server, t.name)
             if t.approval == "ask" and not widgets_on:
                 hidden.append(t.exposed)
                 kinds[t.exposed] = "deny"
@@ -91,14 +101,14 @@ class MCPLoop:
                     Tool(
                         name=t.exposed,
                         description=t.description,
-                        parameters=t.input_schema or {"type": "object", "properties": {}},
+                        parameters=_object_schema(t.input_schema),
                     )
                 )
-        if hidden:
-            names = ", ".join(sorted(hidden))
-            self._manager.warn_once(
-                f"hidden:{names}",
-                f"mcp tools that need the user's approval are not offered without widgets: {names}",
+        # Each is named once per app; normally that is one line, at the first run.
+        if new := [n for n in sorted(hidden) if self._manager.first_time(f"hidden:{n}")]:
+            log.warning(
+                "mcp tools that need the user's approval are not offered without widgets: %s",
+                ", ".join(new),
             )
         if unconnected:
             kinds[CONNECT_TOOL] = "connect"
@@ -107,14 +117,24 @@ class MCPLoop:
         return tools
 
     def classify(self, exposed: str, identity: Identity) -> Kind:
-        """What to do with a call the agent made, by what this run was offered."""
+        """What to do with a call the agent made, by what this run was offered.
+
+        ``unknown`` calls are refused; ``own`` ones are the agent's business and left alone,
+        since calling a remote or custom agent again could repeat its side effects.
+        """
         kind = self._kinds.get(exposed)
         if kind is not None:
             return kind
         # The agent can't open Loquent's own approval cards; to it they are unknown tools.
         if self._registry.is_widget(exposed) and not self._registry.is_internal(exposed):
             return "widget"
-        return "unknown"
+        if (
+            self._answers_unknown
+            or self._manager.owns_name(exposed)
+            or exposed.startswith(RESERVED_PREFIX)
+        ):
+            return "unknown"
+        return "own"
 
     def unavailable(self) -> ToolOutcome:
         return error_outcome(UNAVAILABLE)
@@ -134,14 +154,14 @@ class MCPLoop:
         checked again at call time) is refused. Timeouts and result caps are the manager's.
         """
         target = self._manager.target_of(exposed)
-        if target is None:
-            return self.unavailable()
-        server, tool = target
+        server, tool = target or self._targets.get(exposed, ("-", "-"))
         started = time.monotonic()
         label, size = "cancelled", 0
         try:
             parsed = _parse_args(args)
-            if parsed is None:
+            if target is None:
+                label, outcome = "unavailable", self.unavailable()
+            elif parsed is None:
                 label, outcome = "bad_arguments", error_outcome(BAD_ARGUMENTS)
             elif not await self._allowed(server, tool):
                 label, outcome = "rate_limited", error_outcome(RATE_LIMITED)
@@ -175,6 +195,15 @@ class MCPLoop:
         except Exception:
             log.exception("tool_limiter failed; the call is refused")
             return False
+
+
+def _object_schema(schema: dict) -> dict:
+    """``schema`` as model APIs insist on it: an object with ``properties``, even if empty.
+
+    One tool without them can get the whole request refused, and so lose every tool.
+    """
+    props = schema.get("properties")
+    return {**schema, "type": "object", "properties": props if isinstance(props, dict) else {}}
 
 
 def _connect_tool(servers: list[str]) -> Tool:

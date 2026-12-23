@@ -381,3 +381,19 @@ async def test_400_retry_happens_only_once_and_only_with_tools():
     with pytest.raises(AgentError, match="HTTP 400"):
         await run(make(handler), tools=[])
     assert len(seen) == 1
+
+
+async def test_cut_off_stream_yields_no_tool_calls():
+    """Neither finish_reason nor [DONE]: the arguments may be incomplete, however they parse."""
+    tc = {"index": 0, "id": "c1", "function": {"name": "web__delete", "arguments": "{}"}}
+    body = "".join(f"data: {json.dumps(delta(**d))}\n\n" for d in ({"content": "so"},
+                                                                 {"tool_calls": [tc]}))  # fmt: skip
+    adapter = make(raw(body))
+    inp = RunAgentInput(
+        thread_id="t", run_id="r", state={}, messages=[], tools=[], context=[], forwarded_props={}
+    )
+    got = []
+    with pytest.raises(AgentError):
+        async for e in adapter.run(inp, RunContext(thread_id="t", run_id="r")):
+            got.append(e)
+    assert types(got) == ["TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END"]

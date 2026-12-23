@@ -16,6 +16,7 @@ from ag_ui.core import (
     Message,
     SystemMessage,
     ToolCall,
+    ToolCallStartEvent,
     ToolMessage,
     UserMessage,
 )
@@ -34,8 +35,22 @@ _TEXT_ROLES = {
 
 
 # Cards Loquent itself opens around an MCP call. The agent never made these calls, so its
-# history leaves them and their answers out.
+# history leaves them and their answers out. When the agent does call one (a model making up a
+# name), the runner marks that call, and the refusal stays visible to it.
 _HIDDEN_CALLS = frozenset({APPROVE_TOOL, ELICIT_TOOL})
+_AGENT_MADE = "agentMade"
+
+
+def mark_agent_call(event: ToolCallStartEvent) -> ToolCallStartEvent:
+    """Note on the start of a call with a hidden name that the agent made it."""
+    if event.tool_call_name not in _HIDDEN_CALLS:
+        return event
+    return event.model_copy(update={"metadata": {**(event.metadata or {}), _AGENT_MADE: True}})
+
+
+def _is_hidden(start: dict) -> bool:
+    made = (start.get("metadata") or {}).get(_AGENT_MADE) is True
+    return start["toolCallName"] in _HIDDEN_CALLS and not made
 
 
 def new_id() -> str:
@@ -55,8 +70,49 @@ def encode_sse(seq: int, event: BaseEvent | dict) -> str:
     return f"id: {seq}\ndata: {json.dumps(data, separators=(',', ':'))}\n\n"
 
 
-def events_to_messages(events: Iterable[dict]) -> list[Message]:
-    """Rebuild chat messages from a stored event log, in order of first appearance."""
+def _group_turns(slots: list[dict]) -> list[dict]:
+    """Put a turn's calls in one assistant message, directly followed by all their results.
+
+    Calls without a parent message, text after a call, and results that arrive once the turn
+    is over would otherwise be spread out in a way model APIs refuse.
+    """
+    out: list[dict] = []
+    results: dict[int, list[dict]] = {}  # position in ``out`` -> its calls' results
+    owner: dict[str, int] = {}  # call id -> position in ``out``
+    current: dict | None = None  # the message with calls that is still being added to
+    for slot in slots:
+        if slot["role"] == "tool":
+            current = None
+            at = owner.get(slot["tool_call_id"])
+            if at is None:
+                out.append(slot)
+            else:
+                results.setdefault(at, []).append(slot)
+            continue
+        if slot["role"] != "assistant":
+            current = None
+            out.append(slot)
+            continue
+        if current is None:
+            slot = dict(slot, tool_calls=list(slot["tool_calls"]))
+            out.append(slot)
+        else:
+            current["tool_calls"] += slot["tool_calls"]
+            texts = [t for t in (current["content"], slot["content"]) if t]
+            current["content"] = "\n\n".join(texts) or None
+        for call in slot["tool_calls"]:
+            owner[call.id] = len(out) - 1
+        if current is None and slot["tool_calls"]:
+            current = slot
+    return [s for i, slot in enumerate(out) for s in (slot, *results.get(i, []))]
+
+
+def events_to_messages(events: Iterable[dict], *, group_turns: bool = False) -> list[Message]:
+    """Rebuild chat messages from a stored event log, in order of first appearance.
+
+    ``group_turns`` (used with MCP servers) keeps each turn's tool calls and results together;
+    see ``_group_turns``.
+    """
     slots: list[dict] = []  # ordered message builders
     texts: dict[str, dict] = {}  # message id -> slot (text or assistant-for-tool-calls)
     calls: dict[str, dict] = {}  # tool call id -> in-flight call
@@ -85,7 +141,7 @@ def events_to_messages(events: Iterable[dict]) -> list[Message]:
             slot = texts.get(ev["messageId"])
             if slot is not None:
                 slot["content"] = (slot["content"] or "") + ev["delta"]
-        elif t == "TOOL_CALL_START" and ev["toolCallName"] in _HIDDEN_CALLS:
+        elif t == "TOOL_CALL_START" and _is_hidden(ev):
             hidden.add(ev["toolCallId"])
         elif ev.get("toolCallId") in hidden:
             continue
@@ -123,7 +179,7 @@ def events_to_messages(events: Iterable[dict]) -> list[Message]:
             )
 
     out: list[Message] = []
-    for s in slots:
+    for s in _group_turns(slots) if group_turns else slots:
         if s["role"] == "tool":
             out.append(
                 ToolMessage(id=s["id"], content=s["content"], tool_call_id=s["tool_call_id"])

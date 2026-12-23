@@ -30,6 +30,7 @@ from loquent.adapters.agui_http import AgUiHttpAdapter
 from loquent.adapters.openai_compat import OpenAICompatAdapter
 from loquent.mcp.config import MCPServer, OAuthUser, ToolRules
 from loquent.protocol import new_id
+from loquent.settings import Settings
 from loquent.store.sqlite import SqliteStore
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
@@ -70,7 +71,8 @@ class Scripted:
     supports_widgets = True
     supports_attachments = False
 
-    def __init__(self, *turns, forever=None):
+    def __init__(self, *turns, forever=None, model=False):
+        self.answers_unknown_calls = model  # a bare model, like the OpenAI-compatible adapter
         self.turns = list(turns)
         self.forever = forever
         self.inputs = []
@@ -81,6 +83,11 @@ class Scripted:
         self.contexts.append(ctx)
         events = self.turns.pop(0) if self.turns else self.forever() if self.forever else []
         for e in events:
+            if isinstance(e, Exception):
+                raise e
+            if callable(e):
+                await e()
+                continue
             yield e
 
     def tools(self, turn=0):
@@ -89,10 +96,17 @@ class Scripted:
 
 @asynccontextmanager
 async def client(agent, *servers, **kw):
-    app = App(agent, store=SqliteStore(":memory:"), mcp_servers=list(servers), **kw)
+    kw.setdefault("store", SqliteStore(":memory:"))
+    limits = {"fn": kw.pop("tool_limiter", None)}
+
+    async def limiter(*a):
+        return True if limits["fn"] is None else await limits["fn"](*a)
+
+    app = App(agent, tool_limiter=limiter, mcp_servers=list(servers), **kw)
     async with app.lifespan(), new_client(app) as c:
         c.headers["X-Loquent-CSRF"] = ""
         c.app = app
+        c.deps_limiter = lambda fn: limits.update(fn=fn)
         yield c
 
 
@@ -161,21 +175,49 @@ async def test_multiple_auto_calls_run_in_order():
 
 
 async def test_deny_and_unknown_get_unavailable_result():
-    agent = Scripted(
-        [*call("web__echo", {"text": "x"}), *call("nope"), *call("loquent_approve", {"a": 1})],
-        text("fine"),
-    )
     seen = []
 
     async def limiter(user, server, tool):
         seen.append(tool)
         return True
 
+    agent = Scripted(
+        [*call("web__echo", {"text": "x"}), *call("web__gone"), *call("nope")],
+        text("fine"),
+        model=True,
+    )
     async with web(agent, rules=ToolRules(deny=["echo"]), tool_limiter=limiter) as c:
         ev = await say(c)
     assert "web__echo" not in agent.tools() and "web__lookup" in agent.tools()
     assert results(ev) == [UNAVAILABLE] * 3
     assert seen == [] and ev[-1]["outcome"] == {"type": "success"}
+
+
+async def test_an_agents_own_unanswered_call_is_left_alone():
+    """Calling a remote agent again could repeat its side effects."""
+    agent = Scripted([*call("show_map", {"q": 1}, "own"), *text("there")])
+    async with web(agent) as c:
+        ev = await say(c)
+    assert results(ev) == [] and len(agent.inputs) == 1
+    assert ev[-1]["outcome"] == {"type": "success"}
+
+    agent = Scripted([*call("show_map", {}, "own"), *call("web__echo", {"text": "x"})], text("ok"))
+    async with web(agent) as c:
+        ev = await say(c)
+    assert results(ev) == ["x"] and len(agent.inputs) == 2
+
+
+@pytest.mark.parametrize("name", ["loquent_approve", "loquent_elicit", "loquent_connect"])
+async def test_a_model_calling_an_internal_widget_sees_the_refusal(name):
+    agent = Scripted(call(name, {"call_id": "x"}, "c1"), text("ok"))
+    async with web(agent) as c:
+        ev = await say(c)
+        await say(c, "next", thread_id=started(ev)["threadId"])
+    assert results(ev) == [UNAVAILABLE] and "pendingToolCallIds" not in ev[-1]["outcome"]
+    for turn in (1, 2):
+        _, asked, answer = agent.inputs[turn].messages[:3]
+        assert asked.tool_calls[0].function.name == name
+        assert (answer.tool_call_id, answer.content) == ("c1", UNAVAILABLE)
 
 
 async def test_step_limit_error_copy():
@@ -196,7 +238,8 @@ async def test_step_limit_counts_every_call_of_a_turn():
     assert results(ev) == [] and ev[-1]["type"] == "RUN_ERROR"
 
 
-async def test_cancel_between_steps():
+async def test_cancel_between_steps(monkeypatch):
+    monkeypatch.setattr(runner, "CANCEL_POLL_S", 100)  # only the check before each call is left
     agent = Scripted(
         [*call("web__slow", {"seconds": 0}), *call("web__echo", {"text": "never"})], text("never")
     )
@@ -215,6 +258,106 @@ async def test_cancel_between_steps():
     assert results(ev) == ["done"]
     assert ev[-1]["outcome"] == {"type": "cancelled"} and run.status == "cancelled"
     assert len(agent.inputs) == 1
+
+
+async def test_the_call_is_stored_before_it_runs(monkeypatch):
+    monkeypatch.setattr(runner, "FLUSH_INTERVAL_S", 100)
+    monkeypatch.setattr(runner, "HEARTBEAT_INTERVAL_S", 100)
+    stored = []
+
+    async def limiter(user, server, tool):
+        (run_id,) = c.app._app.state.live_runs
+        events = await c.app._store.list_events(run_id)
+        stored.append([e.event["type"] for e in events][-1])
+        return True
+
+    turn = [*call("web__echo", {"text": "a"}), *call("web__echo", {"text": "b"})]
+    async with web(Scripted(turn, text("ok")), tool_limiter=limiter) as c:
+        await say(c)
+    assert stored == ["TOOL_CALL_END", "TOOL_CALL_RESULT"]
+
+
+async def test_nothing_runs_when_the_call_cannot_be_saved():
+    ran = []
+
+    async def limiter(user, server, tool):
+        ran.append(tool)
+        return True
+
+    agent = Scripted(call("web__echo", {"text": "x"}), text("never"))
+    async with web(agent, tool_limiter=limiter) as c:
+
+        async def broken(run_id, events):
+            raise OSError("disk full")
+
+        c.app._store._store.append_events = broken
+        ev = await say(c)
+        run = await c.app._store.get_run(started(ev)["runId"])
+    assert ran == [] and results(ev) == [] and len(agent.inputs) == 1
+    assert ev[-1]["type"] == "RUN_ERROR" and run.status == "failed"
+
+
+@pytest.mark.parametrize("how", ["interrupted", "newer_run"])
+async def test_a_run_that_lost_ownership_stops(how, monkeypatch):
+    """Another replica took this one for dead: Retry may already be running the same tools."""
+    monkeypatch.setattr(runner, "STALE_AFTER_S", 0)  # a real takeover needs 30 s of silence
+    ran = []
+
+    async def limiter(user, server, tool):
+        ran.append(tool)
+        store = c.app._store
+        (run_id,) = c.app._app.state.live_runs
+        if how == "interrupted":
+            await store.finish_run(run_id, "interrupted")
+        else:
+            thread_id = (await store.get_run(run_id)).thread_id
+            await store.create_run(thread_id, stale_after_s=-1)
+        return True
+
+    agent = Scripted(
+        [*call("web__echo", {"text": "a"}), *call("web__echo", {"text": "b"})], text("never")
+    )
+    async with web(agent, tool_limiter=limiter) as c:
+        ev = await say(c)
+        run = await c.app._store.get_run(started(ev)["runId"])
+    assert ran == ["echo"] and results(ev) == ["a"]
+    assert len(agent.inputs) == 1 and run.status == "interrupted"
+
+
+async def test_ownership_lost_during_the_last_call_does_not_call_the_agent_again():
+    async def limiter(user, server, tool):
+        (run_id,) = c.app._app.state.live_runs
+        await c.app._store.finish_run(run_id, "interrupted")
+        return True
+
+    agent = Scripted(call("web__echo", {"text": "a"}), text("never"))
+    async with web(agent, tool_limiter=limiter) as c:
+        ev = await say(c)
+    assert results(ev) == ["a"] and len(agent.inputs) == 1
+
+
+async def test_a_result_that_arrives_during_the_cancel_check_is_recorded():
+    agent = Scripted(call("web__slow", {"seconds": 0.2}), text("never"))
+    async with web(agent) as c:
+        store = c.app._store._store
+        execute = {}
+
+        async def limiter(user, server, tool):
+            execute["task"] = asyncio.current_task()
+            return True
+
+        asked = store.is_cancel_requested
+
+        async def slow_check(run_id):
+            if "task" in execute:
+                await asyncio.wait({execute["task"]})  # the tool finishes while we ask
+                return True
+            return await asked(run_id)
+
+        store.is_cancel_requested = slow_check
+        c.deps_limiter(limiter)
+        ev = await say(c)
+    assert results(ev) == ["done"] and ev[-1]["outcome"] == {"type": "cancelled"}
 
 
 async def test_cancel_aborts_a_call_in_flight(caplog):
@@ -254,31 +397,65 @@ async def test_heartbeats_continue_during_a_slow_call():
 async def test_unreachable_server_is_skipped_not_fatal(caplog):
     sock = free_socket()
     sock.listen()  # accepts and never answers
+    took = []
     try:
-        dead = MCPServer(name="dead", url=f"http://127.0.0.1:{sock.getsockname()[1]}/mcp")
+        dead = MCPServer(
+            name="dead", url=f"http://127.0.0.1:{sock.getsockname()[1]}/mcp", timeout_s=3
+        )
         async with serve_mcp() as url:
-            agent = Scripted(call("web__echo", {"text": "x"}), text("ok"))
+            agent = Scripted(call("web__echo", {"text": "x"}), text("ok"), text("ok"), text("ok"))
             async with client(agent, dead, MCPServer(name="web", url=url, approval="auto")) as c:
+                for i in range(3):
+                    t0 = time.monotonic()
+                    ev = await say(c)
+                    took.append(time.monotonic() - t0)
+                    if i == 0:
+                        first = ev
+                # The connect attempt has failed by now and its cooldown is over: the server is
+                # tried again, but still nobody waits for it.
+                await asyncio.sleep(1.5)
+                c.app.mcp._refused.clear()
                 t0 = time.monotonic()
-                ev = await say(c)
-                assert time.monotonic() - t0 < 4
+                await say(c)
+                took.append(time.monotonic() - t0)
     finally:
         sock.close()
-    assert results(ev) == ["x"] and said(ev).endswith("ok")
+    assert results(first) == ["x"] and said(first).endswith("ok")
+    assert took[0] < 4 and max(took[1:]) < 1, took
+    assert "web__echo" in agent.tools(2)
     assert not any(n.startswith("dead__") for n in agent.tools())
     assert len([r for r in caplog.records if "'dead'" in r.getMessage()]) == 1
 
 
-async def test_offer_failure_never_fails_the_run(monkeypatch):
+async def test_slow_server_is_offered_once_it_is_ready():
+    from loquent.mcp.manager import Identity, MCPManager
+
+    async with serve_mcp() as url:
+        m = MCPManager([MCPServer(name="web", url=url)], None, Settings())
+        try:
+            who = Identity.app()
+            assert await m.tools_for(who, budget_s=0) == []
+            for _ in range(100):
+                await asyncio.sleep(0.02)
+                if tools := await m.tools_for(who):
+                    break
+            assert tools
+        finally:
+            await m.aclose()
+
+
+@pytest.mark.parametrize("method", ["tools_for", "unconnected"])
+async def test_offer_failure_never_fails_the_run(monkeypatch, method):
     agent = Scripted(text("ok"))
     async with web(agent) as c:
 
         async def broken(*a, **kw):
             raise RuntimeError("store down")
 
-        monkeypatch.setattr(c.app.mcp, "tools_for", broken)
+        monkeypatch.setattr(c.app.mcp, method, broken)
         ev = await say(c)
     assert said(ev).endswith("ok") and agent.tools()[0] == "loquent_confirm"
+    assert ("web__echo" in agent.tools()) == (method == "unconnected")
 
 
 async def test_tool_removed_after_offer():
@@ -361,8 +538,12 @@ async def test_tool_limiter_refusal_result():
     assert all(s[0] and s[1] for s in seen)
 
 
-@pytest.mark.parametrize("raw", ["{not json", "[1]", '"x"'])
+@pytest.mark.parametrize(
+    "raw", ["{not json", "[1]", '"x"', '{"text": "\\ud800"}', '{"text": NaN}', "deep"]
+)
 async def test_malformed_arguments_are_an_error_result(raw):
+    if raw == "deep":
+        raw = '{"text": ' + "[" * 400 + "]" * 400 + "}"
     agent = Scripted(call("web__echo", raw), text("ok"))
     async with web(agent) as c:
         ev = await say(c)
@@ -371,19 +552,22 @@ async def test_malformed_arguments_are_an_error_result(raw):
 
 
 async def test_offer_hides_ask_when_widgets_off(caplog):
-    rules = ToolRules(ask=["echo", "slow"])
     for kw, dull in (({"widgets": False}, False), ({}, True)):
         caplog.clear()
-        agent = Scripted(call("web__echo", {"text": "x"}), text("ok"), text("ok"))
+        rules = ToolRules(ask=["echo", "slow"])
+        agent = Scripted(call("web__echo", {"text": "x"}), text("ok"), text("ok"), text("ok"))
         agent.supports_widgets = not dull
         async with web(agent, rules=rules, **kw) as c:
             ev = await say(c)
+            await say(c)
+            c.app.mcp._servers["web"].tools.ask.append("lookup")
             await say(c)
         assert "web__echo" not in agent.tools() and "web__lookup" in agent.tools()
         assert not any(n.startswith("loquent_") for n in agent.tools())
         assert results(ev) == [UNAVAILABLE]
         (line,) = [r.getMessage() for r in caplog.records if "web__echo" in r.getMessage()]
         assert "web__slow" in line
+        assert len([r for r in caplog.records if "web__lookup" in r.getMessage()]) == 1
 
 
 async def test_connect_offered_for_unconnected_user_servers(tmp_path):
@@ -461,7 +645,46 @@ async def test_text_after_a_tool_call_keeps_its_order():
         "TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END",
         "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END", "TOOL_CALL_RESULT",
     ]  # fmt: skip
-    assert [m.role for m in agent.inputs[1].messages] == ["user", "assistant", "assistant", "tool"]
+    _, asked, answer = agent.inputs[1].messages  # one turn is one message, then its results
+    assert asked.content == "meanwhile" and [t.id for t in asked.tool_calls] == ["c1"]
+    assert answer.tool_call_id == "c1"
+
+
+async def test_a_turns_calls_are_one_message_followed_by_all_results():
+    mine = ToolCallResultEvent(message_id="r9", tool_call_id="own", content="mine", role="tool")
+    turn = [
+        *text("first"),
+        *call("web__echo", {"text": "a"}, "c1"),
+        *call("lookup_db", {}, "own"),
+        mine,
+        *text("between"),
+        *call("web__echo", {"text": "b"}, "c2"),
+        *call("web__echo", {"text": "c"}, "c3"),
+    ]
+    agent = Scripted(turn, text("ok"), text("ok"))
+    async with web(agent) as c:
+        ev = await say(c)
+        await say(c, "next", thread_id=started(ev)["threadId"])
+    for turn_messages in (
+        agent.inputs[1].messages,
+        agent.inputs[2].messages,
+        agent.contexts[1].messages,
+    ):
+        shape = [
+            (m.role, [t.id for t in m.tool_calls] if getattr(m, "tool_calls", None)
+             else getattr(m, "tool_call_id", m.content))
+            for m in turn_messages
+        ]  # fmt: skip
+        assert shape[1:9] == [
+            ("assistant", "first"),
+            ("assistant", ["c1", "own"]),
+            ("tool", "own"),
+            ("tool", "c1"),
+            ("assistant", "between"),
+            ("assistant", ["c2", "c3"]),
+            ("tool", "c2"),
+            ("tool", "c3"),
+        ]
 
 
 async def test_agents_that_run_their_own_tools_are_left_alone():
@@ -504,24 +727,64 @@ async def test_repeated_call_ids_are_made_unique():
     assert [m.tool_call_id for m in history if m.role == "tool"] == starts
 
 
-async def test_results_persisted_and_not_reexecuted_on_reconnect():
+async def test_results_persisted_and_not_reexecuted_on_reconnect(tmp_path):
+    """A stored result, and a stored call without one, both survive a resume elsewhere unrun."""
     ran = []
 
     async def limiter(user, server, tool):
         ran.append(tool)
         return True
 
-    agent = Scripted(call("web__echo", {"text": "once"}), text("ok"), text("again"))
-    async with web(agent, tool_limiter=limiter) as c:
-        pairs = parse_sse((await run_message(c, "hi")).text)
-        st = started([e for _, e in pairs])
-        replay = (await c.get(f"/api/runs/{st['runId']}/events?after=0")).json()
-        assert [(e["seq"], e["event"]) for e in replay["events"]] == pairs
-        assert replay["status"] == "succeeded"
-        await c.get(f"/api/threads/{st['threadId']}")
-        await say(c, "next", thread_id=st["threadId"])
+    agent = Scripted(
+        call("web__echo", {"text": "once"}, "c1"),
+        [*call("web__echo", {"text": "held"}, "c2"), *call("loquent_confirm", {"message": "?"}, "w")],
+        text("resumed"),
+    )  # fmt: skip
+    path = str(tmp_path / "t.db")
+    async with serve_mcp() as url:
+        cfg = MCPServer(name="web", url=url, approval="auto")
+        async with client(agent, cfg, tool_limiter=limiter, store=SqliteStore(path)) as c:
+            pairs = parse_sse((await run_message(c, "hi")).text)
+            st = started([e for _, e in pairs])
+            replay = (await c.get(f"/api/runs/{st['runId']}/events?after=0")).json()
+            assert [(e["seq"], e["event"]) for e in replay["events"]] == pairs
+            assert replay["status"] == "succeeded"
+        async with client(agent, cfg, tool_limiter=limiter, store=SqliteStore(path)) as c:
+            await c.get(f"/api/threads/{st['threadId']}")
+            body = {"type": "tool_result", "tool_call_id": "w", "answer": {"confirmed": True}}
+            r = await c.post("/api/runs", json={"thread_id": st["threadId"], "input": body})
+            assert said(sse_events(r)) == "resumed"
     assert ran == ["echo"]
-    assert [m.content for m in agent.inputs[-1].messages if m.role == "tool"] == ["once"]
+    answers = {m.tool_call_id: m.content for m in agent.inputs[-1].messages if m.role == "tool"}
+    assert answers == {"c1": "once", "w": '{"confirmed":true}'}
+
+
+def widget_then(*rest):
+    return Scripted([*call("loquent_confirm", {"message": "?"}, "w1"), *rest])
+
+
+async def test_an_error_after_a_widget_call_still_leaves_it_pending(caplog):
+    for bad in (RuntimeError("late failure"), "not an event"):
+        caplog.clear()
+        async with web(widget_then(*text("so"), bad)) as c:
+            ev = await say(c)
+        assert ev[-1]["outcome"] == {"type": "success", "pendingToolCallIds": ["w1"]}
+        assert any(r.exc_info for r in caplog.records if r.name == "loquent.runner")
+    async with web(Scripted([*call("web__echo", {"text": "x"}), RuntimeError("no widget")])) as c:
+        ev = await say(c)
+    assert ev[-1]["type"] == "RUN_ERROR" and results(ev) == []
+
+
+async def test_a_turn_that_hangs_after_a_widget_call_is_cut_off(monkeypatch):
+    assert runner.TURN_TAIL_S == 10
+    monkeypatch.setattr(runner, "TURN_TAIL_S", 0.2)
+
+    async def hang():
+        await asyncio.sleep(60)
+
+    async with web(widget_then(hang)) as c:
+        ev = await asyncio.wait_for(say(c), 5)
+    assert ev[-1]["outcome"] == {"type": "success", "pendingToolCallIds": ["w1"]}
 
 
 async def test_shutdown_during_a_call_interrupts_the_run_with_the_call_stored():
@@ -558,6 +821,46 @@ async def test_call_log_line_fields(caplog):
     }  # fmt: skip
     assert bad["outcome"] == "error"
     assert "private-value" not in caplog.text
+
+
+async def test_a_call_whose_name_stopped_resolving_is_logged(caplog):
+    caplog.set_level(logging.INFO, logger="loquent.mcp")
+
+    async def collide():
+        c.app.mcp._collided.add("web__echo")
+
+    agent = Scripted([*call("web__echo", {"text": "x"}), collide], text("ok"))
+    async with web(agent) as c:
+        ev = await say(c)
+    assert results(ev) == [UNAVAILABLE]
+    (line,) = [m for r in caplog.records if (m := r.getMessage()).startswith("mcp call ")]
+    assert "server=web tool=echo" in line and "outcome=unavailable" in line
+
+
+async def test_tool_schemas_are_always_objects_with_properties():
+    server = build()
+
+    def bare() -> str:
+        return "x"
+
+    server.add_tool(bare, name="bare")
+    agent = Scripted(text("ok"))
+    async with web(agent, server=server) as c:
+        listing = c.app.mcp.tools_for
+
+        async def stripped(identity):
+            tools = await listing(identity)
+            for t, schema in zip(
+                tools, ({"type": "object"}, {}, {"properties": None}), strict=False
+            ):
+                t.input_schema = schema
+            return tools
+
+        c.app.mcp.tools_for = stripped
+        await say(c)
+    schemas = [t.parameters for t in agent.inputs[0].tools if t.name.startswith("web__")]
+    assert schemas[:3] == [{"type": "object", "properties": {}}] * 3
+    assert all(s["type"] == "object" and isinstance(s["properties"], dict) for s in schemas)
 
 
 def chat_sse(*deltas):
@@ -619,13 +922,22 @@ async def test_agui_adapter_receives_mcp_tools():
 
 def test_internal_widget_validators_and_offered_flag():
     names = {t.name for t in ui.REGISTRY.tools()}
-    for tool, field in (("loquent_approve", "approved"), ("loquent_connect", "connected")):
+    cases = {
+        "loquent_approve": ([{"approved": False}], [{}, {"approved": "yes"}, {"approved": 1}]),
+        "loquent_connect": ([{"connected": True}], [{}, {"connected": "yes"}]),
+        "loquent_elicit": (
+            [{"action": "accept", "values": {"a": 1}}, {"action": "decline"}, {"action": "cancel"}],
+            [{}, {"action": "maybe"}, {"action": ["accept"]}, {"action": "accept", "values": []}],
+        ),
+    }
+    for tool, (good, wrong) in cases.items():
         assert ui.REGISTRY.is_widget(tool) and tool not in names
-        ui.REGISTRY.validate(tool, {}, {field: False})
-        for bad in ({}, {field: "yes"}, {field: 1}, None):
-            with pytest.raises(ui.InvalidAnswer):
-                ui.REGISTRY.validate(tool, {}, bad)
         assert ui.REGISTRY.copy().is_internal(tool)
+        for answer in good:
+            ui.REGISTRY.validate(tool, {}, answer)
+        for answer in [*wrong, None]:
+            with pytest.raises(ui.InvalidAnswer):
+                ui.REGISTRY.validate(tool, {}, answer)
 
 
 def test_a_reply_without_servers_never_imports_the_sdk():

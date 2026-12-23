@@ -16,6 +16,7 @@ from pathlib import Path
 import httpx2
 import pytest
 from fake_as import FakeAS, serve_protected_mcp
+from mcp.shared.exceptions import MCPError
 from mcp.types import (
     AudioContent,
     BlobResourceContents,
@@ -820,3 +821,31 @@ def test_identity():
     assert Identity.user("u1").user_id == "u1" and Identity.app().user_id is None
     with pytest.raises(ValueError):
         Identity.user("")
+
+
+@pytest.mark.parametrize("value", ["\ud800", {"\ud800": 1}, object()])
+async def test_unencodable_arguments_do_not_break_other_calls(value):
+    async with manager(stdio()) as m:
+        await m.tools_for(APP)
+        (conn,) = m._conns.values()
+        other = asyncio.create_task(m.call(APP, "files__slow", {"seconds": 0.5}))
+        await asyncio.sleep(0.1)
+        out = await m.call(APP, "files__echo", {"text": value})
+        assert out.is_error and out.text == "The tool arguments were not a valid JSON object."
+        assert (await other).text == "done"
+        assert list(m._conns.values()) == [conn] and conn.alive
+
+
+async def test_a_failed_call_logs_type_and_code_only(caplog):
+    async with serve_mcp() as url, manager(http(url)) as m:
+        await m.tools_for(APP)
+        (conn,) = m._conns.values()
+
+        async def refuse(*a, **kw):
+            raise MCPError(-32602, "bad value 'private-argument'")
+
+        conn.client.session.call_tool = refuse
+        out = await m.call(APP, "web__echo", {"text": "private-argument"})
+    assert out.is_error
+    assert "private-argument" not in caplog.text
+    assert any("MCPError" in r.getMessage() and "-32602" in r.getMessage() for r in caplog.records)

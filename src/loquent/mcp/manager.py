@@ -48,6 +48,7 @@ from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import ListenNotSupportedError
 from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
+from pydantic_core import PydanticSerializationError, to_json
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
 from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth, note_refusals
@@ -67,6 +68,7 @@ log = logging.getLogger("loquent.mcp")
 
 Approval = Literal["auto", "ask", "deny"]
 UNAVAILABLE = "This tool is not available."
+BAD_ARGUMENTS = "The tool arguments were not a valid JSON object."
 TOOL_TTL_S = 300.0
 WARN_EVERY_S = 60.0
 CLOSE_TIMEOUT_S = 10.0
@@ -297,7 +299,33 @@ def _broken(exc: BaseException) -> bool:
     """Whether a call failure means the session itself is unusable."""
     if isinstance(exc, MCPError):
         return exc.code == mt.CONNECTION_CLOSED
-    return not isinstance(exc, ValidationError)
+    # Local encoding errors say nothing about the session, which other calls may be using.
+    return not isinstance(exc, ValidationError | PydanticSerializationError | UnicodeError)
+
+
+def encodable(value: Any) -> bool:
+    """Whether the SDK can send ``value`` as JSON.
+
+    A message it can't encode (a lone surrogate, say, or very deep nesting) ends the stdio
+    session for everyone sharing it, so this is checked before anything is sent.
+    """
+    try:
+        # Nested as deep as a request puts it, and then some: the encoder has a depth limit.
+        for _ in range(8):
+            value = [value]
+        to_json(value)
+    except (ValueError, RecursionError):  # PydanticSerializationError is a ValueError
+        return False
+    return True
+
+
+def _error_label(exc: BaseException) -> str:
+    """The type of ``exc``, and its code: messages can quote a call's arguments."""
+    if isinstance(exc, _Unavailable):
+        return str(exc)  # Loquent's own text about the connection
+    leaf = next((e for e in _leaves(exc) if not isinstance(e, asyncio.CancelledError)), exc)
+    name = type(leaf).__name__
+    return f"{name} (code {leaf.code})" if isinstance(leaf, MCPError) else name
 
 
 def _version() -> str:
@@ -342,6 +370,9 @@ class MCPManager:
         self._collided: set[str] = set()
         self._warned: dict[str, float] = {}
         self._said: set[str] = set()
+        # Session key -> the listing under way for a server that overran the budget. It stays
+        # until a listing succeeds, and until then nobody waits for that server.
+        self._lagging: dict[tuple[str, str], asyncio.Task[Any]] = {}
         # Session key -> (when the connect failed, the error, the user's connection id).
         self._refused: dict[tuple[str, str], tuple[float, str, str | None]] = {}
         self._client_info = mt.Implementation(name="loquent", version=_version())
@@ -371,7 +402,8 @@ class MCPManager:
         """The tools of every reachable server for ``identity``, namespaced and resolved.
 
         Servers that do not answer within ``budget_s`` are skipped (their connection keeps
-        trying in the background); failures are logged, never raised. A per-user server this
+        trying in the background, and until it succeeds later listings skip them at once);
+        failures are logged, never raised. A per-user server this
         user has not connected has no tools to list; ``connected_only=False`` only skips the
         check up front.
         """
@@ -381,17 +413,28 @@ class MCPManager:
             if not s.per_user
             or (
                 identity.user_id is not None
-                and (not connected_only or await self.is_connected(identity, s.name))
+                and (not connected_only or await self._seems_connected(identity, s))
             )
         ]
-        if not servers:
-            return []
-        jobs = {s.name: self._job(self._list(s, identity)) for s in servers}
-        await asyncio.wait(jobs.values(), timeout=budget_s)
+        jobs: dict[str, asyncio.Task[Any]] = {}
+        waiting: list[asyncio.Task[Any]] = []
+        for s in servers:
+            key = self._session_key(s, identity)
+            job = self._lagging.get(key)
+            if job is None:
+                job = self._job(self._list(s, identity))
+                waiting.append(job)
+            elif job.done():  # that attempt failed: try again, still without waiting for it
+                job = self._lag(key, self._job(self._list(s, identity)))
+            jobs[s.name] = job
+        if waiting:
+            await asyncio.wait(waiting, timeout=budget_s)
         listed: list[tuple[MCPServer, list[mt.Tool]]] = []
         for s in servers:
             job = jobs[s.name]
             if not job.done():
+                if job in waiting:
+                    self._lag(self._session_key(s, identity), job)
                 self._warn(s.name, f"mcp server {s.name!r} did not answer within {budget_s:g} s; "
                            "its tools are skipped")  # fmt: skip
                 continue
@@ -425,6 +468,8 @@ class MCPManager:
         server, tool = target
         if server.per_user and identity.user_id is None:
             return error_outcome(UNAVAILABLE)
+        if not encodable([args, input_responses, request_state]):
+            return error_outcome(BAD_ARGUMENTS)
         try:
             async with asyncio.timeout(server.timeout_s):
                 return await self._call(server, identity, tool, args, input_responses,
@@ -435,9 +480,29 @@ class MCPManager:
             return error_outcome(f"The MCP server {server.name!r} is not connected.")
         except Exception as exc:  # noqa: BLE001  (a tool call must never crash the run)
             log.warning("mcp server %r: calling %s failed: %s", server.name, tool,
-                        self._describe(exc))  # fmt: skip
+                        _error_label(exc))  # fmt: skip
             text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
             return error_outcome(f"The MCP server {server.name!r} failed: {text}")
+
+    def _lag(self, key: tuple[str, str], job: asyncio.Task[Any]) -> asyncio.Task[Any]:
+        """Remember ``job`` as a listing nobody waits for, until it succeeds."""
+        self._lagging[key] = job
+
+        def done(t: asyncio.Task[Any]) -> None:
+            if self._lagging.get(key) is t and (t.cancelled() or t.exception() is None):
+                del self._lagging[key]
+
+        job.add_done_callback(done)
+        return job
+
+    async def _seems_connected(self, identity: Identity, server: MCPServer) -> bool:
+        """``is_connected`` for listings: one unreadable connection must not hide the rest."""
+        try:
+            return await self.is_connected(identity, server)
+        except Exception as exc:  # noqa: BLE001
+            self._warn(server.name, f"mcp server {server.name!r}: could not read the user's "
+                       f"connection ({type(exc).__name__}); its tools are skipped")  # fmt: skip
+            return False
 
     async def is_connected(self, identity: Identity, server: str | MCPServer) -> bool:
         """App-wide servers are always connected; for a per-user one the stored tokens decide."""
@@ -470,10 +535,19 @@ class MCPManager:
         target = self._resolve(exposed)
         return (target[0].name, target[1]) if target else None
 
+    def owns_name(self, exposed: str) -> bool:
+        """Whether ``exposed`` is in a configured server's ``<server>__`` namespace."""
+        return any(exposed.startswith(f"{name}__") for name in self._servers)
+
+    def first_time(self, key: str) -> bool:
+        """True the first time ``key`` comes up in this app."""
+        new = key not in self._said
+        self._said.add(key)
+        return new
+
     def warn_once(self, key: str, message: str) -> None:
-        """Log a warning the first time ``key`` comes up in this process."""
-        if key not in self._said:
-            self._said.add(key)
+        """Log a warning the first time ``key`` comes up in this app."""
+        if self.first_time(key):
             log.warning("%s", self._redactor.redact(message))
 
     async def aclose(self) -> None:
@@ -483,6 +557,7 @@ class MCPManager:
         conns = list(self._conns.values())
         self._conns.clear()
         self._refused.clear()
+        self._lagging.clear()
         for conn in conns:
             conn.closing.set()
             if not conn.ready.is_set() and conn.task is not None:
@@ -704,6 +779,7 @@ class MCPManager:
     def _drop_user_session(self, server: str, user_id: str) -> None:
         key = (server, f"user:{user_id}")
         self._refused.pop(key, None)
+        self._lagging.pop(key, None)  # another connection may be fine
         conn = self._conns.get(key)
         if conn is not None:
             self._retire(conn)

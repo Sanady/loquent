@@ -176,7 +176,10 @@ def routes(deps: Deps) -> list[Route]:
             return None
         from loquent.mcp.loop import MCPLoop  # imports the SDK, so never without servers
 
-        return MCPLoop(deps.mcp, settings, deps.tool_limiter, registry=registry, user=user)
+        return MCPLoop(
+            deps.mcp, settings, deps.tool_limiter, registry=registry, user=user,
+            answers_unknown=getattr(adapter, "answers_unknown_calls", False),
+        )  # fmt: skip
 
     def forwarded_props(request: Request, user: User, page_query: dict[str, str]) -> dict:
         headers = {
@@ -289,11 +292,13 @@ def routes(deps: Deps) -> list[Route]:
             if supersede is not None:
                 await store.mark_superseded(supersede.id)
             history = await store.thread_events(thread.id)
-            messages = events_to_messages(history + [event_to_dict(e) for e in input_events])
             fp = forwarded_props(request, user, body.page_query)
             who = PublicUser(id=user.id, username=user.username)
             tools = list(widget_tools)
             loop = mcp_loop(who)
+            messages = events_to_messages(
+                history + [event_to_dict(e) for e in input_events], group_turns=loop is not None
+            )
             if loop is not None:
                 tools += await loop.offer(loop.identity, widgets_on=widgets_on)
             agent_input = RunAgentInput(

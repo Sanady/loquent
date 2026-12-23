@@ -19,7 +19,9 @@ class Adapter(Protocol):
 
     With MCP servers configured, ``run`` may be called several times in one run: once more
     after each turn whose tool calls Loquent answered, with the results in the messages. An
-    adapter that ignores ``input.tools`` opts out with ``receives_tools = False``.
+    adapter that ignores ``input.tools`` opts out with ``receives_tools = False``. One that
+    talks to a bare model sets ``answers_unknown_calls = True``: calls to tools nobody has are
+    then refused and the model continues, instead of being left as the agent's own.
     """
 
     supports_widgets: bool

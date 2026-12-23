@@ -362,6 +362,14 @@ def _validate_flag(field: str) -> Callable[[dict, Any], None]:
     return validate
 
 
+def _validate_elicit(args: dict, answer: dict) -> None:
+    # Task 7 (elicitation) also checks ``values`` against the form in ``args``.
+    if answer.get("action") not in ("accept", "decline", "cancel"):
+        raise InvalidAnswer("answer needs 'action': accept, decline or cancel")
+    if not isinstance(answer.get("values", {}), dict):
+        raise InvalidAnswer("'values' must be an object")
+
+
 Validator = Callable[[dict, Any], None]
 
 
@@ -441,6 +449,11 @@ REGISTRY.register(
 REGISTRY.register(
     Tool(name=CONNECT_TOOL, description="Connect an account.", parameters={}),
     _validate_flag("connected"),
+    offered=False,
+)
+REGISTRY.register(
+    Tool(name=ELICIT_TOOL, description="Answer an MCP server's question.", parameters={}),
+    _validate_elicit,
     offered=False,
 )
 REGISTRY.freeze()
