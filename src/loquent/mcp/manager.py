@@ -120,6 +120,24 @@ def _matches(name: str, globs: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, g) for g in globs)
 
 
+async def _no_open_call(_ctx: Any, _params: Any) -> mt.ErrorData:
+    """Questions only come as results (MRTR); no call is kept open for one."""
+    return mt.ErrorData(code=mt.INVALID_REQUEST, message="Ask with an input_required result")
+
+
+def _declare_elicitation(client: Client) -> None:
+    """Declare elicitation, but only to a server that speaks a protocol version with MRTR.
+
+    The SDK declares it to every server when given a callback, and an older one would then ask
+    while its call stays open. So it is added once the version is known: requests to a modern
+    server each carry the capabilities, and adopting the same discovery again renews them.
+    """
+    session = client.session
+    if session.discover_result is not None:
+        session._elicitation_callback = _no_open_call
+        session.adopt(session.discover_result)
+
+
 def _read_only(annotations: Any) -> bool:
     if annotations is None:
         return False
@@ -353,7 +371,9 @@ class MCPManager:
         settings: Settings,
         *,
         clock: Callable[[], float] = time.monotonic,
+        elicitation: bool = False,
     ) -> None:
+        """``elicitation``: tell servers that they may ask the user questions (with MRTR)."""
         self._clock = clock
         self._servers = {s.name: s for s in servers}
         self._secrets = secrets
@@ -378,6 +398,7 @@ class MCPManager:
         self._collided: set[str] = set()
         self._warned: dict[str, float] = {}
         self._said: set[str] = set()
+        self._elicitation = elicitation
         # Session key -> the listing under way for a server that overran the budget. It stays
         # until a listing succeeds, and until then nobody waits for that server.
         self._lagging: dict[tuple[str, str], asyncio.Task[Any]] = {}
@@ -743,8 +764,9 @@ class MCPManager:
                 if connection is not None and conn.cid != connection:
                     raise _Moved
                 reached = True
-                return await self._call_on(conn, identity, tool, args, input_responses,
-                                           request_state, allow_ask)  # fmt: skip
+                outcome = await self._call_on(conn, identity, tool, args, input_responses,
+                                              request_state, allow_ask)  # fmt: skip
+                return replace(outcome, connection=conn.cid)
         except _NotConnected:
             if connection is None or reached:  # once reached, the tool may have run
                 raise
@@ -963,6 +985,8 @@ class MCPManager:
                 finally:
                     if errlog is not None:
                         errlog.close()  # the child holds its own copy now
+                if self._elicitation:
+                    _declare_elicitation(client)
                 conn.client = client
                 conn.last_used = self._clock()
                 self._refused.pop(conn.key, None)

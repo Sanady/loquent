@@ -11,12 +11,21 @@ import json
 import logging
 import time
 from collections.abc import Awaitable, Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 from ag_ui.core import Tool
 
 from loquent.mcp.display import arguments_text
+from loquent.mcp.elicit import (
+    MAX_QUESTIONS,
+    CantShow,
+    Questions,
+    Round,
+    open_answers,
+    read_result,
+    seal,
+)
 from loquent.mcp.manager import (
     BAD_ARGUMENTS,
     UNAVAILABLE,
@@ -26,6 +35,7 @@ from loquent.mcp.manager import (
     resolve_approval,
 )
 from loquent.mcp.results import ToolOutcome, error_outcome
+from loquent.mcp.secrets import SecretBox
 from loquent.ui import CONNECT_TOOL, REGISTRY, RESERVED_PREFIX, WidgetRegistry
 
 if TYPE_CHECKING:
@@ -36,6 +46,8 @@ if TYPE_CHECKING:
 log = logging.getLogger("loquent.mcp")
 
 RATE_LIMITED = "Rate limited; try again later"
+TOO_MANY_QUESTIONS = "This tool asked too many questions, so it was stopped."
+CANT_ASK = "This tool asked for something that is not available here."
 
 Kind = Literal["auto", "ask", "deny", "unknown", "connect", "widget", "own"]
 ToolLimiter = Callable[["PublicUser | None", str, str], Awaitable[bool]]
@@ -46,6 +58,7 @@ Action = Literal[
     "run",
     "refuse",
     "too_long",  # needs approval, but the arguments can't be shown in full
+    "expired",  # the server's question was answered, but its state can't be opened any more
     "decline",
     "unconnected",  # the user did not connect the server
     "connection",  # the agent's own loquent_connect call: tell it how that went
@@ -65,6 +78,8 @@ class Step:
     text: str | None = None  # the arguments as an approval card shows them
     approved: bool = False  # the user approved exactly this call
     connection: str | None = None  # per-user servers: the user's connection it may run over
+    # The server's questions so far, and the answers to send now.
+    round: Round = field(default_factory=Round)
     own_card: bool = False  # the agent's own call is the Connect card
     connected: bool = False
 
@@ -98,6 +113,7 @@ class MCPLoop:
         registry: WidgetRegistry = REGISTRY,
         user: PublicUser | None = None,
         answers_unknown: bool = False,
+        thread_id: str = "",
     ) -> None:
         """``answers_unknown``: the agent is a bare model, so every tool it calls is one it
         thinks it was given, and a name nobody knows deserves an answer too."""
@@ -106,6 +122,8 @@ class MCPLoop:
         self._registry = registry
         self._user = user
         self._answers_unknown = answers_unknown
+        self._thread_id = thread_id
+        self._box = SecretBox(settings.effective_secret())
         self._targets: dict[str, tuple[str, str]] = {}  # exposed name -> server, tool
         self._kinds: dict[str, Kind] = {}  # what offer() found, by exposed name
         self._widgets_on = False
@@ -237,12 +255,21 @@ class MCPLoop:
         step = Step(call, "run", server, tool, args)
         if args is None:
             return step  # can't run: execute() answers with what is wrong
+        progress = open_answers(self._box, self._thread_id, call) if call.questions else None
+        if call.questions and progress is None:
+            step.action = "expired"
+            return step
         connection = await self._connection(server, connected)
         if connection is None:
             refused = batch is not None and batch.connects.get(server) is False
             step.action = "unconnected" if refused or not self._widgets_on else "connect"
             return step
         step.connection = connection or None
+        if progress is not None:
+            step.round = progress.round
+            if not self._manager.matches(progress.fingerprint, server, connection):
+                # Another server or account by now, which must not get these answers: start over.
+                step.round = Round(asked=progress.round.asked)
         if call.answer is True or kind == "ask":
             step.text = arguments_text(args)
         # An approval is for the call the user was shown in full, on the server and the connection it
@@ -296,6 +323,33 @@ class MCPLoop:
                 known[server] = None
         return known[server]
 
+    def questions(self, step: Step, outcome: ToolOutcome, before: Round) -> Questions | ToolOutcome:
+        """What to do about a result that asks for input: cards to open, or a request to send
+        at once, or, when that won't do, the error the call ends with."""
+        try:
+            if not self._widgets_on:
+                raise CantShow("questions are not available, and it was not told they are")
+            if before.cancelled:
+                return error_outcome(TOO_MANY_QUESTIONS)
+            shown, found = read_result(outcome.input_required or [], outcome.request_state, before)
+        except CantShow as exc:
+            log.warning("mcp server %r: a request from tool %s can't be answered: %s",
+                        step.server, step.tool, exc)  # fmt: skip
+            return error_outcome(CANT_ASK)
+        if found.round.asked > MAX_QUESTIONS and not found.round.cancelled:
+            return error_outcome(TOO_MANY_QUESTIONS)  # there is nothing to cancel
+        for reason in found.declined:
+            log.warning("mcp server %r: a question from tool %s was declined: %s",
+                        step.server, step.tool, reason)  # fmt: skip
+        mark = self._manager.fingerprint(step.server, outcome.connection or "")
+        for key, question in shown.items():
+            sealed = seal(self._box, self._thread_id, step.call.id, key, found.round, mark)
+            found.cards.append(
+                {"call_id": step.call.id, "server": step.server, "tool": step.tool, **question,
+                 "sealed_state": sealed}
+            )  # fmt: skip
+        return found
+
     def unavailable(self) -> ToolOutcome:
         return error_outcome(UNAVAILABLE)
 
@@ -311,12 +365,15 @@ class MCPLoop:
         *,
         approved: bool = False,
         connection: str | None = None,
+        round: Round | None = None,
     ) -> ToolOutcome:
         """Run one call and log it. Raises nothing but ``CancelledError``.
 
         Unless ``approved``, a tool that needs approval by now (its rules or annotations are
         checked again at call time) is refused. With ``connection``, the outcome is ``moved``,
-        and nothing ran, if that is no longer the user's connection. Timeouts and result caps are the manager's.
+        and nothing ran, if that is no longer the user's connection. ``round`` has the answers to
+        the server's questions; the outcome may ask more (``input_required``, see ``questions``).
+        Timeouts and result caps are the manager's.
         """
         target = self._manager.target_of(exposed)
         server, tool = target or self._targets.get(exposed, ("-", "-"))
@@ -332,14 +389,15 @@ class MCPLoop:
                 label, outcome = "rate_limited", error_outcome(RATE_LIMITED)
             else:
                 outcome = await self._manager.call(
-                    identity, exposed, parsed, allow_ask=approved, connection=connection
-                )
+                    identity, exposed, parsed, allow_ask=approved, connection=connection,
+                    input_responses=round.responses if round else None,
+                    request_state=round.state if round else None,
+                )  # fmt: skip
                 label = "error" if outcome.is_error else "ok"
                 if outcome.moved:
                     label = "connection_changed"
                 if outcome.input_required is not None:
-                    # Task 7 (elicitation) turns this into a question to the user.
-                    label, outcome = "input_required", self.unavailable()
+                    label = "input_required"
             size = outcome.bytes
             return outcome
         finally:

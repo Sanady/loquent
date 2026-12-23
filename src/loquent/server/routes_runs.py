@@ -177,7 +177,7 @@ def routes(deps: Deps) -> list[Route]:
     widgets_on = adapter.supports_widgets and settings.widgets
     widget_tools = registry.tools() if widgets_on else []
 
-    def mcp_loop(user: PublicUser) -> MCPLoop | None:
+    def mcp_loop(user: PublicUser, thread_id: str) -> MCPLoop | None:
         """The run's MCP tools, when servers are configured and the agent can be given tools."""
         if deps.mcp is None or not getattr(adapter, "receives_tools", True):
             return None
@@ -186,6 +186,7 @@ def routes(deps: Deps) -> list[Route]:
         return MCPLoop(
             deps.mcp, settings, deps.tool_limiter, registry=registry, user=user,
             answers_unknown=getattr(adapter, "answers_unknown_calls", False),
+            thread_id=thread_id,
         )  # fmt: skip
 
     def forwarded_props(request: Request, user: User, page_query: dict[str, str]) -> dict:
@@ -301,7 +302,7 @@ def routes(deps: Deps) -> list[Route]:
             fp = forwarded_props(request, user, body.page_query)
             who = PublicUser(id=user.id, username=user.username)
             tools = list(widget_tools)
-            loop = mcp_loop(who)
+            loop = mcp_loop(who, thread.id)
             inputs = [event_to_dict(e) for e in input_events]
             thread_log = None
             history = await store.thread_events(thread.id) if loop is None else []

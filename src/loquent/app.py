@@ -236,7 +236,12 @@ class App:
                 from loquent.mcp.secrets import MCPSecrets, SecretBox
 
                 secrets = MCPSecrets(self._store, SecretBox(settings.effective_secret()))
-            self.mcp = MCPManager(servers, secrets, settings)
+            self.mcp = MCPManager(
+                servers,
+                secrets,
+                settings,
+                elicitation=adapter.supports_widgets and settings.widgets,
+            )
         self._app = create_app(
             adapter,
             settings,

@@ -41,16 +41,17 @@ from ag_ui.core import (
 
 from loquent.adapters.base import Adapter, AgentError
 from loquent.context import RunContext
-from loquent.mcp.paused import DECLINED, HELD, TOO_LONG, UNAVAILABLE
+from loquent.mcp.paused import DECLINED, EXPIRED, HELD, TOO_LONG, UNAVAILABLE
+from loquent.mcp.results import ToolOutcome
 from loquent.protocol import event_to_dict, events_to_messages, mark_agent_call, new_id
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
-from loquent.ui import APPROVE_TOOL, CONNECT_TOOL
+from loquent.ui import APPROVE_TOOL, CONNECT_TOOL, ELICIT_TOOL
 
 if TYPE_CHECKING:
+    from loquent.mcp.elicit import Questions
     from loquent.mcp.loop import MCPLoop, Step
     from loquent.mcp.paused import Batch, ThreadLog
-    from loquent.mcp.results import ToolOutcome
 
 HEARTBEAT_INTERVAL_S = 5
 STALE_AFTER_S = 30
@@ -75,6 +76,8 @@ _CALL_EVENTS = {
 }
 _END = object()  # stream sentinel
 _DONE = object()  # adapter exhausted
+# Steps whose result is known without running anything or asking the user.
+_SETTLED = {"too_long": TOO_LONG, "expired": EXPIRED}
 
 # Strong references so a run survives even if every handle to it is dropped.
 _LIVE_TASKS: set[asyncio.Task] = set()
@@ -145,6 +148,7 @@ class _Call:
     ended: bool = False
     answer: None = None  # as in ``HeldCall``: nobody was asked about it yet
     shown: None = None
+    questions: None = None
     resolved: bool = False  # the agent ran it itself and yielded the result
     deadline: float = math.inf  # for the agent to finish its turn, if this waits for the user
 
@@ -480,7 +484,7 @@ class _Runner:
             if batch.calls:
                 if self.mcp is None:
                     await self.drop(batch)
-                elif pending := await self.act(await self.mcp.plan(batch.calls, batch)):
+                elif pending := await self.act(await self.mcp.plan(batch.calls, batch), batch):
                     return pending
                 await self.hand_over()
         while True:
@@ -496,8 +500,11 @@ class _Runner:
                 return pending
             await self.hand_over()
 
-    async def act(self, plan: list[Step]) -> list[str]:
+    async def act(self, plan: list[Step], batch: Batch | None = None) -> list[str]:
         """Settle a turn's calls in order, or, if any needs the user, run none of them.
+
+        ``batch`` is the paused turn the calls are from, if any. A server's question is only
+        known once its call ran; the calls after it then wait for the answer too.
 
         Returns the ids the user has to answer; empty when every call has its result.
         """
@@ -517,29 +524,19 @@ class _Runner:
             await self.check_cancel()
             call = step.call
             if step.action == "run":
-                await self.claim()  # on record, and still ours, before it has any effect
-                outcome = await self.wait_for_tool(
-                    asyncio.create_task(
-                        mcp.execute(
-                            mcp.identity,
-                            call.id,
-                            call.name,
-                            call.args,
-                            approved=step.approved,
-                            connection=step.connection if step.approved else None,
-                        )
-                    )
-                )
+                outcome = await self.run_tool(step)
+                if not isinstance(outcome, ToolOutcome):
+                    return await self.open_questions(outcome, plan[i:])
                 if outcome.moved and self.thread is not None and call.id not in self.moved:
                     # Not run: the user reconnected, maybe as someone else, or disconnected.
                     # Ask again about this call and what follows; what already ran is settled.
                     self.moved.add(call.id)
                     self.steps -= sum(s.is_tool for s in plan[i:])
                     rest = [s.call for s in plan[i:]]
-                    return await self.act(await mcp.plan(rest, self.thread.batch))
+                    return await self.act(await mcp.plan(rest, batch), batch)
                 await self.result(call.id, outcome)
-            elif step.action == "too_long":
-                await self.result(call.id, TOO_LONG, {"isError": True})
+            elif step.action in _SETTLED:
+                await self.result(call.id, _SETTLED[step.action], {"isError": True})
             elif step.action == "decline":
                 await self.result(call.id, DECLINED, {"declined": True})
             elif step.action == "unconnected":
@@ -550,6 +547,47 @@ class _Runner:
                 await self.result(call.id, mcp.unavailable())
             await self.flush()
         return []
+
+    async def run_tool(self, step: Step) -> ToolOutcome | Questions:
+        """Run one call. Returns its outcome, or the server's questions for the user.
+
+        Questions that Loquent answers itself are answered here, with another request.
+        """
+        mcp, call = self.mcp, step.call
+        assert mcp is not None
+        turn = step.round
+        connection = step.connection if step.approved or not turn.fresh else None
+        while True:
+            await self.claim()  # on record, and still ours, before it has any effect
+            outcome = await self.wait_for_tool(
+                asyncio.create_task(
+                    mcp.execute(
+                        mcp.identity, call.id, call.name, call.args,
+                        approved=step.approved, connection=connection, round=turn,
+                    )
+                )
+            )  # fmt: skip
+            if outcome.input_required is None:
+                return outcome
+            await self.check_cancel()
+            asked = mcp.questions(step, outcome, turn)
+            if isinstance(asked, ToolOutcome) or asked.cards:
+                return asked
+            # The answers are for the account that was asked, and no other.
+            turn, connection = asked.round, outcome.connection
+
+    async def open_questions(self, asked: Questions, rest: list[Step]) -> list[str]:
+        """Show a server's questions. ``rest`` is the call that asked and those after it."""
+        assert self.mcp is not None
+        self.held.append(rest[0].call.id)
+        for step in rest[1:]:
+            if step.action == "refuse":  # final already, whatever the user answers
+                await self.result(step.call.id, self.mcp.unavailable())
+            elif step.action in _SETTLED:
+                await self.result(step.call.id, _SETTLED[step.action], {"isError": True})
+            else:
+                self.held.append(step.call.id)
+        return [await self.open_card(ELICIT_TOOL, card) for card in asked.cards]
 
     async def drop(self, batch: Batch) -> None:
         """Settle a paused turn when no MCP server is configured any more: nothing can run."""
@@ -569,8 +607,8 @@ class _Runner:
             if step.action == "refuse":  # final already, whatever the user answers
                 await self.result(call.id, self.mcp.unavailable())
                 continue
-            if step.action == "too_long":
-                await self.result(call.id, TOO_LONG, {"isError": True})
+            if step.action in _SETTLED:
+                await self.result(call.id, _SETTLED[step.action], {"isError": True})
                 continue
             if step.action == "widget":
                 pending.append(call.id)

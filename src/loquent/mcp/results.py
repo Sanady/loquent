@@ -36,6 +36,7 @@ class ToolOutcome:
     bytes: int
     input_required: list[dict] | None = None
     request_state: str | None = None
+    connection: str | None = None  # per-user servers: the connection ``input_required`` came over
     moved: bool = False  # not run: the user's connection is not the one that was approved
 
 

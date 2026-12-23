@@ -1,6 +1,6 @@
-"""The arguments of a call as text a person can check before approving it.
+"""Text from models and servers in a form a person can check.
 
-Built here from the parsed arguments the tool will get: a browser reads ``9007199254740993`` as
+``arguments_text`` is for the arguments of a call that needs approval. Built here from the parsed arguments the tool will get: a browser reads ``9007199254740993`` as
 ``...992``, and some characters are invisible or reorder what is around them. The card must show
 this and only this.
 """
@@ -39,6 +39,12 @@ def _visible(match: re.Match[str]) -> str:
 def _escape(text: str) -> str:
     # json.dumps escapes quotes, backslashes and the ASCII controls; the rest is done here.
     return re.sub("[^ -~]", _visible, json.dumps(text, ensure_ascii=False)[1:-1])
+
+
+def plain_text(text: str, limit: int) -> str:
+    """Prose from a server, escaped like the arguments but for quotes and backslashes, and cut."""
+    shown = re.sub("[^ -~]", _visible, text[: limit + 1])
+    return shown if len(shown) <= limit else shown[: limit - 1] + "…"
 
 
 def _string(text: str) -> Iterator[str]:

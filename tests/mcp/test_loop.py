@@ -972,14 +972,16 @@ def test_internal_widget_validators_and_offered_flag():
             [{}, {"action": "maybe"}, {"action": ["accept"]}, {"action": "accept", "values": []}],
         ),
     }
+    form = {"mode": "form", "schema": {"properties": {"a": {"type": "integer"}}}}
     for tool, (good, wrong) in cases.items():
+        args = form if tool == "loquent_elicit" else {}
         assert ui.REGISTRY.is_widget(tool) and tool not in names
         assert ui.REGISTRY.copy().is_internal(tool)
         for answer in good:
-            ui.REGISTRY.validate(tool, {}, answer)
+            ui.REGISTRY.validate(tool, args, answer)
         for answer in [*wrong, None]:
             with pytest.raises(ui.InvalidAnswer):
-                ui.REGISTRY.validate(tool, {}, answer)
+                ui.REGISTRY.validate(tool, args, answer)
 
 
 def test_a_reply_without_servers_never_imports_the_sdk():

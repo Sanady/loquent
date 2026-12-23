@@ -302,6 +302,16 @@ def _check_field(name: str, spec: Any, value: Any) -> None:
         raise InvalidAnswer(f"field {name!r} must be of type {t}")
 
 
+def _check_limits(name: str, spec: dict, value: Any) -> None:
+    """The size limits an MCP server's form may have besides the types."""
+    size = len(value) if isinstance(value, str) else value
+    low, high = ("minLength", "maxLength") if isinstance(value, str) else ("minimum", "maximum")
+    if low in spec and size < spec[low]:
+        raise InvalidAnswer(f"field {name!r} is below its {low}")
+    if high in spec and size > spec[high]:
+        raise InvalidAnswer(f"field {name!r} is above its {high}")
+
+
 def _validate_confirm(args: dict, answer: dict) -> None:
     if not isinstance(answer.get("confirmed"), bool):
         raise InvalidAnswer("confirm answer needs boolean 'confirmed'")
@@ -363,11 +373,18 @@ def _validate_flag(field: str) -> Callable[[dict, Any], None]:
 
 
 def _validate_elicit(args: dict, answer: dict) -> None:
-    # Task 7 (elicitation) also checks ``values`` against the form in ``args``.
-    if answer.get("action") not in ("accept", "decline", "cancel"):
-        raise InvalidAnswer("answer needs 'action': accept, decline or cancel")
-    if not isinstance(answer.get("values", {}), dict):
-        raise InvalidAnswer("'values' must be an object")
+    mode, action = args.get("mode"), answer.get("action")
+    if mode not in ("form", "url", "confirm"):
+        raise InvalidAnswer("the question is malformed")
+    allowed = ("accept", "cancel") if mode == "url" else ("accept", "decline", "cancel")
+    if action not in allowed:
+        raise InvalidAnswer(f"answer needs 'action': one of {allowed}")
+    if mode == "form" and action == "accept":
+        check_form_values(args.get("schema"), answer)
+        for name, value in answer["values"].items():
+            _check_limits(name, args["schema"]["properties"][name], value)
+    elif "values" in answer:
+        raise InvalidAnswer("'values' only go with an accepted form")
 
 
 Validator = Callable[[dict, Any], None]

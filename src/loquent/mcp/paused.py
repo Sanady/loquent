@@ -15,7 +15,7 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any
 
 from loquent.protocol import events_to_messages, is_agent_made
-from loquent.ui import APPROVE_TOOL, CONNECT_TOOL
+from loquent.ui import APPROVE_TOOL, CONNECT_TOOL, ELICIT_TOOL
 
 if TYPE_CHECKING:
     from ag_ui.core import Message
@@ -27,6 +27,7 @@ HELD = "heldToolCallIds"
 DECLINED = "The user declined to run this tool."
 UNAVAILABLE = "This tool is not available."
 TOO_LONG = "The arguments are too long for the user to approve."
+EXPIRED = "The question from this tool expired, so the call was not finished."
 NO_ANSWER = "The user did not answer."
 NO_RESULT = "This call has no recorded result."
 
@@ -44,6 +45,8 @@ class HeldCall:
     # called ``loquent_connect``. None when there is no answer that still counts.
     answer: bool | None = None
     shown: dict | None = None  # the approval card's args: what the answer is about
+    # The server's last questions about this call, once all are answered: (card args, answer).
+    questions: list[tuple[dict, dict]] | None = None
 
 
 @dataclass
@@ -99,6 +102,9 @@ class _Reader:
         self.held: list[str] = []
         self.approvals: dict[str, tuple[dict, bool]] = {}  # call id -> card args, answer
         self.connects: dict[str, bool] = {}
+        # Call id -> the cards with the server's latest questions, and the answers by card id.
+        self.questions: dict[str, list[str]] = {}
+        self.replies: dict[str, dict] = {}
         self.own_answers: dict[str, bool] = {}  # the agent's own loquent_connect calls
 
     def run(self, superseded: bool, events: Sequence[StoredEvent]) -> None:
@@ -110,10 +116,15 @@ class _Reader:
             if events:
                 self.approvals.clear()
                 self.connects.clear()
+                self.questions.clear()
             return
+        asked: dict[str, list[str]] = {}
         for e in events:
             if not e.is_input:
                 self.output(e.event)
+                if e.event.get("type") == "TOOL_CALL_END":
+                    self.note_question(e.event.get("toolCallId"), asked)
+        self.questions.update(asked)
         last = events[-1].event if events else {}
         outcome = last.get("outcome") if last.get("type") == "RUN_FINISHED" else None
         pending = _ids(outcome.get("pendingToolCallIds")) if isinstance(outcome, dict) else []
@@ -144,10 +155,19 @@ class _Reader:
         if card.name == APPROVE_TOOL and not card.agent_made:
             if isinstance(args.get("call_id"), str):
                 self.approvals[args["call_id"]] = (args, answer.get("approved") is True)
+        elif card.name == ELICIT_TOOL and not card.agent_made:
+            self.replies[card_id] = answer
         elif card.name == CONNECT_TOOL and isinstance(args.get("server"), str):
             self.connects[args["server"]] = answer.get("connected") is True
             if card.agent_made:
                 self.own_answers[card_id] = answer.get("connected") is True
+
+    def note_question(self, card_id: Any, asked: dict[str, list[str]]) -> None:
+        card = self.calls.get(card_id)
+        if card is not None and card.name == ELICIT_TOOL and not card.agent_made:
+            call_id = _object(card.args).get("call_id")
+            if isinstance(call_id, str):
+                asked.setdefault(call_id, []).append(card_id)
 
     def output(self, ev: dict) -> None:
         self.history.append(ev)
@@ -174,6 +194,9 @@ class _Reader:
                 continue
             elif cid in self.approvals:
                 call.shown, call.answer = self.approvals[cid]
+            cards = self.questions.get(cid, [])
+            if cards and all(i in self.replies for i in cards):
+                call.questions = [(_object(self.calls[i].args), self.replies[i]) for i in cards]
             calls.append(call)
         if not calls and not self.pending:
             return None
