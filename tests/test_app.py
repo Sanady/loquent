@@ -128,24 +128,21 @@ async def test_custom_css_set_but_missing_is_404_and_warns_at_startup(
 
 async def test_app_mounts_inside_fastapi_or_starlette_under_prefix(tmp_path, monkeypatch):
     fake_ui(tmp_path, monkeypatch)
-    for outer in (
-        Starlette(routes=[Mount("/chat", app=App(echo, settings=settings(tmp_path)))]),
-        _fastapi(tmp_path),
-    ):
-        async with client_for(outer) as c:
-            assert (await c.get("/chat/healthz")).json() == {"status": "ok"}
-            r = await c.get("/chat/")
-            assert '<base href="/chat/">' in r.text
-            assert (await c.get("/chat/assets/a.js")).status_code == 200
-            assert (await c.get("/chat/api/config")).status_code == 200
-            assert (await c.get("/chat/api/zzz")).status_code == 404
-
-
-def _fastapi(tmp_path):
     (tmp_path / "x").mkdir()
-    outer = FastAPI()
-    outer.mount("/chat", App(echo, settings=settings(tmp_path / "x")))
-    return outer
+    one, two = App(echo, settings=settings(tmp_path)), App(echo, settings=settings(tmp_path / "x"))
+    fastapi = FastAPI()
+    fastapi.mount("/chat", two)
+    for app, outer in ((one, Starlette(routes=[Mount("/chat", app=one)])), (two, fastapi)):
+        try:
+            async with client_for(outer) as c:
+                assert (await c.get("/chat/healthz")).json() == {"status": "ok"}
+                r = await c.get("/chat/")
+                assert '<base href="/chat/">' in r.text
+                assert (await c.get("/chat/assets/a.js")).status_code == 200
+                assert (await c.get("/chat/api/config")).status_code == 200
+                assert (await c.get("/chat/api/zzz")).status_code == 404
+        finally:
+            await app._store.close()  # nobody forwarded a shutdown to it
 
 
 async def test_overrides_and_injected_layers(tmp_path):

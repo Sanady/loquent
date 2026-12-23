@@ -144,17 +144,22 @@ async def _no_open_call(_ctx: Any, _params: Any) -> mt.ErrorData:
     return mt.ErrorData(code=mt.INVALID_REQUEST, message="Ask with an input_required result")
 
 
-def _declare_elicitation(client: Client) -> None:
+def _declare_elicitation(client: Client) -> bool:
     """Declare elicitation, but only to a server that speaks a protocol version with MRTR.
 
     The SDK declares it to every server when given a callback, and an older one would then ask
     while its call stays open. So it is added once the version is known: requests to a modern
-    server each carry the capabilities, and adopting the same discovery again renews them.
+    server each carry the capabilities, and adopting the same discovery again renews them. The
+    attribute is private to the SDK; False when it is gone, and then nothing was declared.
     """
     session = client.session
-    if session.discover_result is not None:
-        session._elicitation_callback = _no_open_call
-        session.adopt(session.discover_result)
+    if session.discover_result is None:
+        return True
+    if not hasattr(session, "_elicitation_callback"):
+        return False
+    session._elicitation_callback = _no_open_call
+    session.adopt(session.discover_result)
+    return True
 
 
 def _read_only(annotations: Any) -> bool:
@@ -1111,8 +1116,12 @@ class MCPManager:
                 finally:
                     if errlog is not None:
                         errlog.close()  # the child holds its own copy now
-                if self._elicitation:
-                    _declare_elicitation(client)
+                if self._elicitation and not _declare_elicitation(client):
+                    self.warn_once(
+                        "elicitation",
+                        "this version of the mcp package has changed: servers are not told that "
+                        "they may ask the user questions (elicitation)",
+                    )
                 conn.client = client
                 conn.last_used = self._clock()
                 self._refused.pop(conn.key, None)

@@ -12,6 +12,7 @@ is escaped and cut. What can't be shown safely is declined on the user's behalf.
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import math
 import re
@@ -23,7 +24,7 @@ from loquent.mcp.display import plain_text
 from loquent.mcp.redact import MASK
 from loquent.mcp.secrets import SecretBox, SecretError, _aad
 from loquent.settings import is_loopback_url
-from loquent.ui import InvalidAnswer, _check_field, _check_schema
+from loquent.ui import FORMATS, InvalidAnswer, _check_field, _check_limits, _check_schema
 
 if TYPE_CHECKING:
     from loquent.mcp.paused import HeldCall
@@ -43,7 +44,10 @@ _SCHEMA_KEYS = {"type", "properties", "required", "title", "description", "$sche
 _FIELD_KEYS = {"type", "title", "description", "default"}
 _LIMITS = {"string": ("minLength", "maxLength"), "number": ("minimum", "maximum")}
 _LIMITS["integer"] = _LIMITS["number"]
-_HOST = re.compile(r"([A-Za-z0-9._-]+|\[[0-9A-Fa-f:.]+\])(:[0-9]+)?")
+MAX_HOST = 253
+_NETLOC = re.compile(r"(?:([A-Za-z0-9.-]+)|\[([0-9A-Fa-f:.]+)\])(?::[0-9]+)?")
+_LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
+_NUMERIC = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
 
 
 class CantShow(ValueError):
@@ -103,14 +107,16 @@ def read_result(
     for request in requests:
         try:
             shown[request["key"]] = _question(request.get("params") or {})
-        except ValueError as exc:
-            out.declined.append(plain_text(str(exc), 300))
+        except Exception as exc:  # noqa: BLE001  (untrusted data: whatever it does, only decline)
+            known = isinstance(exc, ValueError)
+            why = str(exc) if known else f"it could not be read ({type(exc).__name__})"
+            out.declined.append(plain_text(why, 300))
             out.round.responses[request["key"]] = {"action": "decline"}
     return shown, out
 
 
 def _question(params: dict) -> dict:
-    message = plain_text(str(params.get("message") or ""), MAX_MESSAGE)
+    message = plain_text(str(params.get("message") or ""), MAX_MESSAGE, lines=True)
     if params.get("mode") == "url":
         url = params.get("url")
         return {"mode": "url", "message": message, "url": url, "host": _host(url)}
@@ -132,13 +138,32 @@ def _host(url: Any) -> str:
         parts.port  # noqa: B018  (raises when it is not a valid port)
     except ValueError:
         raise CantShow("the link is not a valid URL") from None
-    if "\\" in url or not _HOST.fullmatch(parts.netloc):  # also refuses user:password@
+    if "\\" in url or not _plain_host(parts.netloc):
         raise CantShow("the link has no plain host name")
     if parts.scheme != "https" and not (parts.scheme == "http" and is_loopback_url(url)):
         raise CantShow("the link is not https")
     if MASK in url:
         raise CantShow("the link contains a secret of this server")
     return parts.netloc.lower()
+
+
+def _plain_host(netloc: str) -> bool:
+    """Whether this is a host name or address that says where it leads, maybe with a port."""
+    match = _NETLOC.fullmatch(netloc)  # also refuses user:password@
+    if match is None:
+        return False
+    name, v6 = match.groups()
+    try:
+        if v6 is not None:
+            ipaddress.IPv6Address(v6)
+            return True
+        labels = name.split(".")
+        if _NUMERIC.fullmatch(labels[-1]):  # browsers read these as an address, in any notation
+            ipaddress.IPv4Address(name)
+            return True
+    except ValueError:
+        return False
+    return len(name) <= MAX_HOST and all(_LABEL.fullmatch(label) for label in labels)
 
 
 def _form(schema: Any) -> dict | None:
@@ -168,6 +193,8 @@ def _field(name: str, spec: Any) -> dict:
     if not isinstance(spec, dict) or len(name) > MAX_LABEL:
         raise CantShow("a field is malformed")
     kind = spec.get("type")
+    if not isinstance(kind, str):  # a list, such as ["string", "null"], is not allowed in MCP
+        raise CantShow(f"field {name!r} has no single type")
     title = spec.get("title")
     out: dict[str, Any] = {
         "type": kind,
@@ -182,9 +209,10 @@ def _field(name: str, spec: Any) -> dict:
             raise CantShow(f"field {name!r} is not a choice between strings")
         out["enum"], out["enumNames"] = _choices(name, spec)
     elif kind in _LIMITS:
-        allowed.add("format")  # only a hint for the input; the server checks it
-        if isinstance(spec.get("format"), str):
-            out["format"] = plain_text(spec["format"], MAX_LABEL)
+        allowed.add("format")
+        fmt = spec.get("format")
+        if kind == "string" and isinstance(fmt, str) and fmt in FORMATS:
+            out["format"] = fmt
         for key in _LIMITS[kind]:
             allowed.add(key)
             if (limit := spec.get(key)) is not None:
@@ -202,6 +230,7 @@ def _field(name: str, spec: Any) -> dict:
     ):
         try:
             _check_field(name, out, default)
+            _check_limits(name, out, default)
             out["default"] = default
         except InvalidAnswer:
             pass  # a default that is no valid answer is of no use

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
 import functools
 import json
 import logging
+import sqlite3
 import sys
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -234,6 +236,12 @@ async def test_confirm_is_accepted_without_values():
         {"type": "string", "oneOf": [{"type": "string"}]},
         {"type": "string", "enum": [f"{i:0200}" for i in range(200)], "description": "d" * 30_000},
         {"type": "string", "enum": [str(i) for i in range(201)]},
+        {"type": ["string", "null"]},
+        {"type": ["string"], "enum": ["a"]},
+        {"type": {"not": "a type"}},
+        {"type": "number", "minimum": 10**400},
+        {"type": "integer", "default": 10**400, "maximum": -(10**400)},
+        {"type": "string", "minLength": "1"},
     ],
 )
 async def test_rich_schema_declined(spec, caplog):
@@ -254,6 +262,10 @@ async def test_rich_schema_declined(spec, caplog):
         "https://good.com\\@evil.com/", "https://ex\u202eample.com/", "https://e%76il.com/",
         "https://example.com/a b", "https://example.com:x/", "http://localhost.evil.com/",
         "https://example.com/" + "x" * 5000,
+        "https://2130706433/", "https://0x7f.1/", "https://.../", "https://-/", "https://127.1/",
+        "https://a.0x7f/", "https://127.0.0.01/", "https://1.2.3.4.5/", "https://a..b/",
+        "https://a_b.com/", "https://-a.com/", "https://a-.com/", f"https://{'a' * 64}.com/",
+        f"https://{'a.' * 127}com/", "https://[::1", "https://[1::2::3]/", "http://0x7f.0.0.1/",
     ],
 )  # fmt: skip
 async def test_unsafe_links_are_declined(url, caplog):
@@ -444,14 +456,15 @@ async def test_reconnecting_just_before_the_answer_is_sent_starts_over(schema, m
     monkeypatch.setattr(fake_as, "build", lambda *a, **kw: _with_trip(asker, *a, s=schema, **kw))
     agent = Scripted(call("gh__trip", {}, "c1"), text("done"))
     async with github(agent) as c:
+        real = c.app.mcp.call
 
-        async def limiter(user, server, tool):
-            sent.append(tool)
+        async def reconnecting(*a, **kw):
+            sent.append(a)
             if len(sent) == 2:
                 await c.connect()
-            return True
+            return await real(*a, **kw)
 
-        c.deps_limiter(limiter)
+        monkeypatch.setattr(c.app.mcp, "call", reconnecting)
         ev = await say(c)
         if schema is CITY:
             ev = await answer(c, tid_of(ev), *pending(ev), OSLO)
@@ -583,7 +596,7 @@ async def test_text_from_the_server_is_capped_and_made_visible():
         "type": "object",
         "title": "ignored\u202e",
         "properties": {
-            "a": {"type": "string", "title": "x\u202ey", "description": "d\x07", "maxLength": 3},
+            "a": {"type": "string", "title": "x\u202ey", "description": "d\n\x07", "maxLength": 3},
             "b\u200b": {"type": "string", "default": "ok"},
             "c": {"type": "string", "oneOf": [{"const": "v1", "title": "One\u2066"},
                                               {"const": "v2", "title": "t" * 900}]},
@@ -591,17 +604,17 @@ async def test_text_from_the_server_is_capped_and_made_visible():
             "e": {"type": "string", "enum": ["r\u202e"], "default": "nope"},
         },
     }  # fmt: skip
-    message = 'Say "hi"\n\x1b[31m\u202e' + "m" * 9000
+    message = 'Say "hi"\r\nthere\n\x1b[31m\r\u2028\u202e' + "m" * 9000
     asker = Asker().add("trip", {"q": form(schema, message)})
     async with asking(Scripted(ask(), text("done")), asker) as c:
         ev = await say(c)
         ((card, args),) = questions(ev).items()
-        assert args["message"].startswith('Say "hi"\\n\\u001b[31m\\u202emmm')
+        assert args["message"].startswith('Say "hi"\nthere\n\\u001b[31m\\r\\u2028\\u202emmm')
         assert len(args["message"]) == 2000 and args["message"].endswith("m…")
         assert args["schema"] == {
             "type": "object",
             "properties": {
-                "a": {"type": "string", "title": "x\\u202ey", "description": "d\\u0007",
+                "a": {"type": "string", "title": "x\\u202ey", "description": "d\\n\\u0007",
                       "maxLength": 3},
                 "b\u200b": {"type": "string", "title": "b\\u200b", "default": "ok"},
                 "c": {"type": "string", "title": "c", "enum": ["v1", "v2"],
@@ -629,3 +642,266 @@ def test_numbers_are_checked_against_the_limits_on_the_card():
     for malformed in ({}, {"mode": "other"}):
         with pytest.raises(InvalidAnswer):
             REGISTRY.validate("loquent_elicit", malformed, ACCEPT)
+
+
+@pytest.mark.parametrize("how", ["model", "ctx.mcp"])
+async def test_one_bad_question_does_not_fail_the_rest(how):
+    bad = {"type": "object", "properties": {"a": {"type": ["string", "null"]}}}
+    asker = Asker().add("trip", {"bad": form(bad), "good": form()}).add("later")
+
+    async def function(messages, ctx):
+        await ctx.mcp.call("web", "trip")
+        await ctx.mcp.call("web", "later")
+        yield "done"
+
+    model = Scripted([*ask(), *ask("later", "c2")], text("done"))
+    async with asking(model if how == "model" else function, asker) as c:
+        ev = await say(c)
+        assert len(questions(ev)) == 1
+        ev = await answer(c, tid_of(ev), *pending(ev), OSLO)
+        assert said(ev).endswith("done") and pending(ev) == []
+        assert [n for n, *_ in asker.calls] == ["trip", "trip", "later"]
+        assert asker.calls[1][2]["bad"] == DECLINE and asker.calls[1][2]["good"] != DECLINE
+
+
+async def test_an_unexpected_error_declines_only_that_question(monkeypatch, caplog):
+    from loquent.mcp import elicit
+
+    real = elicit._question
+
+    def fragile(params):
+        if params["message"] == "boom":
+            raise RuntimeError("secret detail")
+        return real(params)
+
+    monkeypatch.setattr(elicit, "_question", fragile)
+    asker = Asker().add("trip", {"a": form(message="boom"), "b": form()})
+    async with asking(Scripted(ask(), text("done")), asker) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), CANCEL)
+        assert asker.calls[1][2] == {"a": DECLINE, "b": CANCEL} and said(ev).endswith("done")
+    (line,) = [m for m in caplog.messages if "declined" in m]
+    assert "RuntimeError" in line and "secret detail" not in line
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["https://93.184.216.34/x", "https://[2606:2800::1]:8443/", "https://xn--bcher-kva.example/",
+     "https://a-b.Example.com:444/p?q=1#f", "http://localhost:9/", "http://127.0.0.1/"],
+)  # fmt: skip
+async def test_ordinary_links_are_shown(url):
+    asker = Asker().add("trip", {"q": link(url)})
+    async with asking(Scripted(ask()), asker) as c:
+        (args,) = questions(await say(c)).values()
+        assert args["url"] == url and args["host"] == url.split("/")[2].lower()
+
+
+async def test_a_link_with_a_secret_of_the_server_is_declined(caplog):
+    asker = Asker().add("trip", {"q": link("https://example.com/?key=hunter2secret")})
+    async with serve_mcp(asker.server) as url:
+        cfg = MCPServer(name="web", url=url, headers={"X-Api-Key": "hunter2secret"})
+        async with client(Scripted(ask(), text("done")), cfg) as c:
+            ev = await say(c)
+    assert questions(ev) == {} and asker.calls[1:] == [("trip", "", {"q": DECLINE}, "1")]
+    assert "hunter2secret" not in json.dumps(ev) + caplog.text
+
+
+async def test_state_that_is_too_large_ends_the_call():
+    asker = Asker()
+
+    async def big(ctx: Context) -> str | InputRequiredResult:
+        asker.calls.append(ctx.request_state)
+        return InputRequiredResult(input_requests={"q": form()}, request_state="x" * 70_000)
+
+    hint = ToolAnnotations(read_only_hint=True)
+    asker.server.add_tool(big, name="big", annotations=hint, structured_output=False)
+    async with asking(Scripted(ask("big"), text("done")), asker) as c:
+        ev = await say(c)
+        assert own_results(ev) == {"c1": CANT_ASK} and pending(ev) == []
+        assert said(ev).endswith("done") and asker.calls == [None]
+
+
+async def test_the_limiter_is_asked_once_per_call():
+    """Sending a call again with answers, the user's or Loquent's own, is the same call."""
+    asker, seen = Asker().add("trip", {"a": form(RICH)}, {"b": form()}, None), []
+
+    async def once(user, server, tool):
+        seen.append(tool)
+        return len(seen) == 1
+
+    async with asking(Scripted(ask(), text("done")), asker, tool_limiter=once) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), OSLO)
+        assert seen == ["trip"] and len(asker.calls) == 4
+        assert own_results(ev) == {"c1": "trip null"}
+
+
+FORMATS = {
+    "email": (["a.b+c@example.com"], ["a", "a@", "@b.com", "a b@c.com", "a@b..com", "a@b.com\n"]),
+    "uri": (["https://example.com/a?b=c", "mailto:a@b.com"],
+            ["example.com", "/a", "https:", "http://a b", "http://a/\u202e", "http://a/%zz"]),
+    "date": (["2026-02-28"], ["2026-02-30", "2026-2-3", "20260228", "today", "2026-02-28\n"]),
+    "date-time": (["2026-02-28T10:00:00Z", "2026-02-28T10:00:00.123+02:00"],
+                  ["2026-02-28T10:00", "2026-02-28", "2026-02-28T25:00:00Z",
+                   "2026-02-28 10:00:00Z", "2026-02-28T10:00:00"]),
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("name", FORMATS)
+async def test_answers_are_checked_against_the_format(name):
+    good, bad = FORMATS[name]
+    schema = {"type": "object", "properties": {"x": {"type": "string", "format": name}}}
+    asker = Asker().add("trip", {"q": form(schema)})
+    async with asking(Scripted(ask(), text("done")), asker) as c:
+        ev = await say(c)
+        (args,) = questions(ev).values()
+        assert args["schema"]["properties"]["x"]["format"] == name
+        for value in bad:
+            r = await post(c, tid_of(ev), reply(*pending(ev), {**ACCEPT, "values": {"x": value}}))
+            assert r.status_code == 400, value
+        for value in good:
+            REGISTRY.validate("loquent_elicit", args, {**ACCEPT, "values": {"x": value}})
+        await answer(c, tid_of(ev), *pending(ev), {**ACCEPT, "values": {"x": good[0]}})
+        assert asker.calls[1][2]["q"]["content"] == {"x": good[0]}
+
+
+async def test_other_formats_are_left_out():
+    props = {
+        "p": {"type": "string", "format": "password", "maxLength": 5},
+        "n": {"type": "integer", "format": "date"},
+        "o": {"type": "string", "format": ["email"]},
+        "d": {"type": "string", "format": "date", "default": "soon"},
+        "m": {"type": "string", "maxLength": 2, "default": "long"},
+    }
+    asker = Asker().add("trip", {"q": form({"type": "object", "properties": props})})
+    async with asking(Scripted(ask()), asker) as c:
+        (args,) = questions(await say(c)).values()
+    assert args["schema"]["properties"] == {
+        "p": {"type": "string", "title": "p", "maxLength": 5},
+        "n": {"type": "integer", "title": "n"},
+        "o": {"type": "string", "title": "o"},
+        "d": {"type": "string", "title": "d", "format": "date"},
+        "m": {"type": "string", "title": "m", "maxLength": 2},
+    }
+
+
+async def test_one_warning_when_the_sdk_changed(monkeypatch, caplog):
+    from mcp import Client
+
+    from loquent.mcp import manager
+
+    class Changed(Client):
+        async def __aenter__(self):
+            client = await super().__aenter__()
+            del client.session._elicitation_callback
+            return client
+
+    monkeypatch.setattr(manager, "Client", Changed)
+    one, two = Asker().add("trip"), Asker().add("trip")
+    async with serve_mcp(one.server) as a, serve_mcp(two.server) as b:
+        servers = [MCPServer(name="web", url=a), MCPServer(name="web2", url=b)]
+        agent = Scripted([*ask(), *call("web2__trip", {}, "c2")], text("done"))
+        async with client(agent, *servers) as c:
+            ev = await say(c)
+    assert own_results(ev) == {"c1": "trip null", "c2": "trip null"}
+    assert one.declared == two.declared == [False]
+    assert len([m for m in caplog.messages if "elicitation" in m]) == 1
+
+
+async def test_last_answers_on_two_instances_at_once_send_the_call_once(tmp_path):
+    for i in range(4):
+        asker, path = Asker().add("trip", {"a": form(), "b": form()}), str(tmp_path / f"{i}.db")
+        agent = Scripted(ask(), text("done"), text("again"))
+        async with serve_mcp(asker.server) as url:
+            cfg = MCPServer(name="web", url=url)
+            async with (
+                client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as one,
+                client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as two,
+            ):
+                ev = await say(one)
+                tid, (a, b) = tid_of(ev), pending(ev)
+                if i % 2:  # both send the same last answer
+                    await answer(one, tid, a, OSLO)
+                    sent = [(one, b), (two, b)]
+                else:
+                    sent = [(one, a), (two, b)]
+                both = await asyncio.gather(*(post(c, tid, reply(q, OSLO)) for c, q in sent))
+                assert {r.status_code for r in both} <= {200, 400, 409}
+                for (c, q), r in zip(sent, both, strict=True):
+                    if r.status_code == 409 and not i % 2:
+                        await answer(c, tid, q, OSLO)
+                assert len(asker.calls) == 2 and set(asker.calls[1][2]) == {"a", "b"}
+                assert len(agent.inputs) == 2
+
+
+async def test_an_answer_overtaken_by_another_instance_is_refused(tmp_path, monkeypatch):
+    """Both found the question open; the other one had the thread first and finished."""
+    asker, path = Asker().add("trip", {"q": form()}), str(tmp_path / "t.db")
+    agent = Scripted(ask(), text("done"), text("again"))
+    async with serve_mcp(asker.server) as url:
+        cfg = MCPServer(name="web", url=url)
+        async with (
+            client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as one,
+            client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as two,
+        ):
+            ev = await say(one)
+            store, checked, go = two.app._store._store, asyncio.Event(), asyncio.Event()
+            create = store.create_run
+
+            async def late(*a, **kw):
+                checked.set()
+                await go.wait()
+                return await create(*a, **kw)
+
+            monkeypatch.setattr(store, "create_run", late)
+            slow = asyncio.create_task(post(two, tid_of(ev), reply(*pending(ev), OSLO)))
+            await asyncio.wait_for(checked.wait(), 5)
+            assert said(await answer(one, tid_of(ev), *pending(ev), OSLO)).endswith("done")
+            go.set()
+            assert (await slow).status_code == 400
+            assert len(asker.calls) == 2 and len(agent.inputs) == 2
+
+
+@pytest.mark.parametrize("read_only", [True, False])
+async def test_a_crash_between_the_answer_and_the_call(tmp_path, monkeypatch, read_only):
+    """The answer is saved, its call was not sent again, and the process is gone."""
+    asker = Asker().add("trip", {"q": form()}, read_only=read_only)
+    path = str(tmp_path / "t.db")
+    agent = Scripted(ask(), text("done"))
+    async with serve_mcp(asker.server) as url:
+        cfg = MCPServer(name="web", url=url)
+        async with client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as c:
+            ev = await say(c)
+            if not read_only:
+                ev = await answer(c, tid_of(ev), *pending(ev), YES)
+            tid, (card,) = tid_of(ev), pending(ev)
+
+            async def die(self, step):
+                await self.claim()  # everything so far is saved
+                raise asyncio.CancelledError
+
+            async def nothing(*a, **kw):
+                pass
+
+            with monkeypatch.context() as m:
+                m.setattr(runner._Runner, "run_tool", die)
+                m.setattr(c.app._store._store, "finish_run", nothing)
+                await post(c, tid, reply(card, OSLO))
+        db = sqlite3.connect(path)
+        with db:
+            assert db.execute(
+                "UPDATE runs SET heartbeat_at = '2020-01-01T00:00:00+00:00' "
+                "WHERE status = 'running'"
+            ).rowcount == 1  # fmt: skip
+        db.close()
+        async with client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as c:
+            assert (await post(c, tid, reply(card, OSLO))).status_code == 400
+            assert len(asker.calls) == 1
+            ev = await regenerate(c, tid)
+            if not read_only:
+                assert len(cards(ev)) == 1 and len(asker.calls) == 1
+                ev = await answer(c, tid, *pending(ev), YES)
+            assert len(questions(ev)) == 1 and card not in pending(ev)
+            ev = await answer(c, tid, *pending(ev), OSLO)
+            assert said(ev).endswith("done") and len(agent.inputs) == 2
+    assert [a is not None for *_, a, _s in asker.calls] == [False, False, True]

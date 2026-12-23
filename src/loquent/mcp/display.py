@@ -41,9 +41,14 @@ def _escape(text: str) -> str:
     return re.sub("[^ -~]", _visible, json.dumps(text, ensure_ascii=False)[1:-1])
 
 
-def plain_text(text: str, limit: int) -> str:
-    """Prose from a server, escaped like the arguments but for quotes and backslashes, and cut."""
-    shown = re.sub("[^ -~]", _visible, text[: limit + 1])
+def plain_text(text: str, limit: int, *, lines: bool = False) -> str:
+    """Prose from a server, escaped like the arguments but for quotes and backslashes, and cut.
+
+    With ``lines``, line breaks stay line breaks.
+    """
+    if lines:
+        text = text.replace("\r\n", "\n")
+    shown = re.sub("[^ -~\n]" if lines else "[^ -~]", _visible, text[: limit + 1])
     return shown if len(shown) <= limit else shown[: limit - 1] + "…"
 
 

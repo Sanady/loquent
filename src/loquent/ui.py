@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from ag_ui.core import Tool
 
@@ -303,14 +306,58 @@ def _check_field(name: str, spec: Any, value: Any) -> None:
         raise InvalidAnswer(f"field {name!r} must be of type {t}")
 
 
+# As browsers check <input type="email">.
+_EMAIL = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+_URI = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*:(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+"
+)
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_TIME = re.compile(r"T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def _parses(parse: Callable[[str], Any], value: str) -> bool:
+    try:
+        parse(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_date(value: str) -> bool:
+    return bool(_DATE.fullmatch(value)) and _parses(date.fromisoformat, value)
+
+
+def _is_date_time(value: str) -> bool:
+    """RFC 3339, so with seconds and an offset."""
+    value = value.upper()
+    return bool(_DATE.fullmatch(value[:10]) and _TIME.fullmatch(value[10:])) and _parses(
+        datetime.fromisoformat, value
+    )
+
+
+# The string formats of MCP forms. Others are never put on a card.
+FORMATS: dict[str, Callable[[str], bool]] = {
+    "email": lambda v: len(v) <= 254 and bool(_EMAIL.fullmatch(v)),
+    "uri": lambda v: bool(_URI.fullmatch(v)) and _parses(urlsplit, v),
+    "date": _is_date,
+    "date-time": _is_date_time,
+}
+
+
 def _check_limits(name: str, spec: dict, value: Any) -> None:
-    """The size limits an MCP server's form may have besides the types."""
+    """The size limits and formats an MCP server's form may have besides the types."""
     size = len(value) if isinstance(value, str) else value
     low, high = ("minLength", "maxLength") if isinstance(value, str) else ("minimum", "maximum")
     if low in spec and size < spec[low]:
         raise InvalidAnswer(f"field {name!r} is below its {low}")
     if high in spec and size > spec[high]:
         raise InvalidAnswer(f"field {name!r} is above its {high}")
+    if "format" in spec and not FORMATS[spec["format"]](value):
+        raise InvalidAnswer(f"field {name!r} is not a valid {spec['format']}")
 
 
 def _validate_confirm(args: dict, answer: dict) -> None:

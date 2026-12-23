@@ -426,7 +426,8 @@ class MCPLoop:
                 label, outcome = "unavailable", self.unavailable()
             elif parsed is None:
                 label, outcome = "bad_arguments", error_outcome(BAD_ARGUMENTS)
-            elif not await self._allowed(server, tool):
+            # With answers it is a call that was allowed already.
+            elif (round is None or round.fresh) and not await self._allowed(server, tool):
                 label, outcome = "rate_limited", error_outcome(RATE_LIMITED)
             else:
                 outcome = await self._manager.call(
