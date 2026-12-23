@@ -182,8 +182,14 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
 - **Messages.** The user's text sits in a `user-bubble` pill; the assistant's reply is unboxed
   prose in the conversation column. Finished assistant messages show an action bar.
 - **Activity and widgets.** Steps and tool calls are small pills with a status dot (running,
-  done, stopped). Widgets (confirm, select, form) are cards on `surface`; Midnight lets them fall
-  from `surface-raised` into `surface`.
+  done, failed, stopped); an MCP tool's pill puts the server's name before the tool's. Widgets
+  (confirm, select, form) are cards on `surface`; Midnight lets them fall from `surface-raised`
+  into `surface`.
+- **MCP cards.** Approve, Connect and a server's question reuse the widget card. Text from a
+  server or a model sits in a bordered `code-bg` box of its own that wraps, scrolls and says
+  "Scroll to see everything" when it does; server and tool names, a link's host and the buttons
+  stay outside it, and names and hosts wrap, never cut. A question also has a `warning`-tinted
+  band across the top, so it can't be taken for an approval.
 - **Composer.** A single `surface` card holding pending files, the textarea and the attach and
   send buttons. It gains an accent focus halo while the textarea is focused.
 - **Appearance panel.** A modal sheet from the right edge (full width on narrow screens) on
@@ -250,7 +256,8 @@ generated from it, including the **conditional parts** (those present only in so
 
 - `data-lq-state` is one of `streaming` (assistant message while it arrives), `running`,
   `done`, `error`, `stopped`. It appears on `message` (assistant), `activity` (`running`,
-  `done`, or `stopped` when its run ended before it finished), `error`, `attachment` (`error`)
+  `done`, `error` when an MCP tool call failed, or `stopped` when its run ended before it
+  finished), `error`, `attachment` (`error`)
   and the `composer-send` button (`running` while a run is active).
 - `data-lq-theme`, `data-lq-scheme`, `data-lq-density` and `data-lq-text` sit on `<html>` and
   are part of the contract, with the values listed below: scope a rule to one theme with
@@ -261,7 +268,7 @@ generated from it, including the **conditional parts** (those present only in so
 
 <!-- gen:contract:start -->
 
-Contract version: **1.0.0**. Select a part with `[data-lq-part~="<name>"]`.
+Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 
 #### Parts
 
@@ -285,13 +292,16 @@ Contract version: **1.0.0**. Select a part with `[data-lq-part~="<name>"]`.
 | `message-actions` | The action bar under a finished assistant message. Absent while streaming or empty. |
 | `markdown` | The rendered markdown container of an assistant message. |
 | `code-block` | A fenced code block, including its header bar. |
-| `activity` | One step or tool row (same element as activity-step or activity-tool). data-lq-state=running\|done\|stopped (stopped: it was still running when its run ended, so it will not finish). |
+| `activity` | One step or tool row (same element as activity-step or activity-tool). data-lq-state=running\|done\|error\|stopped (error: an MCP tool call that failed; stopped: it was still running when its run ended, so it will not finish). |
 | `activity-step` | Kind token on the activity row for a step. |
 | `activity-tool` | Kind token on the activity row for a tool call. |
-| `widget` | Every widget element, including the pending and fallback placeholders. Kind tokens widget-confirm\|widget-select\|widget-form sit on the same element once rendered. |
+| `widget` | Every widget element, including the pending and fallback placeholders. Kind tokens widget-confirm\|widget-select\|widget-form\|widget-approve\|widget-connect\|widget-elicit sit on the same element once rendered. |
 | `widget-confirm` | Kind token on the widget element for a confirm widget. |
 | `widget-select` | Kind token on the widget element for a select widget. |
 | `widget-form` | Kind token on the widget element for a form widget. |
+| `widget-approve` | Kind token on the widget element for the card that asks to approve an MCP tool call. |
+| `widget-connect` | Kind token on the widget element for the card that asks the user to connect an account to an MCP server. |
+| `widget-elicit` | Kind token on the widget element for a question an MCP server asks in the middle of a tool call. |
 | `error` | An error item in the conversation. data-lq-state=error. |
 | `composer` | The composer card: the visible box around the pending files, the input and its buttons (inside the message form). |
 | `composer-input` | The message textarea. |
@@ -468,11 +478,11 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 
 | `lq.` | What it does |
 |---|---|
-| `version` | `"1.0.0"`, semver'd with the styling contract. The plugin API surface is pinned in `src/__snapshots__/plugin-api.json`: the parts and the modes each allows, the keys of `lq`, the widget props, the `PluginItem` keys, its kinds and each kind's states, the `el.actions` entry keys, the custom element property names (`args`, `answer`, `interactive`, `props`, `actions`) and the `lq-answer` event. Changing any of it means bumping `lq.version`. |
+| `version` | `"1.1.0"`, semver'd with the styling contract. The plugin API surface is pinned in `src/__snapshots__/plugin-api.json`: the parts and the modes each allows, the keys of `lq`, the widget props, the `PluginItem` keys, its kinds and each kind's states, the `el.actions` entry keys, the custom element property names (`args`, `answer`, `interactive`, `props`, `actions`) and the `lq-answer` event. Changing any of it means bumping `lq.version`. |
 | `React`, `ReactDOM` | The app's own instances: use these, never a second copy. `ReactDOM` is react-dom plus `createRoot` and `hydrateRoot` from react-dom/client (for a plugin that renders React into its own element's shadow root). |
-| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar` and `message` (replace or wrap), and `empty-state`, `composer` and `login`, which are **wrap-only in 1.0.0** (their built-ins hold the sending, signing in and suggestions, with no props API yet): replacing one throws an error that says to pass `{mode: "wrap"}`. A replacement gets the part's props (below); a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
-| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only the latest unanswered widget is interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
-| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. `label` is its accessible name and tooltip; `icon` is a React node or a string (a custom element header only gets a string icon). A repeated `id` replaces the earlier action. An action has no pressed state in 1.0.0: a toggle shows its state in what it changes, not on the button. |
+| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar` and `message` (replace or wrap), and `empty-state`, `composer` and `login`, which are **wrap-only in 1.x so far** (their built-ins hold the sending, signing in and suggestions, with no props API yet): replacing one throws an error that says to pass `{mode: "wrap"}`. A replacement gets the part's props (below); a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
+| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only widgets the last run left waiting are interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. Loquent's own MCP cards (`loquent_approve`, `loquent_connect`, `loquent_elicit`) can't be replaced: style them through their parts. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
+| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. `label` is its accessible name and tooltip; `icon` is a React node or a string (a custom element header only gets a string icon). A repeated `id` replaces the earlier action. An action has no pressed state yet: a toggle shows its state in what it changes, not on the button. |
 | `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. `items` are `PluginItem`s (below). |
 | `useConfig()` | Read-only: `{config, user}`. `user` is `undefined` while not yet known and `null` when nobody is signed in. |
 | `useTheme()` | `{id, scheme, tokens}` for the theme the page shows, following the Appearance panel, and re-read when `branding/custom.css` or a plugin stylesheet finishes loading and when plugin loading ends. |
@@ -483,11 +493,14 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
   Development builds deep-freeze them, so a mutation throws there instead of corrupting the
   UI in production.
 - **`PluginItem`.** A stable, minimal view of one thread item, never the app's internal
-  state: `{id, kind, role?, text?, tool?, args?, answer?, state?}`. `kind` is `"message"`,
+  state: `{id, kind, role?, text?, tool?, server?, args?, answer?, state?}`. `kind` is `"message"`,
   `"activity"` (a step, or a tool call the agent ran), `"widget"` or `"error"`. `id` is the
   message or tool call id (`step-<n>` and `error-<n>` otherwise). `role` (`"user"` or
   `"assistant"`) is set on messages. `text` is a message's text, a step's name or an error's
   message. `tool` is a tool call's or widget's tool name (`loquent_confirm` for a built-in).
+  `server` (since 1.1.0) is the MCP server of a tool call, as its row shows it; `tool` stays the
+  full name. It may be guessed from a `<server>__<tool>` name, which an agent's own tool can
+  have too.
   `args` is the parsed arguments object; it is `null` while they stream, and when they are not
   a JSON object (malformed JSON, a string, an array). Empty arguments (`""` or `{}`) are `{}`.
   `answer` is a widget's stored answer. A widget's `args` and `answer` are copies, never the

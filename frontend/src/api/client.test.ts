@@ -15,6 +15,22 @@ afterEach(() => vi.unstubAllGlobals());
 const headersOf = (call: number) => (fetchMock.mock.calls[call][1].headers ?? {}) as Record<string, string>;
 
 describe("api client", () => {
+  it("mcp connections: list, connect and disconnect", async () => {
+    fetchMock.mockResolvedValueOnce(json([{ server: "gh", title: "gh", status: "connected" }]));
+    expect(await api.mcpConnections()).toHaveLength(1);
+    fetchMock.mockResolvedValueOnce(json({ authorize_url: "https://a.example/" }));
+    expect(await api.mcpConnect("gh", "/#t=1")).toEqual({ authorize_url: "https://a.example/" });
+    fetchMock.mockResolvedValueOnce(new Response(null, { status: 204 }));
+    await api.mcpDisconnect("gh");
+    expect(fetchMock.mock.calls.map(([path, init]) => [init.method, path])).toEqual([
+      ["GET", "api/mcp/connections"],
+      ["POST", "api/mcp/gh/connect"],
+      ["DELETE", "api/mcp/gh/connection"],
+    ]);
+    expect(JSON.parse(fetchMock.mock.calls[1][1].body)).toEqual({ return_to: "/#t=1" });
+    expect(headersOf(1)["X-Loquent-CSRF"]).toBeTruthy();
+  });
+
   it("uses relative paths and no csrf header on GET", async () => {
     fetchMock.mockResolvedValue(json([]));
     await api.threads();

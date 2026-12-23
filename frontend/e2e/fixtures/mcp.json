@@ -1,0 +1,6 @@
+{
+  "mcpServers": {
+    "web": { "url": "${E2E_WEB_URL}", "approval": "ask" },
+    "gh": { "url": "${E2E_GH_URL}", "approval": "auto", "auth": { "type": "oauth", "for": "user" } }
+  }
+}

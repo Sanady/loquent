@@ -1,0 +1,121 @@
+@layer lq.components {
+  /* Loquent's cards around MCP tool calls: approve, connect and a server's question. They reuse
+   * the widget card (widget.css). Text from a server or a model sits in a bordered box of its
+   * own (.lq-mcp-quote), which wraps, scrolls and says when it does; names, hosts and buttons
+   * stay outside it. A question also carries a tinted band across the top, so it never passes
+   * for an approval. */
+
+  .lq-widget:focus {
+    outline: 2px solid transparent;
+  }
+  .lq-widget:focus-visible {
+    outline: 2px solid var(--lq-focus-ring);
+  }
+
+  [data-lq-part~="widget"] .lq-mcp-title {
+    margin-bottom: var(--lq-space-2);
+  }
+  .lq-mcp-facts {
+    margin-bottom: var(--lq-space-3);
+  }
+  .lq-mcp-facts dd {
+    font-family: var(--lq-font-mono);
+    font-variant-ligatures: none;
+    font-weight: var(--lq-weight-medium);
+  }
+  [data-lq-part~="widget"] .lq-widget-hint {
+    color: var(--lq-text-muted);
+  }
+
+  /* ---------- text from outside ---------- */
+
+  .lq-mcp-quote {
+    display: grid;
+    gap: var(--lq-space-1);
+    min-width: 0;
+    margin: var(--lq-space-3) 0;
+  }
+  /* A server's name keeps its spelling. */
+  .lq-mcp-quote .lq-io-label {
+    letter-spacing: normal;
+    text-transform: none;
+  }
+  .lq-mcp-quote pre {
+    max-height: 240px;
+    margin: 0;
+    padding: var(--lq-space-3);
+    overflow: auto;
+    border: 1px solid color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
+    border-radius: var(--lq-radius-md);
+    background: var(--lq-code-bg);
+    color: var(--lq-text);
+    font-family: inherit;
+    font-size: var(--lq-text-sm);
+    line-height: var(--lq-leading-normal);
+    unicode-bidi: isolate;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+  .lq-mcp-quote pre.is-mono {
+    font-family: var(--lq-font-mono);
+    font-size: var(--lq-text-xs);
+    font-variant-ligatures: none;
+  }
+  /* A block, so that its own size changes are seen (ScrollBox). */
+  .lq-mcp-quote pre > span {
+    display: block;
+  }
+  [data-lq-part~="widget"] .lq-mcp-more {
+    color: var(--lq-text);
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-semibold);
+  }
+  .lq-mcp-more::before {
+    content: "↓ " / "";
+  }
+
+  /* ---------- a server's question ---------- */
+
+  [data-lq-part~="widget-elicit"] {
+    overflow: hidden;
+    border-color: color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
+  }
+  [data-lq-part~="widget"] .lq-mcp-band {
+    display: flex;
+    align-items: center;
+    gap: var(--lq-space-2);
+    margin: calc(-1 * var(--lq-space-4)) calc(-1 * var(--lq-space-5)) var(--lq-space-4);
+    padding: var(--lq-space-2) var(--lq-space-5);
+    border-bottom: 1px solid color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
+    background: color-mix(in srgb, var(--lq-warning) 14%, transparent);
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-semibold);
+  }
+  /* A long form scrolls with the page; its fields keep some air. */
+  [data-lq-part~="widget-elicit"] .lq-widget-group {
+    gap: var(--lq-space-3);
+  }
+  [data-lq-part~="widget-elicit"] .lq-widget-values:not(.lq-mcp-facts) {
+    margin-bottom: var(--lq-space-3);
+  }
+
+  /* ---------- buttons with a name or a host in them: wrapped, never cut ---------- */
+
+  [data-lq-part~="widget-connect"] .lq-btn,
+  [data-lq-part~="widget-elicit"] .lq-btn {
+    height: auto;
+    min-height: 34px;
+    max-width: 100%;
+    padding-block: var(--lq-space-1);
+    text-decoration: none;
+  }
+  [data-lq-part~="widget-connect"] .lq-btn > span,
+  [data-lq-part~="widget-elicit"] .lq-btn > span {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .lq-widget-actions + .lq-widget-error,
+  form + .lq-widget-error {
+    margin-top: var(--lq-space-3);
+  }
+}

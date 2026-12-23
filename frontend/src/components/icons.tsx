@@ -122,3 +122,9 @@ export const IconShield = () => (
     <path d="M12 3l7 3v5.5c0 4.3-3 8-7 9.5-4-1.5-7-5.2-7-9.5V6l7-3z" />
   </Svg>
 );
+export const IconQuestion = () => (
+  <Svg size={16}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M9.4 9.3a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.2-2.6 3.8M12 17v.01" />
+  </Svg>
+);

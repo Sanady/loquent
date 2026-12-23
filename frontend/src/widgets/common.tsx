@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { part, type PartName } from "../parts";
 import { useApp, useAppStore } from "../storeContext";
 import type { WidgetItem } from "./registry";
@@ -37,11 +37,14 @@ const WIDGET_PART: Record<string, PartName> = {
   confirm: "widget-confirm",
   select: "widget-select",
   form: "widget-form",
+  approve: "widget-approve",
+  connect: "widget-connect",
+  elicit: "widget-elicit",
 };
 
-export function Shell({ widget, children }: { widget: string; children: ReactNode }) {
+export function Shell({ widget, children, ...rest }: { widget: string; children: ReactNode } & ComponentProps<"div">) {
   return (
-    <div className="lq-widget" data-widget={widget} {...part(WIDGET_PART[widget] ? ["widget", WIDGET_PART[widget]] : "widget")}>
+    <div className="lq-widget" data-widget={widget} {...rest} {...part(WIDGET_PART[widget] ? ["widget", WIDGET_PART[widget]] : "widget")}>
       {children}
     </div>
   );

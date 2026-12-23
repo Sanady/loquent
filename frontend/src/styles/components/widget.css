@@ -176,6 +176,10 @@
   .lq-widget-req {
     color: var(--lq-danger);
   }
+  .lq-widget-hint {
+    color: var(--lq-text-muted);
+    font-size: var(--lq-text-xs);
+  }
   .lq-widget-error {
     color: var(--lq-danger);
     font-size: var(--lq-text-xs);

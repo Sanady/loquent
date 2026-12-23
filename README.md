@@ -719,7 +719,7 @@ page renders, in name order. Beside a plugin `<name>.js`:
 Each plugin default-exports `setup(lq)`. The `lq` object holds the app's own React
 (`lq.React`, `lq.ReactDOM`), `registerPart`, `registerWidget`, `addHeaderAction`, read-only
 hooks (`useThread`, `useConfig`, `useTheme`), `tokens()` and `version`, the plugin API
-version (`"1.0.0"`). The full API is in
+version (`"1.1.0"`). The full API is in
 [DESIGN.md](https://github.com/Sanady/loquent/blob/main/DESIGN.md#plugins).
 
 ### React chat UI plugins

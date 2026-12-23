@@ -34,7 +34,7 @@ export type SlotPart = (typeof SLOT_PARTS)[number];
 export type PartMode = "replace" | "wrap";
 
 /**
- * The modes each part allows. `composer`, `login` and `empty-state` are wrap-only in 1.0.0:
+ * The modes each part allows. `composer`, `login` and `empty-state` are wrap-only in 1.x so far:
  * their built-ins hold behaviour (sending, signing in, suggestions) with no props API yet.
  */
 export const PART_MODES: Readonly<Record<SlotPart, readonly PartMode[]>> = Object.freeze({

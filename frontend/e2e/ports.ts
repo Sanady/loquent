@@ -4,3 +4,7 @@ export const PORT = 8765;
 export const SHOT_PORT = 8767;
 /** The plugin agent's server (--plugins-dir e2e/fixtures/plugins), used by plugins.spec.ts. */
 export const PLUGIN_PORT = 8768;
+/** The app with MCP servers (e2e/fixtures/mcp_agent.py), used by mcp.spec.ts. */
+export const MCP_PORT = 8769;
+/** The MCP servers it talks to (e2e/fixtures/mcp_servers.py): this port and the two after it. */
+export const MCP_SERVERS_PORT = 8770;

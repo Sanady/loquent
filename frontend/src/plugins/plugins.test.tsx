@@ -3,6 +3,7 @@ import * as React from "react";
 import * as ReactDOM from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi, type MockInstance } from "vitest";
 import { App, safeModeHref } from "../App";
+import { Header } from "../components/Header";
 import { MessageList } from "../components/MessageList";
 import type { AppConfig } from "../api/client";
 import { applyEvents, emptyView, setPluginWidgetTools, type Item } from "../state/reducer";
@@ -11,6 +12,7 @@ import { StoreProvider } from "../storeContext";
 import { defaultConfig, fakeApi, readyStore, userMsg, view } from "../test/helpers";
 import type { WidgetItem } from "../widgets/registry";
 import { createLq, createPluginRegistry, PART_MODES, PLUGIN_ITEM_KEYS, PLUGIN_ITEM_STATES, PluginContext, SLOT_PARTS, type Lq, type PluginItem, type PluginRegistry, type WidgetProps } from "./api";
+import { toPluginItem } from "./items";
 import { loadPluginCss, loadPlugins, pluginUrl, type Importer } from "./loader";
 import { onCaughtError, PluginBoundary, Slot } from "./Slot";
 
@@ -580,8 +582,50 @@ describe("the lq object", () => {
     expect(typeof lq.ReactDOM.createRoot).toBe("function");
     expect(typeof lq.ReactDOM.hydrateRoot).toBe("function");
     expect(Object.isFrozen(lq.ReactDOM)).toBe(true);
-    expect(lq.version).toBe("1.0.0");
+    expect(lq.version).toBe("1.1.0");
     expect(Object.isFrozen(lq)).toBe(true);
+  });
+
+  it("a plugin written for 1.0 still loads and works under 1.1", async () => {
+    setPluginWidgetTools(["order_card"]);
+    const registry = createPluginRegistry();
+    const store = readyStore({
+      view: view([
+        userMsg("u1", "hello"),
+        { kind: "tool", id: "c1", name: "search", status: "done", args: "{}", result: "{}" },
+        { kind: "widget", id: "w1", widget: "plugin", tool: "order_card", args: { message: "m" }, argsComplete: true },
+      ]),
+    });
+    const seen: unknown[] = [];
+    const plugin = (lq: ReturnType<typeof createLq>) => {
+      if (!/^1\./.test(lq.version)) throw new Error("needs 1.x");
+      const h = lq.React.createElement;
+      lq.registerWidget("order_card", ({ args }: { args: Record<string, unknown> }) => h("p", null, `order ${String(args.message)}`));
+      lq.registerPart("header", (p: { title?: string }) => {
+        seen.push(lq.useThread().items[1]);
+        return h("b", null, `mine ${p.title}`);
+      });
+    };
+    await loadPlugins(["old.js"], createLq(store, registry), async () => ({ default: plugin }));
+    render(
+      <PluginContext.Provider value={registry}>
+        <StoreProvider store={store}>
+          <Header navId="n" navOpen={false} onToggleNav={() => {}} onAppearance={() => {}} />
+          <MessageList />
+        </StoreProvider>
+      </PluginContext.Provider>,
+    );
+    expect(screen.getByText(/^mine /)).toBeTruthy();
+    expect(screen.getByText("order m")).toBeTruthy();
+    expect(seen[0]).toEqual({ id: "c1", kind: "activity", tool: "search", args: {}, state: "done" }); // as in 1.0
+    setPluginWidgetTools([]);
+  });
+
+  it("a PluginItem names the MCP server, and keeps the full tool name", () => {
+    const tool = (name: string, origin?: { server: string; tool: string }) => toPluginItem({ kind: "tool", id: name, name, args: "{}", status: "done", ...(origin ? { origin } : {}) }, 0);
+    expect(tool("web__do")).toMatchObject({ server: "web", tool: "web__do" });
+    expect(tool("a__b__look", { server: "a__b", tool: "look" })).toMatchObject({ server: "a__b", tool: "a__b__look" });
+    expect("server" in tool("search")).toBe(false);
   });
 
   it("tokens() reads the computed --lq-* values for the contract token names", () => {

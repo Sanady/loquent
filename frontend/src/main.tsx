@@ -22,6 +22,7 @@ import "./styles/components/markdown.css";
 import "./styles/components/code.css";
 import "./styles/components/activity.css";
 import "./styles/components/widget.css";
+import "./styles/components/mcp.css";
 import "./styles/components/error.css";
 import "./styles/components/attachment.css";
 import "./styles/components/appearance.css";

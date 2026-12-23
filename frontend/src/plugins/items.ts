@@ -6,7 +6,7 @@
  * Everything in a PluginItem except `id`, `kind` and `state` comes from the model or the agent:
  * render it as text (React escaping, `textContent`), never as HTML.
  */
-import type { Item } from "../state/reducer";
+import { toolOrigin, type Item } from "../state/reducer";
 
 /**
  * Each kind of PluginItem and the states it can be in (pinned in src/__snapshots__/plugin-api.json).
@@ -36,6 +36,11 @@ export interface PluginItem {
   /** The tool name of a tool call or widget (`loquent_confirm` for a built-in widget). */
   tool?: string;
   /**
+   * The MCP server of a tool call, as its row shows it. Without word from the server it is taken
+   * from a `<server>__<tool>` name, which an agent's own tool may also have. `tool` stays whole.
+   */
+  server?: string;
+  /**
    * A tool call's or widget's arguments, a copy: the parsed object; null while they stream, or
    * when they are not a JSON object (malformed JSON included). Empty args ("" or "{}") are {}.
    */
@@ -47,7 +52,7 @@ export interface PluginItem {
 }
 
 /** Every key a PluginItem may have (pinned in src/__snapshots__/plugin-api.json). */
-export const PLUGIN_ITEM_KEYS = ["id", "kind", "role", "text", "tool", "args", "answer", "state"] as const satisfies readonly (keyof PluginItem)[];
+export const PLUGIN_ITEM_KEYS = ["id", "kind", "role", "text", "tool", "server", "args", "answer", "state"] as const satisfies readonly (keyof PluginItem)[];
 
 const cache = new WeakMap<Item, { index: number; value: PluginItem }>();
 const sources = new WeakMap<PluginItem, Item>();
@@ -80,8 +85,10 @@ function project(item: Item, index: number): PluginItem {
       return { id: item.id, kind: "message", role: item.role, text: item.text, state: item.streaming ? "streaming" : "done" };
     case "step":
       return { id: `step-${index}`, kind: "activity", text: item.name, state: item.status };
-    case "tool":
-      return { id: item.id, kind: "activity", tool: item.name, args: parseArgs(item.args), state: item.status };
+    case "tool": {
+      const origin = toolOrigin(item);
+      return { id: item.id, kind: "activity", tool: item.name, ...(origin ? { server: origin.server } : {}), args: parseArgs(item.args), state: item.status };
+    }
     case "widget": {
       const p: PluginItem = {
         id: item.id,

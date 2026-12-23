@@ -83,6 +83,13 @@ export interface StreamedEvent {
   event: AgUiEvent;
 }
 
+/** A per-user MCP server and whether the signed-in user's account is connected to it. */
+export interface McpConnection {
+  server: string;
+  title: string;
+  status: "connected" | "needs_reconnect" | "not_connected";
+}
+
 let csrf = "";
 /** The CSRF header value. The server only needs the header present in auth "none" (no token). */
 const csrfHeader = () => csrf || "1";
@@ -167,6 +174,11 @@ export const api = {
     return (await res.json()) as Attachment;
   },
   fileUrl: (id: string) => request<{ url: string }>("GET", `api/files/${enc(id)}/url`),
+  mcpConnections: () => request<McpConnection[]>("GET", "api/mcp/connections"),
+  /** Start connecting: where to send the browser. It comes back to `returnTo`, a local path. */
+  mcpConnect: (server: string, returnTo: string) =>
+    request<{ authorize_url: string }>("POST", `api/mcp/${enc(server)}/connect`, { return_to: returnTo }),
+  mcpDisconnect: (server: string) => request<void>("DELETE", `api/mcp/${enc(server)}/connection`),
   /** The signed-in user's prefs, filtered by the current settings, and whose they are. */
   getPrefs: () => prefsRequest("GET"),
   /** Replace the prefs (`{}` clears them). A 400 has code `invalid_prefs` and a `reason`. */

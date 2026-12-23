@@ -10,6 +10,7 @@ import {
   type ThreadSummary,
   type User,
 } from "../api/client";
+import { safeUrl } from "../safeUrl";
 import { applyEvent, applyEvents, emptyView, setPluginWidgetTools, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
 
 const POLL_MS = 1000;
@@ -27,6 +28,13 @@ const MESSAGES: Record<string, string> = {
   unsupported_media_type: "That file type is not supported.",
   payload_too_large: "That file is too large.",
   not_found: "That conversation no longer exists.",
+};
+/** Why connecting an account could not start. */
+const CONNECT_MESSAGES: Record<string, string> = {
+  ...MESSAGES,
+  not_found: "That service is no longer available here.",
+  mcp_unavailable: "The service can’t be reached right now. Please try again in a moment.",
+  mcp_setup: "Connecting to this service isn’t set up correctly. Please tell whoever runs this app.",
 };
 
 export function errorMessage(code: string): string {
@@ -75,6 +83,11 @@ export interface AppState {
   send(text: string, files: (File | Attachment)[]): Promise<boolean>;
   answer(toolCallId: string, value: unknown): Promise<boolean>;
   regenerate(): Promise<boolean>;
+  /**
+   * Leave the page to connect the user's account on an MCP server. Resolves null once the
+   * browser is on its way, else why it is not.
+   */
+  connect(server: string): Promise<string | null>;
   stop(): Promise<void>;
 }
 
@@ -122,6 +135,25 @@ export function threadFromHash(): string | null {
   }
 }
 
+/**
+ * Take the result of signing in to an MCP server (`mcp=connected:<server>`, `mcp=failed`, ...)
+ * out of `location.hash`, wherever the page came from: anyone can write such a link.
+ */
+function takeMcpReturn(): { ok: boolean; server: string | null } | null {
+  try {
+    const { pathname, search, hash } = window.location;
+    const parts = hash.replace(/^#/, "").split("&");
+    const kept = parts.filter((p) => !p.startsWith("mcp="));
+    const value = parts.find((p) => p.startsWith("mcp="))?.slice(4);
+    if (value === undefined) return null;
+    window.history.replaceState(window.history.state, "", `${pathname}${search}${kept.length ? `#${kept.join("&")}` : ""}`);
+    const m = /^(connected|failed)(?::([a-z][a-z0-9_-]{0,31}))?$/.exec(value);
+    return m && (m[2] || m[1] === "failed") ? { ok: m[1] === "connected", server: m[2] ?? null } : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Point `location.hash` at the open thread (or clear it) without adding a history entry. */
 export function writeThreadHash(id: string | null): void {
   try {
@@ -153,6 +185,8 @@ export function createAppStore(
   // Single-run invariant: token of the send/answer/regenerate flow currently starting or running.
   let runToken = 0;
   let busyToken: number | null = null;
+  // The result of a sign-in this page came back from, until it has been dealt with.
+  let mcpReturn: ReturnType<typeof takeMcpReturn> = null;
 
   const store = createStore<AppState>()((set, get) => {
     // Never mutate view, its items or config in place: always set new objects. Plugins read
@@ -321,6 +355,50 @@ export function createAppStore(
       if (id && get().currentThreadId === null) await openThreadImpl(id, true);
     }
 
+    /** Resolves once an answer would be taken: true, or false when the user left the thread. */
+    function idle(threadId: string | null): Promise<boolean> {
+      const check = (s: AppState) => (s.currentThreadId !== threadId ? false : s.busy || s.view.run === "running" ? null : true);
+      return new Promise((resolve) => {
+        const now = check(get());
+        if (now !== null) return resolve(now);
+        const unsub = store.subscribe((s) => {
+          const r = check(s);
+          if (r === null) return;
+          unsub();
+          resolve(r);
+        });
+      });
+    }
+
+    /**
+     * Back from signing in to an MCP server: say how it went, and answer the open Connect cards
+     * for that server. The server checks the connection itself before it believes the answer.
+     */
+    async function settleMcpReturn() {
+      const back = mcpReturn;
+      mcpReturn = null;
+      if (!back) return;
+      if (back.server === null) return set({ notice: "Couldn’t connect. Please try again." });
+      let row;
+      try {
+        row = (await api.mcpConnections()).find((c) => c.server === back.server);
+      } catch {
+        return set({ notice: "Couldn’t check the connection. Please try again." });
+      }
+      if (!row) return; // not a server of this app
+      const ok = back.ok && row.status === "connected";
+      set({ notice: ok ? `${row.title} connected` : `Couldn’t connect ${row.title}` });
+      if (!ok) return;
+      const threadId = get().currentThreadId;
+      const open = () => {
+        const { items, pending = [] } = get().view;
+        return items.flatMap((i) => (i.kind === "widget" && i.widget === "connect" && i.answer === undefined && pending.includes(i.id) && i.args?.server === row.server ? [i.id] : []));
+      };
+      if (!(await idle(threadId))) return;
+      // Only the cards open now: one opened by these answers means the connection didn't work.
+      for (const id of open()) if ((await idle(threadId)) && open().includes(id)) await get().answer(id, { connected: true });
+    }
+
     type Flow = (myGen: number, threadId: string | null, ac: AbortController, release: () => void) => Promise<boolean>;
 
     /** Run a start flow exclusively. A second start while one is starting or running is a refused no-op (false). */
@@ -389,6 +467,7 @@ export function createAppStore(
       busy: false,
 
       async init() {
+        mcpReturn = takeMcpReturn() ?? mcpReturn;
         try {
           const config = await api.config();
           setPluginWidgetTools(config.plugin_widgets ?? []);
@@ -398,6 +477,7 @@ export function createAppStore(
           set({ user: me.user });
           await get().refreshThreads();
           await restoreThread();
+          void settleMcpReturn();
         } catch (e) {
           // A 401, or any failure before the user was known: nobody is signed in as far as
           // this page can tell (password mode shows the login screen).
@@ -411,6 +491,7 @@ export function createAppStore(
           set({ user: r.user, authError: null });
           await get().refreshThreads();
           await restoreThread();
+          void settleMcpReturn();
         } catch (e) {
           set({ authError: e instanceof ApiError && e.status === 401 ? "Invalid username or password." : errorMessage(e instanceof ApiError ? e.code : "") });
         }
@@ -499,6 +580,20 @@ export function createAppStore(
       answer: (toolCallId, value) =>
         exclusive(startRunFlow({ type: "tool_result", tool_call_id: toolCallId, answer: value })),
       regenerate: () => exclusive(startRunFlow({ type: "regenerate" })),
+
+      async connect(server) {
+        const { pathname, search, hash } = window.location;
+        let url: URL | null;
+        try {
+          url = safeUrl((await api.mcpConnect(server, `${pathname}${search}${hash}`)).authorize_url);
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) set({ user: null });
+          return (e instanceof ApiError && CONNECT_MESSAGES[e.code]) || errorMessage("");
+        }
+        if (!url) return CONNECT_MESSAGES.mcp_setup;
+        window.location.assign(url.href);
+        return null;
+      },
 
       async stop() {
         if (get().starting) {

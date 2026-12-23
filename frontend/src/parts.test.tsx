@@ -26,6 +26,9 @@ const fixture: Item[] = [
   widget("w1", "confirm", { message: "Sure?" }),
   widget("w2", "select", { message: "Pick", options: [{ value: "a", label: "A" }] }),
   widget("w3", "form", { message: "Fill", schema: { type: "object", properties: { n: { type: "string" } } } }),
+  widget("w4", "approve", { server: "web", tool: "do", args_text: "{}" }),
+  widget("w5", "connect", { server: "gh", title: "gh" }),
+  widget("w6", "elicit", { server: "web", tool: "do", mode: "confirm", message: "Sure?" }),
   { kind: "error", message: "boom" } as unknown as Item,
 ];
 
