@@ -749,7 +749,7 @@ A widget gets `args` (the tool call's arguments), `answer` (the stored answer, o
 one), `interactive` (false while a run is going, once answered, and for every widget but the
 latest unanswered one) and `submit(value)`. `submit` resolves `true` when the server accepted
 the answer, which in 1.0 is once the run that answer starts has ended, and `false` when it was
-refused; it never throws.
+refused; if the connection drops meanwhile, the stored thread decides. It never throws.
 
 For JSX, the [JSX kit](https://github.com/Sanady/loquent/tree/main/examples/plugins/jsx) builds a
 plugin with Vite's library mode and maps `react` to `lq.React`.

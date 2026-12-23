@@ -17,6 +17,8 @@ const POLL_MS = 1000;
 const POLL_MAX_MS = 10000;
 const POLL_FAIL_NOTICE = 5;
 const DELETE_WAIT_MS = 30000;
+/** How long Stop waits for the server to name the run it must cancel. */
+const STOP_WAIT_MS = 5000;
 
 const MESSAGES: Record<string, string> = {
   run_in_progress: "A reply is already in progress.",
@@ -39,6 +41,16 @@ const CONNECT_MESSAGES: Record<string, string> = {
 
 export function errorMessage(code: string): string {
   return MESSAGES[code] ?? "Something went wrong. Please try again.";
+}
+
+/**
+ * What is wrong with an answer the user gave. "refused": the server did not take it. "open": it
+ * may have been lost on the way, and the server has no answer. "unsure": nobody could be asked.
+ */
+export interface AnswerIssue {
+  /** The tool call answered. */
+  id: string;
+  kind: "refused" | "open" | "unsure";
 }
 
 export interface AppState {
@@ -64,6 +76,8 @@ export interface AppState {
    * disabled while this is true or the view's run is "running", or the click is silently lost.
    */
   busy: boolean;
+  /** The last answer that did not simply arrive, until something else is started. */
+  answerIssue: AnswerIssue | null;
 
   init(): Promise<void>;
   login(username: string, password: string): Promise<void>;
@@ -81,17 +95,31 @@ export interface AppState {
    * true synchronously, which is how the composer knows the send was taken.
    */
   send(text: string, files: (File | Attachment)[]): Promise<boolean>;
+  /**
+   * As send. When the connection drops or the server refuses, the stored thread decides what
+   * became of the answer: true if it holds this very answer, else false (see answerIssue).
+   */
   answer(toolCallId: string, value: unknown): Promise<boolean>;
+  /** Ask the server again what became of an answer that is "unsure". */
+  checkAnswer(): Promise<void>;
   regenerate(): Promise<boolean>;
   /**
    * Leave the page to connect the user's account on an MCP server. Resolves null once the
    * browser is on its way, else why it is not.
    */
   connect(server: string): Promise<string | null>;
+  /** Stop the run, also one the server is only just starting: it is cancelled once it is known. */
   stop(): Promise<void>;
 }
 
 export type AppStore = StoreApi<AppState>;
+
+/** Whether two JSON values are the same, whatever the order of their keys. */
+function sameJson(a: unknown, b: unknown): boolean {
+  if (a === null || b === null || typeof a !== "object" || typeof b !== "object") return a === b;
+  const [x, y] = [Object.entries(a), new Map(Object.entries(b))];
+  return Array.isArray(a) === Array.isArray(b) && x.length === y.size && x.every(([k, v]) => y.has(k) && sameJson(v, y.get(k)));
+}
 
 const isTerminal = (s: RunStatus) => s !== "running";
 const runFromStatus = (s: RunStatus): RunState =>
@@ -187,6 +215,10 @@ export function createAppStore(
   let busyToken: number | null = null;
   // The result of a sign-in this page came back from, until it has been dealt with.
   let mcpReturn: ReturnType<typeof takeMcpReturn> = null;
+  // The run request the server has not replied to yet, and whether the user pressed Stop since.
+  let posted: { stop: boolean; giveUp?: ReturnType<typeof setTimeout> } | null = null;
+  // The call whose answer is being sent.
+  let answering: string | null = null;
 
   const store = createStore<AppState>()((set, get) => {
     // Never mutate view, its items or config in place: always set new objects. Plugins read
@@ -258,14 +290,26 @@ export function createAppStore(
     async function consume(body: RunBody, myGen: number, ac: AbortController, release: () => void): Promise<boolean> {
       let terminal = false;
       let first = true;
+      const post: NonNullable<typeof posted> = { stop: false };
+      const replied = () => {
+        clearTimeout(post.giveUp);
+        if (posted === post) posted = null;
+      };
+      posted = post;
       try {
         for await (const { seq, event } of api.startRun(body, ac.signal)) {
           if (myGen !== gen || ac.signal.aborted) return !first;
           if (first) {
             // The server accepted the run: only now start a fresh seq space.
             first = false;
+            replied();
             set({ starting: false });
             setView((v) => ({ ...v, lastSeq: 0, runId: undefined }));
+            if (post.stop) {
+              // Stopped before there was a run to cancel. Go on reading: the run says how it ends.
+              setView((v) => applyEvent(v, event, seq));
+              void get().stop();
+            }
             if (body.input.type === "regenerate" && body.thread_id) {
               // The superseded run's output is gone from the stored thread: show what is
               // stored (in the new run's seq space), then keep applying the stream, whose
@@ -281,14 +325,29 @@ export function createAppStore(
           if (event.type === "RUN_STARTED" && tid && get().currentThreadId === null) set({ currentThreadId: tid });
         }
       } catch (e) {
-        if (myGen !== gen || ac.signal.aborted) return !first;
+        if (myGen !== gen) return !first;
+        const { thread_id: threadId, input } = body;
+        if (first && threadId && input.type === "tool_result") {
+          return await settleAnswer(threadId, input.tool_call_id, input.answer, myGen, e, post.stop);
+        }
+        if (ac.signal.aborted) {
+          // Stop gave up waiting for the server's reply: see whether it started the run anyway.
+          if (first && threadId) await showStored(threadId, myGen, true);
+          return false;
+        }
         if (e instanceof ApiError) {
           fail(e, myGen);
           return false;
         }
         // anything else is a dropped connection: fall through to polling
+      } finally {
+        replied();
       }
       if (myGen !== gen || ac.signal.aborted) return !first;
+      const { thread_id: threadId, input } = body;
+      if (first && threadId && input.type === "tool_result") {
+        return await settleAnswer(threadId, input.tool_call_id, input.answer, myGen, null, post.stop);
+      }
       if (!terminal) {
         const runId = get().view.runId;
         if (runId && !first) await poll(runId, myGen);
@@ -312,6 +371,46 @@ export function createAppStore(
       setView(() => viewFromDetail(detail));
     }
 
+    /**
+     * Show the thread as the server has it, and follow its run to the end, cancelling it first
+     * if the user pressed Stop. Resolves false when the thread can't be read.
+     */
+    async function showStored(threadId: string, myGen: number, stopRun: boolean): Promise<boolean> {
+      let detail: ThreadDetail;
+      try {
+        detail = await api.thread(threadId);
+      } catch (e) {
+        if (myGen === gen && e instanceof ApiError && e.status === 401) set({ user: null });
+        return false;
+      }
+      if (myGen !== gen) return true;
+      set({ view: viewFromDetail(detail), starting: false });
+      if (detail.last_run?.status === "running") {
+        if (stopRun) await get().stop();
+        await poll(detail.last_run.id, myGen);
+      }
+      if (myGen === gen) void get().refreshThreads();
+      return true;
+    }
+
+    /**
+     * An answer did not simply arrive (`why`: the error, null when the reply was empty). The
+     * server may have taken it all the same, or one from another tab, so the thread decides.
+     */
+    async function settleAnswer(threadId: string, id: string, value: unknown, myGen: number, why: unknown, stopRun: boolean): Promise<boolean> {
+      const error = why instanceof ApiError && why.status < 500 ? why : null;
+      const invalid = error?.code === "invalid_answer";
+      const conflict = error?.status === 409;
+      const read = error && !invalid && !conflict ? false : await showStored(threadId, myGen, stopRun);
+      if (myGen !== gen) return false;
+      const item = get().view.items.find((i) => i.kind === "widget" && i.id === id);
+      if (read && item?.kind === "widget" && item.answer !== undefined) return sameJson(item.answer, value);
+      const refused = error && (read || !invalid);
+      if (refused) fail(error, myGen);
+      set({ answerIssue: { id, kind: refused ? "refused" : read ? "open" : "unsure" } });
+      return false;
+    }
+
     async function openThreadImpl(id: string, quiet: boolean) {
       const myGen = ++gen;
       abort?.abort();
@@ -323,7 +422,7 @@ export function createAppStore(
           set({ busy: false });
         }
       };
-      set({ currentThreadId: id, view: emptyView(), starting: false, busy: true });
+      set({ currentThreadId: id, view: emptyView(), starting: false, busy: true, answerIssue: null });
       let detail: ThreadDetail;
       try {
         detail = await api.thread(id);
@@ -378,6 +477,7 @@ export function createAppStore(
       const back = mcpReturn;
       mcpReturn = null;
       if (!back) return;
+      const threadId = get().currentThreadId; // the one it came back to, whatever is opened next
       if (back.server === null) return set({ notice: "Couldn’t connect. Please try again." });
       let row;
       try {
@@ -389,7 +489,6 @@ export function createAppStore(
       const ok = back.ok && row.status === "connected";
       set({ notice: ok ? `${row.title} connected` : `Couldn’t connect ${row.title}` });
       if (!ok) return;
-      const threadId = get().currentThreadId;
       const open = () => {
         const { items, pending = [] } = get().view;
         return items.flatMap((i) => (i.kind === "widget" && i.widget === "connect" && i.answer === undefined && pending.includes(i.id) && i.args?.server === row.server ? [i.id] : []));
@@ -402,13 +501,13 @@ export function createAppStore(
     type Flow = (myGen: number, threadId: string | null, ac: AbortController, release: () => void) => Promise<boolean>;
 
     /** Run a start flow exclusively. A second start while one is starting or running is a refused no-op (false). */
-    async function exclusive(fn: Flow): Promise<boolean> {
+    async function exclusive(fn: Flow, keepIssue = false): Promise<boolean> {
       if (busyToken !== null || get().view.run === "running") return false;
       const token = ++runToken;
       busyToken = token;
       const ac = new AbortController();
       abort = ac;
-      set({ starting: true, busy: true });
+      set({ starting: true, busy: true, ...(keepIssue ? {} : { answerIssue: null }) });
       const release = () => {
         if (busyToken === token) {
           busyToken = null;
@@ -465,6 +564,7 @@ export function createAppStore(
       notice: null,
       starting: false,
       busy: false,
+      answerIssue: null,
 
       async init() {
         mcpReturn = takeMcpReturn() ?? mcpReturn;
@@ -506,7 +606,7 @@ export function createAppStore(
         gen++;
         busyToken = null;
         abort?.abort();
-        set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false });
+        set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null });
       },
 
       async refreshThreads() {
@@ -561,7 +661,7 @@ export function createAppStore(
         gen++;
         busyToken = null;
         abort?.abort();
-        set({ currentThreadId: null, view: emptyView(), starting: false, busy: false });
+        set({ currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null });
       },
 
       send: (text, files) =>
@@ -577,8 +677,31 @@ export function createAppStore(
           return startRunFlow({ type: "message", content: text, attachments: ids })(myGen, threadId, ac, release);
         }),
 
-      answer: (toolCallId, value) =>
-        exclusive(startRunFlow({ type: "tool_result", tool_call_id: toolCallId, answer: value })),
+      async answer(toolCallId, value) {
+        if (busyToken !== null || get().view.run === "running") {
+          // Never drop a click silently, unless it repeats the one being sent.
+          if (answering !== toolCallId) set({ answerIssue: { id: toolCallId, kind: "refused" } });
+          return false;
+        }
+        answering = toolCallId;
+        try {
+          return await exclusive(startRunFlow({ type: "tool_result", tool_call_id: toolCallId, answer: value }));
+        } finally {
+          if (answering === toolCallId) answering = null;
+        }
+      },
+
+      async checkAnswer() {
+        const issue = get().answerIssue;
+        if (issue?.kind !== "unsure") return;
+        await exclusive(async (myGen, threadId) => {
+          if (!threadId || !(await showStored(threadId, myGen, false)) || myGen !== gen) return false;
+          const item = get().view.items.find((i) => i.kind === "widget" && i.id === issue.id);
+          const answered = item?.kind === "widget" && item.answer !== undefined;
+          set({ answerIssue: answered ? null : { id: issue.id, kind: "open" } });
+          return answered;
+        }, true);
+      },
       regenerate: () => exclusive(startRunFlow({ type: "regenerate" })),
 
       async connect(server) {
@@ -597,7 +720,15 @@ export function createAppStore(
 
       async stop() {
         if (get().starting) {
-          // Still starting: abort the pending upload/POST and free the guard.
+          if (posted) {
+            // The server may be starting the run already: wait to hear which, to cancel it.
+            if (posted.stop) return;
+            const ac = abort;
+            posted.stop = true;
+            posted.giveUp = setTimeout(() => ac?.abort(), STOP_WAIT_MS);
+            return;
+          }
+          // Still uploading: nothing has started. Abort and free the guard.
           abort?.abort();
           busyToken = null;
           set({ starting: false, busy: false });

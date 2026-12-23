@@ -55,6 +55,7 @@
     /* Conversation touches (see components/activity.css, widget.css): status dots glow in their
      * own color, and widget cards fall from surface-raised into surface. */
     --lqi-dot-glow: 0 0 8px -1px currentColor;
+    --lqi-question-bg: #3a2d12; /* amber mixed into navy turns grey */
     --lqi-widget-bg: linear-gradient(180deg, var(--lq-surface-raised), var(--lq-surface));
   }
 }

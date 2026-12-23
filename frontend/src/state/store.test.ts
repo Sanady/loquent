@@ -612,7 +612,7 @@ describe("store", () => {
     expect(s.getState().busy).toBe(false);
   });
 
-  it("stop before RUN_STARTED aborts the POST, and a later send works", async () => {
+  it("stop before RUN_STARTED waits for the server, gives up after a while, and a later send works", async () => {
     const signals: AbortSignal[] = [];
     const api = fakeApi({
       startRun: vi.fn((_b: RunBody, signal?: AbortSignal) => {
@@ -629,12 +629,42 @@ describe("store", () => {
     const p = s.getState().send("a", []);
     await vi.advanceTimersByTimeAsync(0);
     await s.getState().stop();
+    expect(signals[0].aborted).toBe(false); // the server may have started the run
+    expect(s.getState().starting).toBe(true);
+    await vi.advanceTimersByTimeAsync(5000);
     expect(signals[0].aborted).toBe(true);
     expect(await p).toBe(false);
     expect(s.getState().starting).toBe(false);
     expect(s.getState().view.items).toEqual([]);
     expect(await s.getState().send("b", [])).toBe(true);
     expect(api.startRun).toHaveBeenCalledTimes(2);
+  });
+
+  it("stop before RUN_STARTED cancels the run once the server names it", async () => {
+    let open!: () => void;
+    const accepted = new Promise<void>((r) => (open = r));
+    let end!: () => void;
+    const cancelled = new Promise<void>((r) => (end = r));
+    const api = fakeApi({
+      startRun: vi.fn(() =>
+        (async function* () {
+          await accepted;
+          yield { seq: 1, event: started("r1") };
+          await cancelled;
+          yield { seq: 2, event: { type: "RUN_FINISHED", outcome: { type: "cancelled" } } as AgUiEvent };
+        })(),
+      ),
+      cancel: vi.fn(async () => (end(), { ok: true })),
+    });
+    const s = createAppStore(api);
+    const p = s.getState().send("a", []);
+    await vi.advanceTimersByTimeAsync(0);
+    await s.getState().stop();
+    await s.getState().stop(); // a second press changes nothing
+    open();
+    expect(await p).toBe(true);
+    expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r1");
+    expect(s.getState().view.run).toBe("cancelled");
   });
 
   it("a send during openThread's fetch is refused and not overwritten", async () => {

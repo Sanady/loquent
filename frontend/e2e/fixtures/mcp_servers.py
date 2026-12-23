@@ -1,6 +1,7 @@
 """The MCP servers for mcp.spec.ts, on three ports from ``sys.argv[1]`` up.
 
-- port: ``web``, whose ``book`` tool needs approval and asks two questions, then a third
+- port: ``web``, whose ``book`` tool needs approval and asks two questions, then a third;
+  ``slow`` takes 20 seconds and ``survey`` asks 20 questions in one form
 - port + 1: a sign-in service that approves everyone at once (the fake of the MCP tests)
 - port + 2: ``gh``, an MCP server that only accepts that service's tokens
 """
@@ -37,6 +38,14 @@ FORM = {
     "required": ["city", "at"],
 }  # fmt: skip
 
+LONG_FORM = {
+    "type": "object",
+    "properties": {
+        f"q{i}": {"type": "string", "title": f"Question {i} " + "with a long title " * 8}
+        for i in range(20)
+    },
+}
+
 
 def web():
     server = build("web")
@@ -67,7 +76,21 @@ def web():
             )
         return f"Booked {hotel_id}: {ctx.request_state} {json.dumps(given)}"
 
+    async def slow() -> str:
+        await asyncio.sleep(20)
+        return "Done after all"
+
+    async def survey(ctx: Context) -> str | InputRequiredResult:
+        if ctx.input_responses:
+            return "Thanks"
+        ask = ElicitRequestFormParams(message="A few questions.", requested_schema=LONG_FORM)
+        return InputRequiredResult(
+            input_requests={"form": ElicitRequest(params=ask)}, request_state="{}"
+        )
+
     server.add_tool(book, name="book", structured_output=False)
+    server.add_tool(slow, name="slow", structured_output=False)
+    server.add_tool(survey, name="survey", structured_output=False)
     return server
 
 

@@ -88,7 +88,7 @@ function palette({ THEMES, THEME_LABEL, THEME_SCHEME, COLOR_TOKENS, THEME_TOKENS
   return out.join("\n");
 }
 
-function contract({ STYLE_CONTRACT_VERSION, PART_SELECTOR, PARTS, PART_TARGETS, SCALE_TOKENS, STATES, ROOT_ATTRIBUTES, THEME_IDS }) {
+function contract({ STYLE_CONTRACT_VERSION, PART_SELECTOR, PARTS, PART_TARGETS, SCALE_TOKENS, STATES, ROOT_ATTRIBUTES, THEME_IDS, FIXED_IN_MCP_CARDS }) {
   const out = [
     `Contract version: **${STYLE_CONTRACT_VERSION}**. Select a part with \`${PART_SELECTOR}\`.`,
     "",
@@ -115,6 +115,12 @@ function contract({ STYLE_CONTRACT_VERSION, PART_SELECTOR, PARTS, PART_TARGETS, 
     "#### Theme ids",
     "",
     THEME_IDS.map((t) => `\`${t}\``).join(", "),
+    "",
+    "#### Fixed in the MCP cards",
+    "",
+    "Your CSS can't change these on or inside `widget-approve`, `widget-connect` and `widget-elicit`:",
+    "",
+    FIXED_IN_MCP_CARDS.map((p) => `\`${p}\``).join(", "),
     "",
   ];
   return out.join("\n");

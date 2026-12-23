@@ -1,6 +1,6 @@
 /** What Loquent's own cards around MCP tool calls share. Server and model text is always text. */
 import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { Shell, useAnswer } from "./common";
+import { AnswerIssueNote, Shell, useAnswer } from "./common";
 import type { CardProps } from "./registry";
 
 /**
@@ -18,8 +18,9 @@ export function useCard({ item, interactive }: CardProps) {
     ref.current?.focus({ preventScroll: true });
     setError(await fn());
   };
-  const send = (value: Record<string, unknown>) => void run(async () => ((await submit(value)) ? null : "Your answer wasn’t sent. Please try again."));
-  return { ref, disabled, error, run, send };
+  // What became of an answer is the store's to say (AnswerIssueNote).
+  const send = (value: Record<string, unknown>) => void run(async () => (await submit(value), null));
+  return { id: item.id, answered: item.answer !== undefined, ref, disabled, error, run, send };
 }
 
 /** A labelled value: `Server web`. */
@@ -45,7 +46,7 @@ export function Card({
 }) {
   const id = useId();
   return (
-    <Shell widget={widget} ref={card.ref} tabIndex={-1} role="group" aria-labelledby={`${id}-title ${id}-facts`}>
+    <Shell widget={widget} className="lq-widget lq-mcp-card" ref={card.ref} tabIndex={-1} role="group" aria-labelledby={`${id}-title ${id}-facts`}>
       {band && <p className="lq-mcp-band">{band}</p>}
       <p className="lq-widget-message lq-mcp-title" id={`${id}-title`}>
         {title}
@@ -69,6 +70,7 @@ export function Card({
           {card.error}
         </p>
       )}
+      {!card.answered && <AnswerIssueNote id={card.id} onCheck={() => card.ref.current?.focus({ preventScroll: true })} />}
     </Shell>
   );
 }
@@ -90,7 +92,7 @@ export function ScrollBox({ label, mono, children }: { label: string; mono?: boo
   useLayoutEffect(() => {
     const el = ref.current;
     if (!el) return;
-    const measure = () => setOver(el.scrollHeight > el.clientHeight + 1);
+    const measure = () => setOver(el.scrollHeight > el.clientHeight + 1 || el.scrollWidth > el.clientWidth + 1);
     measure();
     if (typeof ResizeObserver === "undefined") return;
     // The box changes with the window, its content (fonts, text size) with neither.

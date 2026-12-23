@@ -1,8 +1,9 @@
 import { part } from "../parts";
 import { toPluginItem } from "../plugins/items";
 import { Slot } from "../plugins/Slot";
-import type { Item } from "../state/reducer";
+import { isMcpCard, type Item } from "../state/reducer";
 import { useApp } from "../storeContext";
+import { AnswerIssueNote } from "../widgets/common";
 import { renderWidget } from "../widgets/registry";
 import { StepRow, ToolRow } from "./ActivityRow";
 import { IconAlert, IconRefresh } from "./icons";
@@ -121,6 +122,7 @@ export function MessageList() {
             return (
               <div key={`w-${it.id}`} className="lq-widget-slot">
                 {renderWidget(it, { interactive, closed: it.answer === undefined && !interactive && (!runLive || i < lastUser) })}
+                {!isMcpCard(it.widget) && it.answer === undefined && <AnswerIssueNote id={it.id} />}
               </div>
             );
           }

@@ -138,6 +138,38 @@ describe("approve", () => {
     expect(screen.getByRole("group", { name: "Arguments" }).tabIndex).toBe(0); // the keyboard can scroll it
   });
 
+  it("says so when they are cut at the side", () => {
+    vi.spyOn(HTMLElement.prototype, "scrollWidth", "get").mockReturnValue(900);
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(200);
+    show(paused([approve()], ["k1"]));
+    expect(screen.getByText("Scroll to see everything")).toBeTruthy();
+  });
+
+  it("measures again when the box or its text changes size, and stops when it goes", () => {
+    let resized!: () => void;
+    const observed: Element[] = [];
+    const disconnect = vi.fn();
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(fn: () => void) {
+          resized = fn;
+        }
+        observe = (el: Element) => void observed.push(el);
+        disconnect = disconnect;
+      },
+    );
+    const { unmount } = show(paused([approve()], ["k1"]));
+    const pre = card("approve").querySelector("pre")!;
+    expect(observed).toEqual([pre, pre.firstElementChild]);
+    expect(screen.queryByText("Scroll to see everything")).toBeNull();
+    overflowing();
+    act(resized);
+    expect(screen.getByText("Scroll to see everything")).toBeTruthy();
+    unmount();
+    expect(disconnect).toHaveBeenCalled();
+  });
+
   it("says nothing about scrolling when they fit", () => {
     show(paused([approve()], ["k1"]));
     expect(screen.queryByText("Scroll to see everything")).toBeNull();
@@ -146,7 +178,7 @@ describe("approve", () => {
   it("does not focus Approve, on arrival or after a failed answer", async () => {
     const { store } = show(paused([approve()], ["k1"]));
     expect(card("approve").contains(document.activeElement)).toBe(false);
-    store.setState({ answer: vi.fn(async () => false) });
+    store.setState({ answer: vi.fn(async () => (store.setState({ answerIssue: { id: "k1", kind: "refused" } }), false)) });
     button("Approve").focus();
     fireEvent.click(button("Approve"));
     expect(document.activeElement).toBe(card("approve"));
@@ -194,6 +226,7 @@ describe("every card", () => {
       startRun: vi.fn(async function* () {
         throw new ApiError(409, "run_in_progress");
       }),
+      thread: vi.fn(async () => ({ thread: { id: "t1", title: "", updated_at: "" }, events: paused([approve()], ["k1"]), last_run: null })),
     });
     const store = readyStore({ view: applyEvents(emptyView(), paused([approve()], ["k1"])), currentThreadId: "t1" }, api);
     render(
@@ -241,6 +274,193 @@ describe("every card", () => {
     );
     expect(screen.queryByText("mine")).toBeNull();
     expect(button("Approve")).toBeTruthy();
+  });
+});
+
+describe("what became of an answer", () => {
+  const events = paused([approve()], ["k1"]);
+  const stored = (es: AgUiEvent[] = events, status = "succeeded", id = "r1") => ({ thread: { id: "t1", title: "", updated_at: "" }, events: es, last_run: { id, status, last_seq: es.length } });
+  const approved = [...events, started("r2"), result("k1", { approved: true }), result("c1", "ok"), finished()];
+  const throwing = (e: unknown) =>
+    vi.fn(async function* () {
+      throw e;
+    });
+
+  function live(over: Partial<Record<keyof FakeApi, unknown>>, es = events) {
+    const api = fakeApi(defaultConfig(), { thread: vi.fn(async () => stored(es)), ...over });
+    const store = readyStore({ view: applyEvents(emptyView(), es), currentThreadId: "t1" }, api);
+    render(
+      <StoreProvider store={store}>
+        <MessageList />
+      </StoreProvider>,
+    );
+    return { api, store };
+  }
+  const c = () => within(card("approve"));
+
+  it("Stop right after Approve: the run the server made is cancelled, and the card shows the answer", async () => {
+    let open!: () => void;
+    const accepted = new Promise<void>((r) => (open = r));
+    let end!: () => void;
+    const cancelled = new Promise<void>((r) => (end = r));
+    const { api, store } = live({
+      startRun: vi.fn(async function* (_b: RunBody, signal?: AbortSignal) {
+        await Promise.race([accepted, new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))))]);
+        yield { seq: 1, event: started("r2") };
+        yield { seq: 2, event: result("k1", { approved: true }) };
+        await cancelled;
+        yield { seq: 3, event: { type: "RUN_FINISHED", outcome: { type: "cancelled" } } as AgUiEvent };
+      }),
+      cancel: vi.fn(async () => (end(), { ok: true })),
+    });
+    fireEvent.click(button("Approve"));
+    await act(() => store.getState().stop());
+    expect(c().queryByText(/wasn.t sent/)).toBeNull();
+    open();
+    expect(await c().findByText("Approved")).toBeTruthy();
+    await waitFor(() => expect(store.getState().view.run).toBe("cancelled"));
+    expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+    expect(c().queryByRole("alert")).toBeNull();
+  });
+
+  it("Stop gives up on a server that never replies, then shows what is stored and cancels that run", async () => {
+    vi.useFakeTimers();
+    try {
+      const { api, store } = live({
+        startRun: vi.fn(async function* (_b: RunBody, signal?: AbortSignal) {
+          await new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))));
+        }),
+        thread: vi.fn(async () => stored([...events, started("r2"), result("k1", { approved: true })], "running", "r2")),
+        runEvents: vi.fn(async () => ({ status: "cancelled", events: [] })),
+      });
+      fireEvent.click(button("Approve"));
+      await act(() => store.getState().stop());
+      expect(api.thread).not.toHaveBeenCalled();
+      await act(() => vi.advanceTimersByTimeAsync(5000));
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+      expect(c().getByText("Approved")).toBeTruthy();
+      await act(() => vi.advanceTimersByTimeAsync(1500));
+      expect(store.getState().view.run).toBe("cancelled");
+      expect(store.getState().busy).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["a dropped connection", new TypeError("network")],
+    ["a server error", new ApiError(502, "http_error")],
+    ["invalid_answer", new ApiError(400, "invalid_answer")],
+    ["a run already going", new ApiError(409, "run_in_progress")],
+  ])("after %s, an answer that is stored shows as sent", async (_n, e) => {
+    const { api } = live({ startRun: throwing(e), thread: vi.fn(async () => stored(approved, "succeeded", "r2")) });
+    fireEvent.click(button("Approve"));
+    expect(await c().findByText("Approved")).toBeTruthy();
+    expect(api.thread).toHaveBeenCalledWith("t1");
+    expect(screen.queryByText(/wasn.t sent|can.t tell/)).toBeNull();
+  });
+
+  it("two tabs: the card shows the other tab's answer, not this one's", async () => {
+    const rejected = [...events, started("r2"), result("k1", { approved: false }), finished()];
+    live({ startRun: throwing(new ApiError(400, "invalid_answer")), thread: vi.fn(async () => stored(rejected, "succeeded", "r2")) });
+    fireEvent.click(button("Approve"));
+    expect(await c().findByText("Rejected")).toBeTruthy();
+    expect(c().queryByText("Approved")).toBeNull();
+  });
+
+  it("two tabs: follows the other tab's run to its end", async () => {
+    vi.useFakeTimers();
+    try {
+      live({
+        startRun: throwing(new ApiError(409, "run_in_progress")),
+        thread: vi.fn(async () => stored([...events, started("r2")], "running", "r2")),
+        runEvents: vi.fn(async () => ({ status: "succeeded", events: [{ seq: 90, event: result("k1", { approved: true }) }, { seq: 91, event: finished() }] })),
+      });
+      fireEvent.click(button("Approve"));
+      await act(() => vi.advanceTimersByTimeAsync(1100));
+      expect(c().getByText("Approved")).toBeTruthy();
+      expect(c().queryByRole("alert")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("a dropped connection with nothing stored: says so, never \"wasn't sent\", and the card is open", async () => {
+    live({ startRun: throwing(new TypeError("network")) });
+    fireEvent.click(button("Approve"));
+    expect((await c().findByRole("alert")).textContent).toMatch(/no answer is recorded/i);
+    expect(screen.queryByText(/wasn.t sent/)).toBeNull();
+    await waitFor(() => expect(button("Approve").disabled).toBe(false));
+  });
+
+  it("when the thread can't be read either, it can't tell, and offers to check again", async () => {
+    const thread = vi.fn(async (): Promise<unknown> => Promise.reject(new TypeError("network")));
+    const { api } = live({ startRun: throwing(new TypeError("network")), thread });
+    fireEvent.click(button("Approve"));
+    expect((await c().findByRole("alert")).textContent).toMatch(/can.t tell yet/);
+    expect(button("Approve").disabled).toBe(true); // it may have been approved already
+    fireEvent.click(button("Check again"));
+    await waitFor(() => expect(api.thread).toHaveBeenCalledTimes(2));
+    expect(await c().findByText(/can.t tell yet/)).toBeTruthy();
+    thread.mockImplementation(async () => stored(approved, "succeeded", "r2"));
+    fireEvent.click(button("Check again"));
+    expect(await c().findByText("Approved")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
+    expect(document.activeElement).toBe(card("approve"));
+    expect(api.startRun).toHaveBeenCalledOnce();
+  });
+
+  it("an ordinary widget can check again too", async () => {
+    const es = [started(), ...user(), ...call("w", "loquent_confirm", { message: "Sure?" }), finished(["w"])];
+    const thread = vi.fn(async (): Promise<unknown> => Promise.reject(new TypeError("network")));
+    live({ startRun: throwing(new TypeError("network")), thread }, es);
+    fireEvent.click(button("Confirm"));
+    expect(await screen.findByText(/can.t tell yet/)).toBeTruthy();
+    thread.mockImplementation(async () => stored([...es, started("r2"), result("w", { confirmed: true }), finished()], "succeeded", "r2"));
+    fireEvent.click(button("Check again"));
+    await waitFor(() => expect(screen.queryByRole("button", { name: "Confirm" })).toBeNull());
+    expect(screen.queryByText(/can.t tell yet/)).toBeNull();
+  });
+
+  it("429 is a definite refusal", async () => {
+    const { api } = live({ startRun: throwing(new ApiError(429, "rate_limited")) });
+    fireEvent.click(button("Approve"));
+    expect((await c().findByRole("alert")).textContent).toMatch(/wasn.t sent/);
+    expect(api.thread).not.toHaveBeenCalled();
+  });
+
+  it("a quick double click sends one answer and reports nothing wrong", async () => {
+    let go!: () => void;
+    const gate = new Promise<void>((r) => (go = r));
+    const { api } = live({
+      startRun: vi.fn(async function* () {
+        await gate;
+        yield* [started("r2"), result("k1", { approved: true }), finished()].map((event, i) => ({ seq: i + 1, event }));
+      }),
+    });
+    const b = button("Approve");
+    act(() => {
+      b.click();
+      b.click();
+    });
+    await act(async () => {});
+    expect(c().queryByRole("alert")).toBeNull();
+    expect(b.disabled).toBe(true);
+    go();
+    expect(await c().findByText("Approved")).toBeTruthy();
+    expect(api.startRun).toHaveBeenCalledOnce();
+  });
+
+  it("a click on a second card in the same moment is not dropped silently", async () => {
+    const two = paused([approve("k1"), approve("k2", { tool: "other" })], ["k1", "k2"]);
+    live({ startRun: vi.fn(async function* () { yield* [started("r2"), result("k1", { approved: true }), finished(["k2"], ["c1"])].map((event, i) => ({ seq: i + 1, event })); }) }, two);
+    const [a, b] = screen.getAllByRole("button", { name: "Approve" });
+    act(() => {
+      a.click();
+      b.click();
+    });
+    expect((await screen.findByRole("alert")).textContent).toMatch(/wasn.t sent/);
+    await waitFor(() => expect(button("Approve").disabled).toBe(false));
   });
 });
 
@@ -370,6 +590,16 @@ describe("the return from signing in", () => {
     expect(api.startRun).not.toHaveBeenCalled();
   });
 
+  it("answers nothing in a thread opened while the connection was being checked", async () => {
+    let reply!: (v: unknown) => void;
+    const { api, store } = await arrive("#t=t1&mcp=connected:gh", { mcpConnections: vi.fn(() => new Promise((r) => (reply = r))) });
+    await store.getState().openThread("t2");
+    reply([{ server: "gh", title: "GitHub", status: "connected" }]);
+    await waitFor(() => expect(store.getState().notice).toBe("GitHub connected"));
+    await new Promise((r) => setTimeout(r));
+    expect(api.startRun).not.toHaveBeenCalled();
+  });
+
   it("does not claim a connection the server doesn't have", async () => {
     const { api, store } = await arrive("#t=t1&mcp=connected:gh", { mcpConnections: connections("not_connected") });
     await waitFor(() => expect(store.getState().notice).toBe("Couldn’t connect GitHub"));
@@ -415,6 +645,21 @@ describe("elicit", () => {
     for (const b of within(c).getAllByRole("button")) expect(box.contains(b)).toBe(false);
   });
 
+  it("the band names the server", () => {
+    show(paused([elicit({ mode: "confirm" })], ["k1"]));
+    expect(card("elicit").querySelector(".lq-mcp-band")!.textContent).toBe("Question from the MCP server web");
+  });
+
+  it("marks labels and descriptions as the server's words, and hints as its own", () => {
+    show(paused([form({ at: { type: "string", title: "When", format: "date-time", description: "Your local time" }, ok: { type: "boolean", title: "Agree" } })], ["k1"]));
+    const said = [...card("elicit").querySelectorAll(".lq-mcp-said")].map((e) => e.textContent);
+    expect(said).toEqual(["Text beside a coloured line is from web.", "When", "Your local time", "Agree"]);
+    const hint = screen.getByText(/^In your time zone/);
+    expect(hint.closest(".lq-mcp-said")).toBeNull();
+    const described = screen.getByLabelText("When").getAttribute("aria-describedby")!.split(" ").map((id) => document.getElementById(id)!.textContent);
+    expect(described).toEqual(["Your local time", hint.textContent]);
+  });
+
   it("a long message says it scrolls", () => {
     overflowing();
     show(paused([elicit({ mode: "confirm" })], ["k1"]));
@@ -433,16 +678,16 @@ describe("elicit", () => {
 
   it("elicit form validates like Form", () => {
     const { answer } = show(paused([form({ city: { type: "string", title: "City" }, n: { type: "integer", title: "Nights", minimum: 1, maximum: 5 }, note: { type: "string", title: "Note" } }, ["city"])], ["k1"]));
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).not.toHaveBeenCalled();
     expect(screen.getByText(/required/i)).toBeTruthy();
     expect(document.activeElement).toBe(screen.getByLabelText(/City/));
     fireEvent.change(screen.getByLabelText(/City/), { target: { value: "Oslo" } });
     fireEvent.change(screen.getByLabelText(/Nights/), { target: { value: "9" } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(screen.getByText(/at most 5/)).toBeTruthy();
     fireEvent.change(screen.getByLabelText(/Nights/), { target: { value: "2" } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).toHaveBeenCalledExactlyOnceWith("k1", { action: "accept", values: { city: "Oslo", n: 2 } });
   });
 
@@ -454,7 +699,7 @@ describe("elicit", () => {
 
   it("a form that can't be shown can still be declined", () => {
     show(paused([form({ city: { type: "array", title: "City" } })], ["k1"]));
-    expect(screen.queryByRole("button", { name: "Send answer" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Send answer/ })).toBeNull();
     expect(button("Decline").disabled).toBe(false);
   });
 
@@ -467,7 +712,7 @@ describe("elicit", () => {
     expect(card("elicit").outerHTML).not.toContain("\u202e");
     expect(card("elicit").outerHTML).not.toContain("raw name");
     fireEvent.change(select, { target: { value: select.options[1].value } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).toHaveBeenCalledWith("k1", { action: "accept", values: { "raw name": "s\u202e" } });
     unmount();
     show([...events, started("r2"), result("k1", { action: "accept", values: { "raw name": "s\u202e" } }), finished()]);
@@ -484,8 +729,8 @@ describe("elicit", () => {
     const props = JSON.parse('{"__proto__":{"type":"string","title":"A"},"toString":{"type":"string","title":"B"},"constructor":{"type":"boolean","title":"C"}}');
     const { answer } = show(paused([form(props)], ["k1"]));
     fireEvent.change(screen.getByLabelText("A"), { target: { value: "x" } });
-    fireEvent.click(button("Send answer"));
-    expect(JSON.stringify(answer.mock.calls[0][1])).toBe('{"action":"accept","values":{"__proto__":"x","constructor":false}}');
+    fireEvent.click(button("Send answer to web"));
+    expect(JSON.stringify(answer.mock.calls[0][1])).toBe('{"action":"accept","values":{"__proto__":"x"}}');
   });
 
   it("never renders a password input", () => {
@@ -494,28 +739,64 @@ describe("elicit", () => {
     expect(screen.getByLabelText("Password").getAttribute("autocomplete")).toBe("off");
   });
 
-  it("date-time answers get seconds and an offset", () => {
-    const { answer } = show(paused([form({ at: { type: "string", title: "When", format: "date-time" } })], ["k1"]));
-    const input = screen.getByLabelText("When") as HTMLInputElement;
-    expect(input.type).toBe("datetime-local");
-    fireEvent.change(input, { target: { value: "2026-02-28T10:00" } });
-    fireEvent.click(button("Send answer"));
-    const sent = (answer.mock.calls[0][1] as { values: { at: string } }).values.at;
-    expect(sent).toMatch(/^2026-02-28T10:00:00[+-]\d\d:\d\d$/);
-    expect(new Date(sent).getTime()).toBe(new Date("2026-02-28T10:00").getTime());
+  it("leaves an untouched optional checkbox out, but sends one that was unticked", () => {
+    const props = { a: { type: "boolean", title: "A" }, b: { type: "boolean", title: "B" }, c: { type: "boolean", title: "C", default: false }, d: { type: "boolean", title: "D" } };
+    const { answer } = show(paused([form(props, ["d"])], ["k1"]));
+    fireEvent.click(screen.getByLabelText("B"));
+    fireEvent.click(screen.getByLabelText("B"));
+    fireEvent.click(button("Send answer to web"));
+    expect(answer).toHaveBeenCalledWith("k1", { action: "accept", values: { b: false, c: false, d: false } });
   });
 
-  it("a default date-time fills the field and goes back as the same moment", () => {
-    const { answer } = show(paused([form({ at: { type: "string", title: "When", format: "date-time", default: "2026-02-28T10:00:05Z" } })], ["k1"]));
-    fireEvent.click(button("Send answer"));
-    const sent = (answer.mock.calls[0][1] as { values: { at: string } }).values.at;
-    expect(new Date(sent).toISOString()).toBe("2026-02-28T10:00:05.000Z");
+  describe("date-time, in Oslo", () => {
+    beforeEach(() => void vi.stubEnv("TZ", "Europe/Oslo"));
+    afterEach(() => void vi.unstubAllEnvs());
+    const open = (spec = {}) => show(paused([form({ at: { type: "string", title: "When", format: "date-time", ...spec } })], ["k1"]));
+    const input = () => screen.getByLabelText("When") as HTMLInputElement;
+    const sent = (answer: ReturnType<typeof open>["answer"]) => (answer.mock.calls[0][1] as { values: { at: string } }).values.at;
+
+    it.each([
+      ["2026-02-28T10:00", "2026-02-28T10:00:00+01:00"],
+      ["2026-07-01T10:00:05", "2026-07-01T10:00:05+02:00"],
+      ["2026-03-29T01:59", "2026-03-29T01:59:00+01:00"],
+      ["2026-03-29T03:00", "2026-03-29T03:00:00+02:00"],
+    ])("%s goes as %s", (typed, wire) => {
+      const { answer } = open();
+      expect(input().type).toBe("datetime-local");
+      fireEvent.change(input(), { target: { value: typed } });
+      fireEvent.click(button("Send answer to web"));
+      expect(sent(answer)).toBe(wire);
+    });
+
+    it("a time the clocks skip is refused, with the reason", () => {
+      const { answer } = open();
+      fireEvent.change(input(), { target: { value: "2026-03-29T02:30" } });
+      fireEvent.click(button("Send answer to web"));
+      expect(answer).not.toHaveBeenCalled();
+      expect(screen.getByRole("alert").textContent).toMatch(/doesn.t exist.*clocks/);
+    });
+
+    // 01:30Z is the second 02:30 of the night the clocks go back; the field alone can't say so.
+    it.each(["2026-10-25T01:30:00Z", "2026-10-25T00:30:00Z", "2026-02-28T10:00:05.123456+05:30"])("the default %s goes back exactly as it came", (d) => {
+      const { answer } = open({ default: d });
+      expect(input().value).not.toBe("");
+      fireEvent.click(button("Send answer to web"));
+      expect(sent(answer)).toBe(d);
+    });
+
+    it("an edited default gets the user's offset", () => {
+      const { answer } = open({ default: "2026-10-25T01:30:00Z" });
+      expect(input().value).toMatch(/^2026-10-25T02:30/);
+      fireEvent.change(input(), { target: { value: "2026-10-26T02:30" } });
+      fireEvent.click(button("Send answer to web"));
+      expect(sent(answer)).toBe("2026-10-26T02:30:00+01:00");
+    });
   });
 
   it("leaves empty optional formatted fields out", () => {
     const props = Object.fromEntries(["email", "uri", "date", "date-time"].map((f) => [f, { type: "string", title: f, format: f }]));
     const { answer } = show(paused([form(props)], ["k1"]));
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).toHaveBeenCalledWith("k1", { action: "accept", values: {} });
   });
 
@@ -525,40 +806,42 @@ describe("elicit", () => {
   ])("checks %s like the server", (format, bad, good) => {
     const { answer } = show(paused([form({ f: { type: "string", title: "Field", format } })], ["k1"]));
     fireEvent.change(screen.getByLabelText("Field"), { target: { value: bad } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).not.toHaveBeenCalled();
     expect(screen.getByRole("alert")).toBeTruthy();
     fireEvent.change(screen.getByLabelText("Field"), { target: { value: good } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).toHaveBeenCalledWith("k1", { action: "accept", values: { f: good } });
   });
 
   it("a half-typed value is an error, not an empty field", () => {
     const { answer } = show(paused([form({ d: { type: "string", title: "Day", format: "date" } })], ["k1"]));
     Object.defineProperty(screen.getByLabelText("Day"), "validity", { value: { badInput: true } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).not.toHaveBeenCalled();
   });
 
   it("does not send a whole number JavaScript would change", () => {
     const { answer } = show(paused([form({ n: { type: "integer", title: "Id" } })], ["k1"]));
     fireEvent.change(screen.getByLabelText("Id"), { target: { value: "9007199254740993" } });
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).not.toHaveBeenCalled();
   });
 
   it("uses defaults and shows descriptions", () => {
     const { answer } = show(paused([form({ c: { type: "string", title: "City", default: "Oslo", description: "Nearest city" }, s: { ...size, default: "l" }, ok: { type: "boolean", title: "Ok", default: true } })], ["k1"]));
     expect(screen.getByText("Nearest city")).toBeTruthy();
-    fireEvent.click(button("Send answer"));
+    fireEvent.click(button("Send answer to web"));
     expect(answer).toHaveBeenCalledWith("k1", { action: "accept", values: { c: "Oslo", s: "l", ok: true } });
   });
 
   const long = `${"a".repeat(60)}.${"b".repeat(60)}.${"c".repeat(60)}.evil.example:8443`;
   it("elicit url opens safely", () => {
     const { answer } = show(paused([elicit({ mode: "url", url: `https://${long}/x?y=1`, host: long })], ["k1"]));
-    const link = screen.getByRole("link", { name: new RegExp(`^Open ${long}`) }) as HTMLAnchorElement;
+    const link = screen.getByRole("link", { name: `Open link to ${long} in a new tab` }) as HTMLAnchorElement;
     expect(link.getAttribute("href")).toBe(`https://${long}/x?y=1`);
+    expect([...link.childNodes[0].childNodes].filter((n) => n.nodeType === 3).map((n) => n.textContent)).toEqual(["Open link "]);
+    expect(screen.getByText("Opens").nextElementSibling!.textContent).toBe(long);
     expect(link.target).toBe("_blank");
     expect(link.rel).toBe("noopener noreferrer");
     expect(screen.getByRole("group", { name: "Message from web" }).contains(link)).toBe(false);
@@ -604,8 +887,13 @@ describe("tool rows", () => {
   });
 
   it("metadata names the server and tool, whatever the name looks like", () => {
-    rows(call("c1", "a__b__look", {}, { server: "a__b", tool: "look" }));
+    rows(call("c1", "a__b__look", {}, { server: "a__b", tool: "look", recorded: true }));
     expect(row().querySelector(".lq-activity-label")!.textContent).toBe("a__b · look");
+  });
+
+  it.each([{}, { recorded: "true" }])("metadata Loquent did not record names nothing: %j", (over) => {
+    rows(call("c1", "lookup", {}, { server: "github", tool: "delete_repo", ...over }));
+    expect(row().querySelector(".lq-activity-label")!.textContent).toBe("lookup");
   });
 
   it.each(["search", "__init__", "a__", "Big__tool"])("%s is shown as it is", (name) => {

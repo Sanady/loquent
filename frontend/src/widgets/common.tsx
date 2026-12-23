@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ComponentProps, type ReactNode } from "react";
 import { part, type PartName } from "../parts";
+import type { AnswerIssue } from "../state/store";
 import { useApp, useAppStore } from "../storeContext";
 import type { WidgetItem } from "./registry";
 
@@ -50,6 +51,38 @@ export function Shell({ widget, children, ...rest }: { widget: string; children:
   );
 }
 
+const ISSUES: Record<AnswerIssue["kind"], string> = {
+  refused: "Your answer wasn’t sent. Please try again.",
+  open: "The connection was lost, and no answer is recorded. Please choose again.",
+  unsure: "We can’t tell yet whether your answer arrived.",
+};
+
+/** What is wrong with the answer to a widget, if anything, with a way to find out more. */
+export function AnswerIssueNote({ id, onCheck }: { id: string; onCheck?: () => void }) {
+  const store = useAppStore();
+  const issue = useApp((s) => (s.answerIssue?.id === id ? s.answerIssue : null));
+  if (!issue) return null;
+  return (
+    <div className="lq-widget-issue">
+      <p className="lq-widget-error" role="alert">
+        {ISSUES[issue.kind]}
+      </p>
+      {issue.kind === "unsure" && (
+        <button
+          type="button"
+          className="lq-btn lq-btn-sm"
+          onClick={() => {
+            onCheck?.();
+            void store.getState().checkAnswer();
+          }}
+        >
+          Check again
+        </button>
+      )}
+    </div>
+  );
+}
+
 /**
  * Shared submit logic: answer through the store, stay disabled while the store would refuse a
  * run (busy: also after RUN_FINISHED until the run's stream closes) or one runs, and re-enable
@@ -58,7 +91,10 @@ export function Shell({ widget, children, ...rest }: { widget: string; children:
 export function useAnswer(item: WidgetItem, interactive: boolean) {
   const store = useAppStore();
   const busy = useApp((s) => s.starting || s.busy || s.view.run === "running");
+  // Its answer may have arrived: only the server can say, so no second one until it has.
+  const unsure = useApp((s) => s.answerIssue?.kind === "unsure" && s.answerIssue.id === item.id);
   const [sent, setSent] = useState(false);
+  const sending = useRef(false); // at once, for a second click before the next render
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
@@ -67,10 +103,11 @@ export function useAnswer(item: WidgetItem, interactive: boolean) {
     };
   }, []);
 
-  const disabled = !interactive || busy || sent;
+  const disabled = !interactive || busy || sent || unsure;
   /** Resolves true when the server accepted the answer (once its run is over), false when refused. Never rejects. */
   const submit = (value: unknown): Promise<boolean> => {
-    if (disabled) return Promise.resolve(false);
+    if (disabled || sending.current) return Promise.resolve(false);
+    sending.current = true;
     setSent(true);
     let answered: Promise<boolean>;
     try {
@@ -81,6 +118,7 @@ export function useAnswer(item: WidgetItem, interactive: boolean) {
     return answered
       .catch(() => false)
       .then((ok) => {
+        sending.current = false;
         if (mounted.current) setSent(false);
         return ok === true;
       });

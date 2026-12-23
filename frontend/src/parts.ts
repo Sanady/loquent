@@ -110,6 +110,54 @@ export const STATES = [
 
 export type StateValue = "streaming" | "running" | "done" | "error" | "stopped";
 
+/**
+ * CSS properties that are fixed on and inside Loquent's MCP cards (`widget-approve`,
+ * `widget-connect`, `widget-elicit`): styles/components/mcp.css sets them !important in its
+ * layer, so other CSS, !important or not, can't hide what the user is asked or by whom.
+ * Restyle the cards with tokens, and with every property that is not listed.
+ */
+export const FIXED_IN_MCP_CARDS: readonly string[] = [
+  "-webkit-line-clamp",
+  "-webkit-text-fill-color",
+  "background",
+  "box-sizing",
+  "clip-path",
+  "color",
+  "content-visibility",
+  "display",
+  "filter",
+  "flex-wrap",
+  "float",
+  "font-size",
+  "grid-template-columns",
+  "height",
+  "letter-spacing",
+  "line-height",
+  "mask",
+  "max-height",
+  "max-width",
+  "min-width",
+  "opacity",
+  "overflow",
+  "overflow-wrap",
+  "pointer-events",
+  "position",
+  "rotate",
+  "scale",
+  "text-indent",
+  "text-overflow",
+  "text-transform",
+  "top",
+  "transform",
+  "translate",
+  "visibility",
+  "white-space",
+  "width",
+  "word-break",
+  "z-index",
+  "zoom",
+];
+
 /** The theme ids `data-lq-theme` takes (and `default_theme` / `themes` in the config). */
 export const THEME_IDS = THEMES;
 

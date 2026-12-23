@@ -149,6 +149,35 @@
     margin: 0;
     accent-color: var(--lq-accent);
   }
+  /* Drawn here: in dark themes the browser fills an empty checkbox grey, as if disabled. */
+  .lq-widget-option input[type="checkbox"],
+  .lq-widget-field.is-check input {
+    appearance: none;
+    display: grid;
+    place-content: center;
+    border: 1px solid var(--lq-border-strong);
+    border-radius: calc(var(--lq-radius-sm) / 2);
+    background: var(--lq-surface);
+  }
+  .lq-widget-option input[type="checkbox"]:checked,
+  .lq-widget-field.is-check input:checked {
+    border-color: var(--lq-accent);
+    background: var(--lq-accent);
+  }
+  .lq-widget-option input[type="checkbox"]:checked::before,
+  .lq-widget-field.is-check input:checked::before {
+    content: "";
+    width: 10px;
+    height: 10px;
+    background: var(--lq-accent-text);
+    clip-path: polygon(14% 47%, 4% 58%, 38% 90%, 97% 24%, 86% 13%, 37% 68%);
+  }
+  @media (forced-colors: active) {
+    .lq-widget-option input[type="checkbox"],
+    .lq-widget-field.is-check input {
+      appearance: auto;
+    }
+  }
 
   .lq-widget-field input:not([type="checkbox"]),
   .lq-widget-field select {
@@ -183,6 +212,18 @@
   .lq-widget-error {
     color: var(--lq-danger);
     font-size: var(--lq-text-xs);
+  }
+
+  /* What became of an answer that did not simply arrive. */
+  .lq-widget-issue {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--lq-space-2) var(--lq-space-3);
+    margin-top: var(--lq-space-3);
+  }
+  .lq-widget-issue > p {
+    margin: 0;
   }
 
   /* ---------- answered ---------- */
@@ -220,7 +261,8 @@
 
   .lq-widget-values {
     display: grid;
-    grid-template-columns: max-content 1fr;
+    /* A long label wraps: it must never push the value out. */
+    grid-template-columns: fit-content(40%) minmax(0, 1fr);
     gap: var(--lq-space-1) var(--lq-space-4);
     margin: 0;
   }
@@ -228,6 +270,7 @@
     display: contents;
   }
   .lq-widget-values dt {
+    overflow-wrap: anywhere;
     color: var(--lq-text-muted);
   }
   .lq-widget-values dd {

@@ -25,6 +25,8 @@ export interface Field {
   low?: number;
   high?: number;
   initial?: string | boolean;
+  /** The default behind `initial`, when the input can't show all of it. */
+  exact?: string;
 }
 
 const INPUT_TYPE: Record<Format, string> = { email: "email", uri: "url", date: "date", "date-time": "datetime-local" };
@@ -77,9 +79,12 @@ function mcpDetails(p: Record<string, unknown>, f: Field): Partial<Field> {
   if (typeof low === "number") out.low = low;
   if (typeof high === "number") out.high = high;
   const d = p.default;
-  if (f.kind === "boolean") out.initial = d === true;
+  if (f.kind === "boolean") out.initial = typeof d === "boolean" ? d : undefined;
   else if (f.kind === "enum") out.initial = f.options.find((o) => o.value === d)?.id;
-  else if (out.format === "date-time") out.initial = typeof d === "string" ? toLocal(d) : undefined;
+  else if (out.format === "date-time") {
+    out.initial = typeof d === "string" ? toLocal(d) : undefined;
+    if (out.initial !== undefined) out.exact = d as string;
+  }
   else if (typeof d === "string" || typeof d === "number") out.initial = String(d);
   return out;
 }
@@ -99,11 +104,15 @@ function toLocal(rfc3339: string): string | undefined {
   return Number.isNaN(d.getTime()) ? undefined : local(d);
 }
 
-/** A datetime-local value as RFC 3339, with seconds and the user's offset at that moment. */
-function withOffset(value: string): string | null {
+/**
+ * A datetime-local value as RFC 3339, with seconds and the user's offset at that moment. Null
+ * when it is no date, false when the clocks skip that time.
+ */
+function withOffset(value: string): string | null | false {
   if (!/^\d{4}-\d\d-\d\dT\d\d:\d\d/.test(value)) return null;
   const d = new Date(value);
   if (Number.isNaN(d.getTime())) return null;
+  if (local(d).slice(0, 16) !== value.slice(0, 16)) return false;
   const off = -d.getTimezoneOffset();
   if (!Number.isInteger(off)) return d.toISOString(); // local mean time, long ago
   const abs = Math.abs(off);
@@ -115,7 +124,7 @@ function withOffset(value: string): string | null {
 type Checked = { error?: string; omit?: boolean; value?: Value };
 
 function check(f: Field, d: string | boolean | undefined): Checked {
-  if (f.kind === "boolean") return { value: d === true };
+  if (f.kind === "boolean") return f.mcp && d === undefined && !f.required ? { omit: true } : { value: d === true };
   const raw = typeof d === "string" ? d : "";
   if (raw === "" || (f.kind !== "string" && raw.trim() === "")) return f.required ? { error: "This field is required." } : { omit: true };
   if (f.kind === "enum") {
@@ -145,11 +154,19 @@ function parses(uri: string): boolean {
 }
 
 function checkText(f: Field, raw: string): Checked {
-  let value: string | null = raw;
+  // An untouched default goes back as it came: the input shows neither its offset nor, on the
+  // night the clocks go back, which of the two same times it is.
+  if (f.exact !== undefined && raw === f.initial) return { value: f.exact };
+  let value = raw;
   if (f.format === "email" && (raw.length > 254 || !EMAIL.test(raw))) return { error: "Enter an email address, such as name@example.com." };
   if (f.format === "uri" && !(URI.test(raw) && parses(raw))) return { error: "Enter a full address, such as https://example.com." };
   if (f.format === "date" && !/^\d{4}-\d\d-\d\d$/.test(raw)) return { error: "Enter a valid date." };
-  if (f.format === "date-time" && (value = withOffset(raw)) === null) return { error: "Enter a valid date and time." };
+  if (f.format === "date-time") {
+    const at = withOffset(raw);
+    if (at === null) return { error: "Enter a valid date and time." };
+    if (at === false) return { error: "This time doesn’t exist: the clocks go forward past it. Choose another." };
+    value = at;
+  }
   const size = [...value].length; // characters, as the server counts them
   if (f.low !== undefined && size < f.low) return { error: `Enter at least ${f.low} characters.` };
   if (f.high !== undefined && size > f.high) return { error: `Enter at most ${f.high} characters.` };
@@ -220,7 +237,6 @@ export function FieldInputs({ fields, draft, errors, idOf, set }: Omit<ReturnTyp
     const id = idOf(f);
     const err = errors.get(f.key);
     const hint = f.format === "date-time" ? `In your time zone, ${Intl.DateTimeFormat().resolvedOptions().timeZone}.` : "";
-    const about = [f.description, hint].filter(Boolean).join(" ");
     const value = draft.get(f.key);
     const text = typeof value === "string" ? value : "";
     const common = {
@@ -229,11 +245,11 @@ export function FieldInputs({ fields, draft, errors, idOf, set }: Omit<ReturnTyp
       required: f.required,
       autoComplete: f.mcp ? "off" : undefined, // a server must not be handed what the browser remembers
       "aria-invalid": err ? true : undefined,
-      "aria-describedby": [about && `${id}-about`, err && `${id}-err`].filter(Boolean).join(" ") || undefined,
+      "aria-describedby": [f.description && `${id}-about`, hint && `${id}-hint`, err && `${id}-err`].filter(Boolean).join(" ") || undefined,
     };
     const labelText = (
       <>
-        {f.label}
+        {f.mcp ? <bdi>{f.label}</bdi> : f.label}
         {f.required && (
           <span className="lq-widget-req" aria-hidden="true">
             {" "}
@@ -242,16 +258,26 @@ export function FieldInputs({ fields, draft, errors, idOf, set }: Omit<ReturnTyp
         )}
       </>
     );
+    // The server's words, set apart from Loquent's own hints and errors.
+    const said = f.mcp ? "lq-mcp-said" : undefined;
+    const description = f.description && (
+      <p id={`${id}-about`} className="lq-widget-hint lq-mcp-said">
+        <bdi>{f.description}</bdi>
+      </p>
+    );
     return (
       <div key={f.key} className={f.kind === "boolean" ? "lq-widget-field is-check" : "lq-widget-field"}>
         {f.kind === "boolean" ? (
           <label htmlFor={id}>
             <input {...common} type="checkbox" checked={value === true} onChange={(e) => set(f.key, e.target.checked)} />
-            <span>{labelText}</span>
+            <span className={said}>{labelText}</span>
           </label>
         ) : (
           <>
-            <label htmlFor={id}>{labelText}</label>
+            <label htmlFor={id} className={said}>
+              {labelText}
+            </label>
+            {description}
             {f.kind === "enum" ? (
               <select {...common} value={text} onChange={(e) => set(f.key, e.target.value)}>
                 <option value="">Select…</option>
@@ -272,9 +298,10 @@ export function FieldInputs({ fields, draft, errors, idOf, set }: Omit<ReturnTyp
             )}
           </>
         )}
-        {about && (
-          <p id={`${id}-about`} className="lq-widget-hint">
-            {about}
+        {f.kind === "boolean" && description}
+        {hint && (
+          <p id={`${id}-hint`} className="lq-widget-hint">
+            {hint}
           </p>
         )}
         {err && (

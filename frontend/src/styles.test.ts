@@ -1,4 +1,5 @@
 import { describe, expect, it } from "vitest";
+import { FIXED_IN_MCP_CARDS } from "./parts";
 import mainSrc from "./main.tsx?raw";
 import mathSrc from "./components/richText/math.ts?raw";
 
@@ -59,7 +60,7 @@ const SHADOW_PX_ALLOWLIST = ["0 0 0 3px var(--lq-accent-soft)"];
 
 /** `property: value` pairs in a CSS text (comments stripped). */
 function declarations(css: string): [string, string][] {
-  return [...stripComments(css).matchAll(/(?:^|[;{\s])([a-z-]+)\s*:\s*([^;{}]+);/g)].map((m) => [m[1], m[2].trim()]);
+  return [...stripComments(css).matchAll(/(?:^|[;{\s])([a-z-]+)\s*:\s*([^;{}]+);/g)].map((m) => [m[1], m[2].replace(/!important$/, "").trim()]);
 }
 
 describe("component css", () => {
@@ -79,7 +80,7 @@ describe("component css", () => {
       const css = withoutVarFallbacks(stripComments(raw));
       expect(css, `${name}: hex color`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
       expect(css, `${name}: color function`).not.toMatch(/\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/);
-      expect(css, `${name}: !important`).not.toMatch(/!\s*important/);
+      if (name !== "mcp.css") expect(css, `${name}: !important`).not.toMatch(/!\s*important/);
       for (const [prop, value] of declarations(css)) {
         // Named colors as values (property names like white-space are not values).
         if (!prop.startsWith("--")) {
@@ -102,6 +103,18 @@ describe("component css", () => {
         }
       }
     }
+  });
+
+  it("mcp.css fixes exactly the properties the contract names, on the MCP cards only", () => {
+    const css = stripComments(COMPONENT_CSS["./styles/components/mcp.css"]);
+    const fixed = new Set<string>();
+    for (const [, selector, body] of css.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
+      for (const [, prop] of body.matchAll(/([\w-]+)\s*:[^;]*!important/g)) {
+        fixed.add(prop);
+        expect(selector.trim(), prop).toMatch(/^\.lq-mcp-card\b/);
+      }
+    }
+    expect([...fixed].sort()).toEqual([...FIXED_IN_MCP_CARDS]);
   });
 
   it("text-subtle colors non-text decoration only (chevrons, icons), never text", () => {

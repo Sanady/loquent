@@ -2,8 +2,79 @@
   /* Loquent's cards around MCP tool calls: approve, connect and a server's question. They reuse
    * the widget card (widget.css). Text from a server or a model sits in a bordered box of its
    * own (.lq-mcp-quote), which wraps, scrolls and says when it does; names, hosts and buttons
-   * stay outside it. A question also carries a tinted band across the top, so it never passes
-   * for an approval. */
+   * stay outside it. A question also carries a tinted band across the top, which stays in view
+   * and names the server, so it never passes for an approval.
+   *
+   * What a card says must stay readable whatever other CSS a page has: a rule for every `pre`
+   * could otherwise cut off the arguments the user approves. So the properties that can hide
+   * text, names or buttons are !important here, and only here. Inside a layer that beats
+   * unlayered CSS, !important or not. They are listed in parts.ts (FIXED_IN_MCP_CARDS), and
+   * styles.test.ts allows no others. Colours and sizes still follow the tokens. */
+
+  .lq-mcp-card,
+  .lq-mcp-card :where(:not(.lq-sr, input, select, option, svg, svg *)) {
+    position: static !important;
+    float: none !important;
+    box-sizing: border-box !important;
+    width: auto !important;
+    min-width: 0 !important;
+    max-width: 100% !important;
+    height: auto !important;
+    max-height: none !important;
+    overflow: visible !important;
+    transform: none !important;
+    translate: none !important;
+    scale: none !important;
+    rotate: none !important;
+    filter: none !important;
+    clip-path: none !important;
+    mask: none !important;
+    zoom: 1 !important;
+    visibility: visible !important;
+    content-visibility: visible !important;
+    pointer-events: auto !important;
+    text-indent: 0 !important;
+    text-overflow: clip !important;
+    text-transform: none !important;
+    letter-spacing: normal !important;
+    white-space: normal !important;
+    word-break: normal !important;
+    overflow-wrap: anywhere !important;
+    -webkit-line-clamp: none !important;
+    -webkit-text-fill-color: currentcolor !important;
+  }
+  .lq-mcp-card :where(:not(.lq-sr, input, select, option, svg, svg *)) {
+    font-size: inherit !important;
+    line-height: inherit !important;
+    color: inherit !important;
+  }
+  .lq-mcp-card,
+  .lq-mcp-card :where(:not(:disabled, svg, svg *)) {
+    opacity: 1 !important;
+  }
+
+  .lq-mcp-card {
+    background: var(--lqi-widget-bg, var(--lq-surface-raised)) !important;
+    color: var(--lq-text) !important;
+    font-size: var(--lq-text-sm) !important;
+    line-height: var(--lq-leading-normal) !important;
+  }
+  .lq-mcp-card,
+  .lq-mcp-card :is(p, form, dt, dd, label) {
+    display: block !important;
+  }
+  .lq-mcp-card :where(span:not(.lq-sr), bdi) {
+    display: inline !important;
+  }
+  .lq-mcp-card :is(dt, .lq-widget-hint, .lq-io-label) {
+    color: var(--lq-text-muted) !important;
+  }
+  .lq-mcp-card :is(.lq-widget-error, .lq-widget-req) {
+    color: var(--lq-danger) !important;
+  }
+  .lq-mcp-card :is(.lq-widget-hint, .lq-widget-error, .lq-io-label) {
+    font-size: var(--lq-text-xs) !important;
+  }
 
   .lq-widget:focus {
     outline: 2px solid transparent;
@@ -12,8 +83,19 @@
     outline: 2px solid var(--lq-focus-ring);
   }
 
-  [data-lq-part~="widget"] .lq-mcp-title {
+  .lq-mcp-card .lq-mcp-title {
     margin-bottom: var(--lq-space-2);
+    font-size: var(--lqi-widget-title-size, var(--lq-text-base)) !important;
+    line-height: var(--lq-leading-tight) !important;
+  }
+
+  /* ---------- labelled values ---------- */
+
+  .lq-mcp-card dl {
+    display: grid !important;
+  }
+  .lq-mcp-card dl > div {
+    display: contents !important;
   }
   .lq-mcp-facts {
     margin-bottom: var(--lq-space-3);
@@ -23,51 +105,44 @@
     font-variant-ligatures: none;
     font-weight: var(--lq-weight-medium);
   }
-  [data-lq-part~="widget"] .lq-widget-hint {
-    color: var(--lq-text-muted);
-  }
 
   /* ---------- text from outside ---------- */
 
-  .lq-mcp-quote {
-    display: grid;
+  .lq-mcp-card .lq-mcp-quote {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
     gap: var(--lq-space-1);
-    min-width: 0;
     margin: var(--lq-space-3) 0;
   }
-  /* A server's name keeps its spelling. */
-  .lq-mcp-quote .lq-io-label {
-    letter-spacing: normal;
-    text-transform: none;
-  }
-  .lq-mcp-quote pre {
-    max-height: 240px;
+  .lq-mcp-card .lq-mcp-quote pre {
+    display: block !important;
+    max-height: 240px !important;
     margin: 0;
     padding: var(--lq-space-3);
-    overflow: auto;
+    overflow: auto !important;
     border: 1px solid color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
     border-radius: var(--lq-radius-md);
-    background: var(--lq-code-bg);
-    color: var(--lq-text);
+    background: var(--lq-code-bg) !important;
+    color: var(--lq-text) !important;
     font-family: inherit;
-    font-size: var(--lq-text-sm);
-    line-height: var(--lq-leading-normal);
+    font-size: var(--lq-text-sm) !important;
     unicode-bidi: isolate;
-    white-space: pre-wrap;
-    overflow-wrap: anywhere;
+    white-space: pre-wrap !important;
   }
-  .lq-mcp-quote pre.is-mono {
+  .lq-mcp-card .lq-mcp-quote pre.is-mono {
     font-family: var(--lq-font-mono);
-    font-size: var(--lq-text-xs);
+    font-size: var(--lq-text-xs) !important;
     font-variant-ligatures: none;
   }
-  /* A block, so that its own size changes are seen (ScrollBox). */
-  .lq-mcp-quote pre > span {
-    display: block;
+  .lq-mcp-card .lq-mcp-quote pre :is(span, bdi) {
+    white-space: inherit !important;
   }
-  [data-lq-part~="widget"] .lq-mcp-more {
-    color: var(--lq-text);
-    font-size: var(--lq-text-xs);
+  /* A block, so that its own size changes are seen (ScrollBox). */
+  .lq-mcp-card .lq-mcp-quote pre > span {
+    display: block !important;
+  }
+  .lq-mcp-card .lq-mcp-more {
+    font-size: var(--lq-text-xs) !important;
     font-weight: var(--lq-weight-semibold);
   }
   .lq-mcp-more::before {
@@ -77,42 +152,93 @@
   /* ---------- a server's question ---------- */
 
   [data-lq-part~="widget-elicit"] {
-    overflow: hidden;
     border-color: color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
   }
-  [data-lq-part~="widget"] .lq-mcp-band {
-    display: flex;
+  /* Opaque, because a long form scrolls under it. */
+  .lq-mcp-card .lq-mcp-band {
+    position: sticky !important;
+    top: 0 !important;
+    z-index: 1 !important;
+    display: flex !important;
     align-items: center;
     gap: var(--lq-space-2);
+    max-width: none !important;
     margin: calc(-1 * var(--lq-space-4)) calc(-1 * var(--lq-space-5)) var(--lq-space-4);
     padding: var(--lq-space-2) var(--lq-space-5);
     border-bottom: 1px solid color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
-    background: color-mix(in srgb, var(--lq-warning) 14%, transparent);
-    font-size: var(--lq-text-xs);
+    border-radius: var(--lq-radius-lg) var(--lq-radius-lg) 0 0;
+    background: var(--lqi-question-bg, color-mix(in srgb, var(--lq-warning) 14%, var(--lq-surface-raised))) !important;
+    font-size: var(--lq-text-xs) !important;
     font-weight: var(--lq-weight-semibold);
   }
-  /* A long form scrolls with the page; its fields keep some air. */
-  [data-lq-part~="widget-elicit"] .lq-widget-group {
-    gap: var(--lq-space-3);
+  .lq-mcp-band svg {
+    flex: none;
+  }
+  /* A field that takes the focus must not end up under the band. */
+  .lq-mcp-card .lq-widget-field :is(input, select) {
+    scroll-margin-top: calc(2 * var(--lq-space-10));
+  }
+  /* The server's own words in a form: its labels and descriptions, beside a line. */
+  .lq-mcp-card .lq-mcp-said {
+    display: block !important;
+    padding-left: var(--lq-space-2);
+    border-left: 3px solid color-mix(in srgb, var(--lq-warning) 65%, var(--lq-border));
+  }
+  .lq-mcp-card .lq-mcp-legend {
+    margin-bottom: var(--lq-space-3);
+  }
+  .lq-mcp-card .lq-widget-group {
+    display: grid !important;
+    gap: var(--lq-space-4);
+  }
+  .lq-mcp-card .lq-widget-field {
+    display: grid !important;
+    grid-template-columns: minmax(0, 1fr) !important;
+  }
+  .lq-mcp-card .lq-widget-field.is-check label {
+    display: flex !important;
   }
   [data-lq-part~="widget-elicit"] .lq-widget-values:not(.lq-mcp-facts) {
     margin-bottom: var(--lq-space-3);
   }
+  /* A link's host, in full, beside the button that opens it. */
+  .lq-mcp-card .lq-mcp-link {
+    display: flex !important;
+    flex-wrap: wrap !important;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--lq-space-2) var(--lq-space-4);
+  }
+  .lq-mcp-link > dl {
+    flex: 1 1 220px;
+    margin: 0;
+  }
 
-  /* ---------- buttons with a name or a host in them: wrapped, never cut ---------- */
+  /* ---------- buttons with a name in them: wrapped, never cut ---------- */
 
-  [data-lq-part~="widget-connect"] .lq-btn,
-  [data-lq-part~="widget-elicit"] .lq-btn {
-    height: auto;
+  .lq-mcp-card .lq-widget-actions {
+    display: flex !important;
+    flex-wrap: wrap !important;
+  }
+  .lq-mcp-card .lq-btn {
+    display: inline-flex !important;
     min-height: 34px;
-    max-width: 100%;
     padding-block: var(--lq-space-1);
+    color: var(--lq-text) !important;
+    font-size: var(--lq-text-sm) !important;
+    line-height: var(--lq-leading-tight) !important;
     text-decoration: none;
   }
-  [data-lq-part~="widget-connect"] .lq-btn > span,
-  [data-lq-part~="widget-elicit"] .lq-btn > span {
-    min-width: 0;
-    overflow-wrap: anywhere;
+  .lq-mcp-card .lq-btn-primary {
+    background: var(--lq-accent) !important;
+    color: var(--lq-accent-text) !important;
+  }
+  .lq-mcp-card .lq-btn-primary:hover:not(:disabled) {
+    background: var(--lq-accent-hover) !important;
+  }
+  .lq-mcp-card .lq-widget-badge {
+    display: inline-flex !important;
+    font-size: var(--lq-text-xs) !important;
   }
   .lq-widget-actions + .lq-widget-error,
   form + .lq-widget-error {

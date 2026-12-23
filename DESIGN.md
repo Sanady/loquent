@@ -189,7 +189,9 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   server or a model sits in a bordered `code-bg` box of its own that wraps, scrolls and says
   "Scroll to see everything" when it does; server and tool names, a link's host and the buttons
   stay outside it, and names and hosts wrap, never cut. A question also has a `warning`-tinted
-  band across the top, so it can't be taken for an approval.
+  band across the top that names the server and stays in view while a long form scrolls, so it
+  can't be taken for an approval; the server's own labels and descriptions carry a line in the
+  same tint, Loquent's hints and errors don't.
 - **Composer.** A single `surface` card holding pending files, the textarea and the attach and
   send buttons. It gains an accent focus halo while the textarea is focused.
 - **Appearance panel.** A modal sheet from the right edge (full width on narrow screens) on
@@ -333,6 +335,12 @@ Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 
 `graphite`, `graphite-dark`, `editorial`, `midnight`
 
+#### Fixed in the MCP cards
+
+Your CSS can't change these on or inside `widget-approve`, `widget-connect` and `widget-elicit`:
+
+`-webkit-line-clamp`, `-webkit-text-fill-color`, `background`, `box-sizing`, `clip-path`, `color`, `content-visibility`, `display`, `filter`, `flex-wrap`, `float`, `font-size`, `grid-template-columns`, `height`, `letter-spacing`, `line-height`, `mask`, `max-height`, `max-width`, `min-width`, `opacity`, `overflow`, `overflow-wrap`, `pointer-events`, `position`, `rotate`, `scale`, `text-indent`, `text-overflow`, `text-transform`, `top`, `transform`, `translate`, `visibility`, `white-space`, `width`, `word-break`, `z-index`, `zoom`
+
 <!-- gen:contract:end -->
 
 ### Cascade layers
@@ -352,7 +360,11 @@ enough, and so is `:root { --lq-accent: ... }`. The full precedence, strongest f
    `::placeholder`. `!important` reverses layer order, so the
    first layer's `!important` beats every later layer and all unlayered CSS, `!important` or
    not. A locked token (and the tokens derived from it) keeps its brand or theme value.
-2. Unlayered developer and user CSS.
+2. Unlayered developer and user CSS, except on the MCP cards: `lq.components` sets the
+   properties that could hide what a card says (listed above under "Fixed in the MCP cards") as
+   `!important` there. A rule like `pre { white-space: pre; overflow: hidden }` would otherwise
+   cut off the arguments a user approves. Restyle these cards with tokens, and with borders,
+   margins, padding, shadows and fonts.
 3. `lq.utilities`.
 4. `lq.prefs`: the user's appearance prefs (the accent family), written at runtime into
    `<style id="lq-prefs">`.
@@ -481,7 +493,7 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 | `version` | `"1.1.0"`, semver'd with the styling contract. The plugin API surface is pinned in `src/__snapshots__/plugin-api.json`: the parts and the modes each allows, the keys of `lq`, the widget props, the `PluginItem` keys, its kinds and each kind's states, the `el.actions` entry keys, the custom element property names (`args`, `answer`, `interactive`, `props`, `actions`) and the `lq-answer` event. Changing any of it means bumping `lq.version`. |
 | `React`, `ReactDOM` | The app's own instances: use these, never a second copy. `ReactDOM` is react-dom plus `createRoot` and `hydrateRoot` from react-dom/client (for a plugin that renders React into its own element's shadow root). |
 | `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar` and `message` (replace or wrap), and `empty-state`, `composer` and `login`, which are **wrap-only in 1.x so far** (their built-ins hold the sending, signing in and suggestions, with no props API yet): replacing one throws an error that says to pass `{mode: "wrap"}`. A replacement gets the part's props (below); a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
-| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only widgets the last run left waiting are interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. Loquent's own MCP cards (`loquent_approve`, `loquent_connect`, `loquent_elicit`) can't be replaced: style them through their parts. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
+| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only widgets the last run left waiting are interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends; if the connection dropped, when the stored thread holds that answer) and `false` when refused (busy, invalid, a 400) or when nobody can tell; it never throws. A plugin tool answers `{values: {...}}`, like the Form. Loquent's own MCP cards (`loquent_approve`, `loquent_connect`, `loquent_elicit`) can't be replaced: style them through their parts. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
 | `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. `label` is its accessible name and tooltip; `icon` is a React node or a string (a custom element header only gets a string icon). A repeated `id` replaces the earlier action. An action has no pressed state yet: a toggle shows its state in what it changes, not on the button. |
 | `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. `items` are `PluginItem`s (below). |
 | `useConfig()` | Read-only: `{config, user}`. `user` is `undefined` while not yet known and `null` when nobody is signed in. |

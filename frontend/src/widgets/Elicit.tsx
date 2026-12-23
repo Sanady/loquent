@@ -19,7 +19,7 @@ function linkTo(args: Record<string, unknown>): URL | null {
   return safeUrl(`${url.protocol}//${host}`)?.host === url.host ? url : null;
 }
 
-function FormBody({ item, fields, disabled, send }: Answering & { item: CardProps["item"]; fields: Field[] }) {
+function FormBody({ item, fields, server, disabled, send }: Answering & { item: CardProps["item"]; fields: Field[]; server: string }) {
   const form = useFields(item.id, fields);
   return (
     <form
@@ -31,12 +31,19 @@ function FormBody({ item, fields, disabled, send }: Answering & { item: CardProp
         else invalid?.focus();
       }}
     >
+      <p className="lq-widget-hint lq-mcp-legend">
+        <span className="lq-mcp-said">
+          Text beside a coloured line is from <bdi>{server}</bdi>.
+        </span>
+      </p>
       <fieldset className="lq-widget-group" disabled={disabled} aria-label="Your answer">
         <FieldInputs {...form} />
       </fieldset>
       <div className="lq-widget-actions">
         <button type="submit" className="lq-btn lq-btn-primary" disabled={disabled}>
-          Send answer
+          <span>
+            Send answer to <bdi>{server}</bdi>
+          </span>
         </button>
         <button type="button" className="lq-btn" disabled={disabled} onClick={() => send({ action: "decline" })}>
           Decline
@@ -50,28 +57,29 @@ function LinkBody({ url, disabled, send }: Answering & { url: URL | null }) {
   return (
     <>
       {url ? (
-        <dl className="lq-widget-values lq-mcp-facts">
-          <div>
-            <dt>Opens</dt>
-            <dd>{url.host}</dd>
-          </div>
-        </dl>
+        <div className="lq-mcp-link">
+          <dl className="lq-widget-values lq-mcp-facts">
+            <div>
+              <dt>Opens</dt>
+              <dd>
+                <bdi>{url.host}</bdi>
+              </dd>
+            </div>
+          </dl>
+          <a className="lq-btn lq-btn-primary" href={url.href} target="_blank" rel="noopener noreferrer">
+            <span>
+              Open link <span className="lq-sr">to {url.host} in a new tab</span>
+            </span>
+          </a>
+        </div>
       ) : (
         <p className="lq-widget-error">The link can’t be opened safely, so it is not shown.</p>
       )}
       <div className="lq-widget-actions">
         {url && (
-          <>
-            <a className="lq-btn lq-btn-primary" href={url.href} target="_blank" rel="noopener noreferrer">
-              <span>
-                Open {url.host}
-                <span className="lq-sr"> in a new tab</span>
-              </span>
-            </a>
-            <button type="button" className="lq-btn" disabled={disabled} onClick={() => send({ action: "accept" })}>
-              Done
-            </button>
-          </>
+          <button type="button" className="lq-btn" disabled={disabled} onClick={() => send({ action: "accept" })}>
+            Done
+          </button>
         )}
         <button type="button" className="lq-btn" disabled={disabled} onClick={() => send({ action: "cancel" })}>
           Cancel
@@ -103,7 +111,7 @@ export function Elicit(props: CardProps) {
       </>
     );
   } else if (!interactive) body = null;
-  else if (fields) body = <FormBody item={item} fields={fields} {...answering} />;
+  else if (fields) body = <FormBody item={item} fields={fields} server={server} {...answering} />;
   else if (mode === "url") body = <LinkBody url={linkTo(args)} {...answering} />;
   else {
     body = (
@@ -129,7 +137,9 @@ export function Elicit(props: CardProps) {
       band={
         <>
           <IconQuestion />
-          Question from an MCP server
+          <span>
+            Question from the MCP server <bdi>{server}</bdi>
+          </span>
         </>
       }
       title={

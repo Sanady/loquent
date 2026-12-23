@@ -3,7 +3,7 @@ export type Attachment = { id: string; name: string; content_type: string; size:
 export type Item =
   | { kind: "message"; id: string; role: "user" | "assistant"; text: string; attachments: Attachment[]; streaming: boolean }
   | { kind: "step"; name: string; status: "running" | "done" }
-  // origin: the MCP server and tool, when the server named them (else see toolOrigin). failed:
+  // origin: the MCP server and tool, when Loquent recorded them (else see toolOrigin). failed:
   // the result is an error.
   | { kind: "tool"; id: string; name: string; args: string; result?: string; status: "running" | "done"; origin?: ToolOrigin; failed?: true }
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -66,7 +66,7 @@ export function isMcpCard(widget: string): widget is McpCard {
 }
 
 /**
- * The MCP server and tool behind a tool call: as the server said, else from a name like
+ * The MCP server and tool behind a tool call: as Loquent recorded them, else from a name like
  * `<server>__<tool>`. The name is a guess: an agent's own tool may look the same, so whoever
  * shows this must also show the full name somewhere.
  */
@@ -119,8 +119,9 @@ function callItem(id: string, name: string, meta: Record<string, unknown>): Item
   const widget = WIDGETS.get(name);
   if (widget) return { kind: "widget", id, widget, args: "", argsComplete: false };
   if (pluginWidgets.has(name)) return { kind: "widget", id, widget: "plugin", tool: name, args: "", argsComplete: false };
-  const { server, tool } = meta;
-  const origin = typeof server === "string" && typeof tool === "string" ? { origin: { server, tool } } : {};
+  // Only Loquent's own mark makes the names true: an agent can write any metadata it likes.
+  const { server, tool, recorded } = meta;
+  const origin = recorded === true && typeof server === "string" && typeof tool === "string" ? { origin: { server, tool } } : {};
   return { kind: "tool", id, name, args: "", status: "running", ...origin };
 }
 
