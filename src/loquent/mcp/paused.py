@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 HELD = "heldToolCallIds"
 DECLINED = "The user declined to run this tool."
 UNAVAILABLE = "This tool is not available."
+TOO_LONG = "The arguments are too long for the user to approve."
 NO_ANSWER = "The user did not answer."
 NO_RESULT = "This call has no recorded result."
 
@@ -67,6 +68,13 @@ class ThreadLog:
             group_turns=True,
             fill=lambda cid: NO_ANSWER if cid in self.unanswered else NO_RESULT,
         )
+
+
+def used_mcp(history: Iterable[dict]) -> bool:
+    """Whether a turn with MCP calls ever waited for the user in this thread."""
+    return any(
+        ev.get("type") == "RUN_FINISHED" and HELD in (ev.get("metadata") or {}) for ev in history
+    )
 
 
 def _object(text: Any) -> dict:

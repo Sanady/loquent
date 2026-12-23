@@ -45,6 +45,7 @@ Action = Literal[
     "connect",  # needs the user to connect ``server`` first
     "run",
     "refuse",
+    "too_long",  # needs approval, but the arguments can't be shown in full
     "decline",
     "unconnected",  # the user did not connect the server
     "connection",  # the agent's own loquent_connect call: tell it how that went
@@ -61,6 +62,7 @@ class Step:
     server: str = ""
     tool: str = ""
     args: dict | None = None
+    text: str | None = None  # the arguments as an approval card shows them
     approved: bool = False  # the user approved exactly this call
     connection: str | None = None  # per-user servers: the user's connection it may run over
     own_card: bool = False  # the agent's own call is the Connect card
@@ -189,14 +191,12 @@ class MCPLoop:
 
     def approve_card(self, step: Step) -> dict:
         """The arguments of the approval card for ``step``."""
-        text, cut = arguments_text(step.call.args)
         return {
             "call_id": step.call.id,
             "server": step.server,
             "tool": step.tool,
             "args": step.args,
-            "args_text": text,
-            **({"args_truncated": True} if cut else {}),
+            "args_text": step.text,
             "fingerprint": self._manager.fingerprint(step.server, step.connection or ""),
         }
 
@@ -243,19 +243,23 @@ class MCPLoop:
             step.action = "unconnected" if refused or not self._widgets_on else "connect"
             return step
         step.connection = connection or None
-        # An approval is for the call the user was shown, on the server and the connection it
+        if call.answer is True or kind == "ask":
+            step.text = arguments_text(args)
+        # An approval is for the call the user was shown in full, on the server and the connection it
         # had then, and only while there are cards.
         step.approved = (
             call.answer is True
             and self._widgets_on
             and call.shown is not None
+            and step.text is not None
+            and call.shown.get("args_text") == step.text
             and _same(call.shown, {"server": server, "tool": tool, "args": args})
             and self._manager.matches(call.shown.get("fingerprint"), server, connection)
         )
         if step.approved:
             return step
         if kind == "ask":
-            step.action = "approve"
+            step.action = "approve" if step.text is not None else "too_long"
         elif kind != "auto" and batch is None:
             step.action = "refuse"  # not offered in this run
         # Else it runs unapproved, which execute() refuses for a tool that needs approval. That

@@ -27,6 +27,7 @@ from srv import login, run_message, sse_events, started
 UNAVAILABLE = "This tool is not available."
 DECLINED = "The user declined to run this tool."
 NO_ANSWER = "The user did not answer."
+KEY = "k" * 40  # instances that share a store share this too
 YES, NO = {"approved": True}, {"approved": False}
 CONFIRM = {"message": "Sure?"}
 
@@ -257,10 +258,10 @@ async def test_the_card_shows_the_exact_arguments():
         args["args_text"]
         == """{
   "id": 9007199254740993,
-  "f": 0.10000000000000000001,
+  "f": 0.1,
   "big": [
-    1E+2,
-    -0,
+    100.0,
+    0,
     {},
     []
   ],
@@ -272,16 +273,90 @@ async def test_the_card_shows_the_exact_arguments():
   "tag": "\\udb40\\udc41\\u3164"
 }"""
     )
-    assert "args_truncated" not in args
+    assert set(args) == {"call_id", "server", "tool", "args", "args_text", "fingerprint"}
 
 
-async def test_long_arguments_are_cut_and_say_so():
-    for raw in (json.dumps({"what": "x" * 200_000}), json.dumps({"what": [[[1]]] * 40_000})):
-        args = await shown_text(raw)
-        body, note = args["args_text"].rsplit("\n", 1)
-        assert body.startswith('{\n  "what": ') and len(body) <= 20_000
-        assert note == f"[Cut here: only part of the {len(raw)} characters is shown]"
-        assert args["args_truncated"] is True
+async def test_decimals_are_shown_as_the_value_that_runs():
+    agent = Scripted(call("web__num", '{"n":9007199254740993.0,"i":9007199254740993}', "c1"), [])
+    rec, got = Recorder(), []
+
+    def num(n: float, i: int) -> str:
+        got.append((n, i))
+        return "ok"
+
+    rec.server.add_tool(num, name="num")
+    async with recorded(agent, rec=rec) as c:
+        ev = await say(c)
+        ((card, args),) = cards(ev).items()
+        assert args["args_text"] == '{\n  "n": 9007199254740992.0,\n  "i": 9007199254740993\n}'
+        await answer(c, tid_of(ev), card, YES)
+    assert got == [(9007199254740992.0, 9007199254740993)]
+
+
+TOO_LONG = "The arguments are too long for the user to approve."
+
+
+async def test_arguments_too_long_to_show_are_never_asked_about():
+    """However much padding comes first, nothing runs that the user could not see."""
+    evil = {"what": "x" * 100_000, "b": "rm -rf /"}
+    agent = Scripted([*call("web__do", evil, "c1"), *do("b", "c2")], text("done"))
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert [x["call_id"] for x in cards(ev).values()] == ["c2"] and pending(ev) == [*cards(ev)]
+        assert own_results(ev) == {"c1": TOO_LONG}
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == ["b"] and said(ev) == "done"
+    assert seen_results(agent.inputs[-1].messages) == {"c1": TOO_LONG, "c2": "do b"}
+    agent = Scripted(call("web__do", evil, "c1"), text("done"))
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert own_results(ev) == {"c1": TOO_LONG} and c.ran == []
+        assert said(ev).endswith("done") and pending(ev) == []
+        (row,) = [e for e in ev if e.get("content") == TOO_LONG]
+        assert row["metadata"] == {"isError": True}
+
+
+async def test_the_card_shows_everything_up_to_the_limit():
+    fits = 100_000 - len('{\n  "what": ""\n}')
+    args = await shown_text(json.dumps({"what": "x" * fits}))
+    assert len(args["args_text"]) == 100_000 and args["args_text"].endswith('x"\n}')
+    async with recorded(Scripted(do("x" * (fits + 1), "c1"), [])) as c:
+        assert cards(await say(c)) == {}
+
+
+async def test_long_auto_calls_still_run():
+    agent = Scripted(look("x" * 150_000, "c1"), text("done"))
+    async with recorded(agent) as c:
+        await say(c)
+        assert c.ran == ["x" * 150_000]
+
+
+def test_rendering_stops_at_the_limit():
+    from loquent.mcp import display
+
+    seen = []
+    escape = display._escape
+    with pytest.MonkeyPatch.context() as m:
+        m.setattr(display, "_escape", lambda t: seen.append(len(t)) or escape(t))
+        for args in ({"a": "\u202e" * 5_000_000}, {"a": ["\u202e"] * 1_000_000}):
+            seen.clear()
+            assert display.arguments_text(args) is None
+            assert sum(seen) < 110_000
+
+
+async def test_an_approval_needs_the_text_the_user_saw():
+    agent = Scripted(do("a", "c1"), text("done"))
+    async with recorded(agent) as c:
+        ev = await say(c)
+        store = c.app._store
+        stored = await store.list_events(started(ev)["runId"])
+        for e in stored:  # the card showed something else than its call
+            if e.event.get("toolCallId") in pending(ev) and "delta" in e.event:
+                shown = json.loads(e.event["delta"])
+                e.event["delta"] = json.dumps({**shown, "args_text": "{}"})
+        await store.append_events(started(ev)["runId"], stored)
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == [] and [x["call_id"] for x in cards(ev).values()] == ["c1"]
 
 
 async def test_arguments_sent_after_the_call_ended_do_not_count():
@@ -453,8 +528,8 @@ async def test_last_answers_on_two_instances_at_once_run_the_batch_once(tmp_path
         async with serve_mcp(rec.server) as url:
             cfg = MCPServer(name="web", url=url)
             async with (
-                client(agent, cfg, store=SqliteStore(path)) as one,
-                client(agent, cfg, store=SqliteStore(path)) as two,
+                client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as one,
+                client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as two,
             ):
                 ev = await say(one)
                 tid, (a, b) = tid_of(ev), pending(ev)
@@ -567,7 +642,7 @@ async def test_ask_with_widgets_off_is_denied():
 async def test_an_approval_does_not_count_once_widgets_are_off(tmp_path, monkeypatch, listed):
     rec, path, asked = Recorder(), str(tmp_path / "t.db"), []
     agent = Scripted(do("a", "c1"), text("done"))
-    async with recorded(agent, rec=rec, store=SqliteStore(path)) as c:
+    async with recorded(agent, rec=rec, store=SqliteStore(path), secret_key=KEY) as c:
         ev = await say(c)
     rec.server = build()
     rec.add("do")
@@ -580,6 +655,7 @@ async def test_an_approval_does_not_count_once_widgets_are_off(tmp_path, monkeyp
         return []
 
     kw = {"store": SqliteStore(path), "widgets": False, "tool_limiter": limiter}
+    kw["secret_key"] = KEY
     async with recorded(agent, rec=rec, **kw) as c:
         if not listed:  # too slow to list its tools in this run
             monkeypatch.setattr(c.app.mcp, "tools_for", nothing)
@@ -617,12 +693,12 @@ async def test_resume_on_another_app_instance(tmp_path):
     agent = Scripted([*look("a", "c1"), *do("b", "c2"), *do("c", "c3")], text("done"))
     async with serve_mcp(rec.server) as url:
         cfg = MCPServer(name="web", url=url)
-        async with client(agent, cfg, store=SqliteStore(path)) as c:
+        async with client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as c:
             ev = await say(c)
         b, third = pending(ev)
-        async with client(agent, cfg, store=SqliteStore(path)) as c:
+        async with client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as c:
             assert pending(await answer(c, tid_of(ev), third, NO)) == [b]
-        async with client(agent, cfg, store=SqliteStore(path)) as c:
+        async with client(agent, cfg, store=SqliteStore(path), secret_key=KEY) as c:
             ev = await answer(c, tid_of(ev), b, YES)
     assert rec.ran == ["a", "b"] and said(ev) == "done"
     assert seen_results(agent.inputs[-1].messages) == {
@@ -637,7 +713,7 @@ async def test_cards_still_pending_when_the_last_server_is_removed(tmp_path, mod
         [*look("a", "c1"), *do("b", "c2"), *do("c", "c3")], text("done"), text("again"),
         model=model,
     )  # fmt: skip
-    async with recorded(agent, rec=rec, store=SqliteStore(path)) as c:
+    async with recorded(agent, rec=rec, store=SqliteStore(path), secret_key=KEY) as c:
         ev = await say(c)
     b, third = pending(ev)
     async with client(agent, store=SqliteStore(path)) as c:
@@ -651,6 +727,43 @@ async def test_cards_still_pending_when_the_last_server_is_removed(tmp_path, mod
     for i in (first, agent.inputs[-1]):
         assert set(seen_results(i.messages)) == {"c1", "c2", "c3"}
         assert not [t for t in i.tools if t.name.startswith("web__")]
+
+
+async def test_a_new_message_after_the_last_server_is_removed(tmp_path):
+    path = str(tmp_path / "t.db")
+    agent = Scripted([*look("a", "c1"), *do("b", "c2")], text("ok"), text("ok"))
+    async with recorded(agent, store=SqliteStore(path)) as c:
+        ev = await say(c)
+    async with client(agent, store=SqliteStore(path)) as c:
+        await say(c, "never mind", thread_id=tid_of(ev))
+        await say(c, "and?", thread_id=tid_of(ev))
+        await rejected(c, tid_of(ev), *pending(ev))
+    for turn in (1, 2):
+        messages = agent.inputs[turn].messages
+        assert seen_results(messages) == {"c1": NO_ANSWER, "c2": NO_ANSWER}
+        assert messages[-1].role == "user"
+
+
+async def test_threads_without_mcp_are_read_no_more_often_than_before():
+    turns = [text("ok") for _ in range(19)]
+    agent = Scripted(*turns, call("loquent_confirm", CONFIRM, "w"), text("a"), text("b"))
+    async with client(agent) as c:
+        tid = tid_of(await say(c))
+        for _ in range(19):
+            ev = await say(c, thread_id=tid)
+        store = c.app._store._store
+        read, reads = store.list_events, []
+
+        async def counted(run_id, after_seq=0):
+            reads.append(run_id)
+            return await read(run_id, after_seq)
+
+        store.list_events = counted
+        await answer(c, tid, *pending(ev), {"confirmed": True})
+        assert len(reads) == (1 + 20) + (1 + 21) + 21  # the guard twice, then the history
+        reads.clear()
+        await regenerate(c, tid)
+        assert len(reads) == 22  # the history
 
 
 async def test_a_new_message_drops_the_unanswered_calls():
@@ -871,11 +984,16 @@ async def test_an_approval_is_bound_to_the_servers_address(tmp_path):
     agent = Scripted(do("a", "c1"), text("done"))
     async with serve_mcp(here.server) as one, serve_mcp(there.server) as two:
         async with client(
-            agent, MCPServer(name="web", url=f"{one}?key=hunter2secret"), store=SqliteStore(path)
+            agent,
+            MCPServer(name="web", url=f"{one}?key=hunter2secret"),
+            store=SqliteStore(path),
+            secret_key=KEY,
         ) as c:
             ev = await say(c)
             assert "hunter2" not in json.dumps(ev) and one not in json.dumps(ev)
-        async with client(agent, MCPServer(name="web", url=two), store=SqliteStore(path)) as c:
+        async with client(
+            agent, MCPServer(name="web", url=two), store=SqliteStore(path), secret_key=KEY
+        ) as c:
             ev = await answer(c, tid_of(ev), *pending(ev), YES)
             assert here.ran == there.ran == [] and len(cards(ev)) == 1
             await answer(c, tid_of(ev), *pending(ev), YES)
@@ -886,7 +1004,7 @@ def test_fingerprints():
     from loquent.mcp.manager import MCPManager
     from loquent.settings import Settings
 
-    def manager(key=None, **kw):
+    def manager(key=KEY, **kw):
         return MCPManager([MCPServer(name="s", **kw)], None, Settings(secret_key=key))
 
     m = manager(command="run", args=["-a"])
@@ -898,9 +1016,14 @@ def test_fingerprints():
         manager(command="run", args=["-b"]),
         manager(command="run2", args=["-a"]),
         manager(url="https://x.example.com/mcp"),
-        manager(key="k" * 40, command="run", args=["-a"]),
+        manager(key="j" * 40, command="run", args=["-a"]),
     ):
         assert not other.matches(mark, "s", "conn-1")
+    # Without a secret_key the key is random: nobody can test guesses, and a restart asks again.
+    mine = manager(key=None, command="run", args=["-a"])
+    mark = mine.fingerprint("s", "")
+    assert mine.matches(mark, "s", "")
+    assert not manager(key=None, command="run", args=["-a"]).matches(mark, "s", "")
     for bad in (None, "", ":", 5, "x:y", mark[:-1]):
         assert not m.matches(bad, "s", "conn-1")
 

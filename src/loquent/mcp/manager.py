@@ -546,12 +546,13 @@ class MCPManager:
     def fingerprint(self, server: str, connection: str, *, salt: str | None = None) -> str:
         """What an approval is bound to: the server's address and the user's connection to it.
 
-        A URL can hold secrets and browsers see this, so it is a salted hash, keyed with
-        ``secret_key`` when there is one. Every replica with the same config can check it.
+        A URL can hold secrets and browsers see this, so it is a keyed hash. Every replica with
+        the same config and ``secret_key`` can check it. Without a ``secret_key`` the key is
+        random per process: after a restart, cards that are still open ask again once answered.
         """
         s = self._servers[server]
         salt = salt or pysecrets.token_hex(16)
-        key = self.settings.secret_key.get_secret_value() if self.settings.secret_key else ""
+        key = self.settings.effective_secret()
         bound = json.dumps(["loquent-approval", salt, s.name, s.url, s.command, s.args, connection])
         return f"{salt}:{hmac.new(key.encode(), bound.encode(), hashlib.sha256).hexdigest()}"
 

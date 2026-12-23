@@ -41,7 +41,7 @@ from ag_ui.core import (
 
 from loquent.adapters.base import Adapter, AgentError
 from loquent.context import RunContext
-from loquent.mcp.paused import DECLINED, HELD, UNAVAILABLE
+from loquent.mcp.paused import DECLINED, HELD, TOO_LONG, UNAVAILABLE
 from loquent.protocol import event_to_dict, events_to_messages, mark_agent_call, new_id
 from loquent.store.base import Store
 from loquent.store.models import Run, RunStatus, StoredEvent
@@ -538,6 +538,8 @@ class _Runner:
                     rest = [s.call for s in plan[i:]]
                     return await self.act(await mcp.plan(rest, self.thread.batch))
                 await self.result(call.id, outcome)
+            elif step.action == "too_long":
+                await self.result(call.id, TOO_LONG, {"isError": True})
             elif step.action == "decline":
                 await self.result(call.id, DECLINED, {"declined": True})
             elif step.action == "unconnected":
@@ -566,6 +568,9 @@ class _Runner:
             call = step.call
             if step.action == "refuse":  # final already, whatever the user answers
                 await self.result(call.id, self.mcp.unavailable())
+                continue
+            if step.action == "too_long":
+                await self.result(call.id, TOO_LONG, {"isError": True})
                 continue
             if step.action == "widget":
                 pending.append(call.id)

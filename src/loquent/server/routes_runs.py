@@ -22,7 +22,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from loquent.context import FileRef, PublicUser, RunContext
-from loquent.mcp.paused import load_thread
+from loquent.mcp.paused import load_thread, used_mcp
 from loquent.protocol import encode_sse, event_to_dict, events_to_messages, new_id
 from loquent.runner import GENERIC_ERROR, STALE_AFTER_S, effective_status, start_run
 from loquent.store.models import Run, RunInProgress, Thread, User
@@ -304,12 +304,13 @@ def routes(deps: Deps) -> list[Route]:
             loop = mcp_loop(who)
             inputs = [event_to_dict(e) for e in input_events]
             thread_log = None
-            if loop is not None or not isinstance(inp, MessageInput):
+            history = await store.thread_events(thread.id) if loop is None else []
+            # Also without a loop when MCP servers were configured earlier: calls that waited
+            # for the user are then settled, or dropped, by the same rules.
+            if loop is not None or used_mcp(history):
                 thread_log = await load_thread(store, thread.id, current_run=run.id, inputs=inputs)
-                if loop is None and not (thread_log.batch and thread_log.batch.calls):
-                    thread_log = None  # nothing from MCP servers configured earlier is waiting
             if thread_log is None:
-                messages = events_to_messages(await store.thread_events(thread.id) + inputs)
+                messages = events_to_messages(history + inputs)
             else:
                 messages = thread_log.messages()
                 # A run that only records one of several answers needs no tools.
