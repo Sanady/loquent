@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import logging
 import os
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
+from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -21,6 +24,7 @@ from loquent.auth import (
 from loquent.context import PublicUser
 from loquent.files import FileStore, LocalFileStore
 from loquent.mcp.config import (
+    MCPConfigError,
     MCPServer,
     load_mcp_config,
     require_mcp_extra,
@@ -32,9 +36,38 @@ from loquent.server.deps import RateLimiter
 from loquent.settings import Settings
 from loquent.store.base import Store
 from loquent.store.factory import open_store
+from loquent.store.models import RunStatus
 
 if TYPE_CHECKING:
     from loquent.mcp.manager import MCPManager
+
+log = logging.getLogger("loquent.store")
+
+# What per-user MCP servers need from a store; not in the 0.2 protocol.
+_MCP_STORE_METHODS = (
+    "get_mcp_secret",
+    "set_mcp_secret",
+    "delete_mcp_secret",
+    "pop_mcp_secret",
+    "list_mcp_secret_servers",
+)
+
+
+def _check_mcp_store(store: Store, servers: list[MCPServer]) -> None:
+    """Refuse per-user servers at startup when the store has nowhere to keep their tokens."""
+
+    def lacks(name: str) -> bool:
+        # A store that subclasses the protocol inherits an empty body for what it doesn't define.
+        inherited = getattr(type(store), name, None) is getattr(Store, name)
+        return inherited or not callable(getattr(store, name, None))
+
+    missing = [name for name in _MCP_STORE_METHODS if lacks(name)]
+    if missing:
+        names = ", ".join(repr(s.name) for s in servers)
+        raise MCPConfigError(
+            f"MCP server {names}: per-user accounts need a store with these methods, which "
+            f"{type(store).__name__} lacks: {', '.join(missing)} (see loquent.store.Store)"
+        )
 
 
 def _checked(overrides: dict[str, Any]) -> dict[str, Any]:
@@ -49,6 +82,8 @@ class _LifecycleStore:
 
     ``Mount`` does not run a sub-app's lifespan, so ``App`` also initialises the store
     lazily on the first request; this keeps that from clashing with a real lifespan.
+
+    It also lets stores written for 0.2 work: their ``finish_run`` has no ``heartbeat_at``.
     """
 
     def __init__(self, store: Store) -> None:
@@ -56,6 +91,36 @@ class _LifecycleStore:
         self._users = 0
         self._ready = False
         self._lock = asyncio.Lock()
+        self._checks_heartbeat: bool | None = None  # decided once, when the store is ready
+
+    def _takes_heartbeat(self) -> bool:
+        if self._checks_heartbeat is None:
+            try:
+                params = inspect.signature(self._store.finish_run).parameters
+            except (TypeError, ValueError):
+                params = {}
+            # It has to be there by name: a bare **kwargs may just pass it on to an older store.
+            self._checks_heartbeat = "heartbeat_at" in params
+            if not self._checks_heartbeat:
+                log.warning(
+                    "%s.finish_run does not accept heartbeat_at; add it (see loquent.store.Store) "
+                    "to close a rare race in which a retried run repeats what a stalled one does",
+                    type(self._store).__name__,
+                )
+        return self._checks_heartbeat
+
+    async def finish_run(
+        self,
+        run_id: str,
+        status: RunStatus,
+        error: str | None = None,
+        *,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        if heartbeat_at is not None and self._takes_heartbeat():
+            await self._store.finish_run(run_id, status, error, heartbeat_at=heartbeat_at)
+        else:
+            await self._store.finish_run(run_id, status, error)
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._store, name)
@@ -66,12 +131,14 @@ class _LifecycleStore:
             if not self._ready:
                 await self._store.init()
                 self._ready = True
+                self._takes_heartbeat()  # any warning belongs at startup
 
     async def ensure(self) -> None:
         async with self._lock:
             if not self._ready:
                 await self._store.init()
                 self._ready = True
+                self._takes_heartbeat()  # any warning belongs at startup
 
     async def close(self) -> None:
         async with self._lock:
@@ -145,7 +212,9 @@ class App:
             from loquent.mcp.manager import MCPManager
 
             secrets = None
-            if any(s.per_user for s in servers):  # validate_mcp ensured a stable secret_key
+            if per_user := [s for s in servers if s.per_user]:
+                _check_mcp_store(store, per_user)
+                # validate_mcp ensured a stable secret_key
                 from loquent.mcp.secrets import MCPSecrets, SecretBox
 
                 secrets = MCPSecrets(self._store, SecretBox(settings.effective_secret()))
