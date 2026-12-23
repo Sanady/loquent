@@ -29,6 +29,7 @@ import contextvars
 import fnmatch
 import hashlib
 import hmac
+import itertools
 import json
 import logging
 import os
@@ -318,6 +319,21 @@ class _MemoryTokens:
 # --- sessions -----------------------------------------------------------------------------
 
 
+# Numbers what happens to lists of tools, in order, across all sessions.
+_moments = itertools.count(1)
+
+
+class _Listing:
+    """One listing of a session's tools, from its start on."""
+
+    def __init__(self, started: int) -> None:
+        self.started = started
+        self.tools: list[mt.Tool] = []
+        self.at: float | None = None  # when the list was complete
+        self.task: asyncio.Task[None]
+        self.note: RefusalNote | None = None
+
+
 class _Conn:
     def __init__(self, server: MCPServer, key: tuple[str, str], cid: str | None = None) -> None:
         self.server = server
@@ -329,13 +345,11 @@ class _Conn:
         self.error: str | None = None
         self.dead = False
         self.task: asyncio.Task[None] | None = None
-        self.tools: list[mt.Tool] | None = None
-        self.tools_at = 0.0
-        self.changes = 0  # how often the server said that its tools changed
-        self.gaps = 0  # how often it may have said so unheard, since the stream had ended
-        self.tools_as_of = (0, 0)  # ``changes`` and ``gaps`` when the listing of ``tools`` began
-        self.listing: asyncio.Task[None] | None = None  # shared by everyone who waits for it
-        self.listing_note: RefusalNote | None = None
+        self.listed: _Listing | None = None  # the latest one that worked
+        self.listing: _Listing | None = None  # the latest one; shared by those who wait for it
+        # When the server last said that its tools changed, and when it last did or may have done
+        # so unheard, since the stream had ended. See ``MCPManager._current``.
+        self.last_change = self.last_event = next(_moments)
         self.users = 0  # listings and calls using the session right now
         self.last_used = 0.0
         self.user_tokens: Redactor | None = None  # keeps the user's entry in the manager alive
@@ -350,17 +364,13 @@ class _Conn:
         session = getattr(self.client, "_session", None)
         return not getattr(getattr(session, "_dispatcher", None), "_closed", False)
 
-    @property
-    def stale(self) -> bool:
-        return self.tools_as_of != (self.changes, self.gaps)
-
-    @property
-    def changed(self) -> bool:
-        """Whether the server said that the tools changed since they were listed."""
-        return self.tools_as_of[0] != self.changes
-
     def invalidate(self) -> None:
-        self.changes += 1
+        """The server said that its tools changed."""
+        self.last_change = self.last_event = next(_moments)
+
+    def missed(self) -> None:
+        """The server can't say for a while whether its tools change."""
+        self.last_event = next(_moments)
 
 
 def _leaves(exc: BaseException) -> Iterator[BaseException]:
@@ -488,6 +498,8 @@ class MCPManager:
         user has not connected has no tools to list; ``connected_only=False`` only skips the
         check up front.
         """
+        since = {s.name: self._heard(self._session_key(s, identity))
+                 for s in self._servers.values()}  # fmt: skip
         servers = [
             s
             for s in self._servers.values()
@@ -513,18 +525,25 @@ class MCPManager:
         listed: list[tuple[MCPServer, list[mt.Tool]]] = []
         for s in servers:
             job = jobs[s.name]
-            if not job.done():
-                if job in waiting:
-                    self._lag(self._session_key(s, identity), job)
-                self._warn(s.name, f"mcp server {s.name!r} did not answer within {budget_s:g} s; "
-                           "its tools are skipped")  # fmt: skip
+            if not job.done() and job in waiting:
+                self._lag(self._session_key(s, identity), job)
+            exc = job.exception() if job.done() and not job.cancelled() else None
+            if isinstance(exc, NoConnection):
                 continue
-            exc = job.exception()
-            if exc is None:
-                listed.append((s, job.result()))
-            elif not isinstance(exc, NoConnection):
+            if exc is not None:
                 self._warn(s.name, f"mcp server {s.name!r} is unavailable "
                            f"({self._describe(exc)}); its tools are skipped")  # fmt: skip
+            # An earlier use's job may have a list that this use can't take. The next use waits
+            # for one of its own.
+            elif (
+                job.done()
+                and not job.cancelled()
+                and self._current(found := job.result(), since[s.name])
+            ):
+                listed.append((s, found.tools))
+            else:
+                self._warn(s.name, f"mcp server {s.name!r} did not answer within {budget_s:g} s; "
+                           "its tools are skipped")  # fmt: skip
         return self._expose(listed)
 
     async def call(
@@ -584,7 +603,8 @@ class MCPManager:
         """
         s = self._servers[server]
         with self._failures(s, identity):
-            return [_as_tool(s, t) for t in await self._list(s, identity, listing=False)]
+            found = await self._list(s, identity, listing=False)
+            return [_as_tool(s, t) for t in found.tools]
 
     async def resources(self, identity: Identity, server: str) -> list[dict]:
         return await self._listing(
@@ -832,7 +852,7 @@ class MCPManager:
 
     async def _list(
         self, server: MCPServer, identity: Identity, *, listing: bool = True
-    ) -> list[mt.Tool]:
+    ) -> _Listing:
         # Bounded even when tools_for stopped waiting, so a hung server can't pile up work.
         async with asyncio.timeout(server.timeout_s):
             for attempt in (0, 1):
@@ -845,44 +865,64 @@ class MCPManager:
                         self._retire(conn)  # listing is safe to retry on a fresh session
         raise AssertionError("unreachable")  # pragma: no cover
 
-    async def _tools_of(self, conn: _Conn) -> list[mt.Tool]:
-        """The session's tools: never a list that was outdated before it was asked for.
+    def _current(self, listing: _Listing | None, since: int) -> bool:
+        """Whether a use that needs everything up to ``since`` may use this list.
 
-        Everyone who needs the list waits for the same listing, which goes on when they give up.
-        If the tools change during it, they are listed once more, and that list will do even if
-        they change again: it is newer than the request, and stays stale for the next one.
+        The invariant, for every reader of a list: neither a change nor the end of the stream that
+        announces changes was recorded between the start of the listing and the beginning of the
+        use. Otherwise the use needs a listing that started after it began. So ``since`` is
+        ``_heard`` at the beginning of the use, and the list must be from a listing that started
+        later than that. A list may still be on its way; once in, it is good for ``TOOL_TTL_S``.
+
+        Nothing else may decide this. What happens during the use is up to ``_tools_of``.
         """
-        fresh = self._clock() - conn.tools_at < TOOL_TTL_S
-        if conn.tools is not None and fresh and not conn.stale:
-            return conn.tools
-        for _ in range(2):
-            if conn.listing is None or conn.listing.done():
-                conn.listing = self._job(self._fetch_tools(conn))
-            listing = conn.listing
-            await asyncio.wait({listing})  # cancelling this leaves the listing alone
-            if listing.cancelled():
-                raise _NoListing("the connection was closed")
-            if (exc := listing.exception()) is not None:
-                pass_on_refusal(conn.listing_note)
-                raise exc
-            if not conn.changed:  # a stream that merely ended says nothing about this list
-                break
-        assert conn.tools is not None
-        return conn.tools
+        if listing is None or listing.started <= since:
+            return False
+        return listing.at is None or self._clock() - listing.at < TOOL_TTL_S
 
-    async def _fetch_tools(self, conn: _Conn) -> None:
-        """List the tools of ``conn``. Unless that works, those it has stay outdated."""
+    def _heard(self, key: tuple[str, str]) -> int:
+        """When something was last recorded that may have changed the tools of a session."""
+        conn = self._conns.get(key)
+        return conn.last_event if conn is not None and conn.alive else next(_moments)
+
+    async def _tools_of(self, conn: _Conn) -> _Listing:
+        """The list of the session's tools for a use that begins now.
+
+        Everyone who may use the same listing waits for it together, and it goes on when they
+        give up. If a change is announced during it, the tools are listed once more, and that
+        list will do even if they change again; the next use won't take it. The end of the stream
+        voids nothing for the uses that have begun.
+        """
+        since = conn.last_event
+        if conn.listed is not None and self._current(conn.listed, since):
+            return conn.listed
+        for _ in range(2):
+            listing = conn.listing
+            if listing is None or listing.task.done() or not self._current(listing, since):
+                listing = conn.listing = _Listing(next(_moments))
+                listing.task = self._job(self._fetch_tools(conn, listing))
+            await asyncio.wait({listing.task})  # cancelling this leaves the listing alone
+            if listing.task.cancelled():
+                raise _NoListing("the connection was closed")
+            if (exc := listing.task.exception()) is not None:
+                pass_on_refusal(listing.note)
+                raise exc
+            since = conn.last_change
+            if self._current(listing, since):
+                break
+        return listing
+
+    async def _fetch_tools(self, conn: _Conn, listing: _Listing) -> None:
+        """List the tools of ``conn``. Unless that works, it keeps the list it has."""
         assert conn.client is not None
-        conn.listing_note = note_refusals()
-        as_of = conn.changes, conn.gaps  # later changes may be missing from the list
-        tools: list[mt.Tool] = []
+        listing.note = note_refusals()
         cursor: str | None = None
         conn.users += 1
         try:
             async with asyncio.timeout(conn.server.timeout_s):
                 for _ in range(_MAX_PAGES):
                     page = await conn.client.list_tools(cursor=cursor)
-                    tools.extend(page.tools)
+                    listing.tools.extend(page.tools)
                     cursor = page.next_cursor
                     if not cursor:
                         break
@@ -893,13 +933,15 @@ class MCPManager:
         finally:
             conn.users -= 1
             conn.last_used = self._clock()
-        conn.tools, conn.tools_at, conn.tools_as_of = tools, self._clock(), as_of
+        listing.at = self._clock()
+        if conn.listed is None or conn.listed.started < listing.started:
+            conn.listed = listing
 
     async def _tools_for_call(self, conn: _Conn, phase: _Phase) -> dict[str, mt.Tool] | None:
         """The tools by name; None when only an outdated list is to be had."""
-        phase.relisting = conn.tools is not None
+        phase.relisting = conn.listed is not None
         try:
-            tools = {t.name: t for t in await self._tools_of(conn)}
+            tools = {t.name: t for t in (await self._tools_of(conn)).tools}
             phase.relisting = False  # but still true if this is cancelled, by a timeout say
             return tools
         except NoConnection:
@@ -1280,7 +1322,7 @@ class MCPManager:
             except Exception as exc:  # noqa: BLE001
                 log.debug("mcp server %r: listen ended: %s", conn.server.name,
                           self._describe(exc))  # fmt: skip
-            conn.gaps += 1
+            conn.missed()
             if not conn.alive:
                 self._retire(conn)  # the child exited or the server went away
                 return

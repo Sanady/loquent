@@ -1242,9 +1242,10 @@ async def flipped(c, ctx):
     assert (await ctx.mcp.call("web", "look", {"what": "before"})).text == "look before"
     (conn,) = [x for x in c.app.mcp._conns.values() if x.server.name == "web"]
     await asyncio.sleep(0.1)  # the subscription for the changes is being set up
+    before = conn.last_change
     assert (await ctx.mcp.call("web", "flip")).text == "flipped"
     async with asyncio.timeout(5):
-        while not conn.stale:
+        while conn.last_change == before:
             await asyncio.sleep(0.01)
 
 
