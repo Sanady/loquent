@@ -50,7 +50,7 @@ from mcp.shared.exceptions import MCPError
 from pydantic import ValidationError
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
-from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth
+from loquent.mcp.oauth import OAuthUnavailable, UserOAuth, UserTokenAuth, note_refusals
 from loquent.mcp.redact import (
     Redactor,
     authorization_secrets,
@@ -269,7 +269,6 @@ class _Conn:
         self.tools_lock = asyncio.Lock()
         self.users = 0  # listings and calls using the session right now
         self.last_used = 0.0
-        self.auth: httpx2.Auth | None = None
         self.user_tokens: Redactor | None = None  # keeps the user's entry in the manager alive
 
     @property
@@ -281,11 +280,6 @@ class _Conn:
         # just means "assume alive"; the call path retires a broken session anyway.
         session = getattr(self.client, "_session", None)
         return not getattr(getattr(session, "_dispatcher", None), "_closed", False)
-
-    @property
-    def refused(self) -> str | None:
-        """Why the server's last answer was a 401 to the user's token, if it was one."""
-        return self.auth.refused if isinstance(self.auth, UserTokenAuth) else None
 
     def invalidate(self) -> None:
         self.stale = True
@@ -627,6 +621,7 @@ class MCPManager:
         allow_ask: bool,
     ) -> ToolOutcome:
         server = conn.server
+        refusal = note_refusals()
         try:
             # The listing tells us the tool still exists and what its annotations say, and a
             # 2026-07-28 server refuses calls to tools this client has not listed.
@@ -661,8 +656,8 @@ class MCPManager:
                 self._retire(conn)
             if server.per_user:
                 await self._connection_id(server, identity)  # the token may be what failed
-                if conn.refused:
-                    raise _Unavailable(conn.refused) from None
+                if refusal.reason:
+                    raise _Unavailable(refusal.reason) from None
             raise
         return self._outcome(server, identity, result)
 
@@ -783,6 +778,7 @@ class MCPManager:
     async def _run(self, conn: _Conn, identity: Identity) -> None:
         """Own one session: open it, serve list_changed, close it when asked."""
         _MINIMAL_ENV.set(True)
+        refusal = note_refusals()
         install_log_filter()  # also covers SDK loggers created since the manager was built
         server = conn.server
         errlog: TextIO | None = None
@@ -799,10 +795,9 @@ class MCPManager:
                     transport: Any = stdio_client(params, errlog=errlog)
                 else:
                     assert server.url is not None
-                    conn.auth = self._http_auth(server, identity, conn.cid)
                     http = httpx2.AsyncClient(
                         headers=dict(server.headers),
-                        auth=conn.auth,
+                        auth=self._http_auth(server, identity, conn.cid),
                         timeout=httpx2.Timeout(30.0, read=300.0),
                         event_hooks={"request": [self._credential_recorder(server)]}
                         if isinstance(server.auth, CustomAuth)
@@ -846,7 +841,7 @@ class MCPManager:
             text = self._describe(exc)
             if not conn.ready.is_set():
                 # Callers put this in outcomes, so it gets the outcome's masking.
-                text = conn.refused or self._describe(
+                text = refusal.reason or self._describe(
                     exc, self._outcome_redactor(server, identity, shapes=True)
                 )
                 conn.error = text

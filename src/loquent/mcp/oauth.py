@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextvars
 import ipaddress
 import json
 import logging
@@ -444,10 +445,7 @@ class UserOAuth:
             if got is None or got["access_token"] != rejected:
                 return got
             if got["gen"] != rec["gen"]:
-                # Refreshed, to the same token. A refusal of this one must not refresh again at
-                # once: the server and the provider could keep that up for ever.
-                self._cool_down((user_id, server.name, got["gen"]), REFUSED)
-                return got
+                return got  # refreshed, to the same token: ``_refresh`` has set the cooldown
             # The shared attempt was not told of the refusal and changed nothing: go round.
 
     @staticmethod
@@ -528,13 +526,19 @@ class UserOAuth:
         return rec, "connected"
 
     async def _store(
-        self, server: MCPServer, user_id: str, base: Record, token: OAuthToken
+        self,
+        server: MCPServer,
+        user_id: str,
+        base: Record,
+        token: OAuthToken,
+        *,
+        gen: str | None = None,
     ) -> Record:
         now = time.time()
         life = token.expires_in
         rec = {
             **base,
-            "gen": pysecrets.token_urlsafe(9),
+            "gen": gen or pysecrets.token_urlsafe(9),
             "access_token": token.access_token,
             # RFC 6749 §6: a refresh response may leave out what did not change.
             "refresh_token": token.refresh_token or base.get("refresh_token"),
@@ -594,7 +598,13 @@ class UserOAuth:
         async with self._lock(owner, server.name):
             current = await self._secrets.get_tokens(owner, server.name)
             if current is not None and current["gen"] == gen:
-                return await self._store(server, user_id, rec, token)
+                new_gen = pysecrets.token_urlsafe(9)
+                if token.access_token == rec["access_token"]:
+                    # If the server refuses this token, refreshing again at once is pointless, and
+                    # the two could keep it up for ever. Set before the row can be read, and here
+                    # rather than by a waiting caller, who may be gone.
+                    self._cool_down((user_id, server.name, new_gen), REFUSED)
+                return await self._store(server, user_id, rec, token, gen=new_gen)
         # Disconnected, reconnected or refreshed elsewhere meanwhile: that result stands. Only
         # after a disconnect are the late tokens revoked: see finish_connect for why not
         # otherwise.
@@ -608,6 +618,12 @@ class UserOAuth:
             k: v for k, v in self._cooldown.items() if now - v[0] < REFRESH_COOLDOWN_S
         }
         self._cooldown[key] = (now, reason)
+
+    def accepted(self, server: MCPServer, user_id: str, rec: Record) -> None:
+        """The server took ``rec``'s token, so a cooldown for its refusal is over."""
+        key = (user_id, server.name, rec["gen"])
+        if self._cooldown.get(key, (0.0, ""))[1] == REFUSED:
+            del self._cooldown[key]
 
     # -- discovery and registration -----------------------------------------------------
 
@@ -975,6 +991,27 @@ class UserOAuth:
         return bytes(out)
 
 
+class RefusalNote:
+    """Why the latest request made in this context got a 401 for the user's token, if it did."""
+
+    def __init__(self) -> None:
+        self.reason: str | None = None
+
+
+# The SDK sends each request in a copy of its caller's context, so a note a call puts here is
+# written by that call's own requests and by no other call sharing the session.
+_NOTE: contextvars.ContextVar[RefusalNote | None] = contextvars.ContextVar(
+    "loquent_mcp_refusal", default=None
+)
+
+
+def note_refusals() -> RefusalNote:
+    """A note for the requests made from here on in the current context."""
+    note = RefusalNote()
+    _NOTE.set(note)
+    return note
+
+
 class UserTokenAuth(httpx2.Auth):
     """Puts one user's current access token on one MCP session's requests.
 
@@ -983,41 +1020,43 @@ class UserTokenAuth(httpx2.Auth):
     account never carries the token of another. Without a usable token it raises, so no
     request goes out bare. A 401 gets one refresh and one retry; if the server refuses the new
     token too, that 401 stands, and the connection stays: the fault may be the server's.
-    ``refused`` then says so until a request gets through.
+    The caller's ``RefusalNote`` then says so.
     """
 
     def __init__(self, oauth: UserOAuth, server: MCPServer, user_id: str, cid: str) -> None:
         self._oauth, self._server, self._user_id, self._cid = oauth, server, user_id, cid
-        self.refused: str | None = None
 
     def __repr__(self) -> str:
         return f"UserTokenAuth({self._server.name})"
 
-    async def _token(self, rejected: str | None = None) -> str:
+    async def _record(self, rejected: str | None = None) -> Record:
         rec = await self._oauth.credentials(self._server, self._user_id, rejected=rejected)
         if rec is None or rec["cid"] != self._cid:
             raise OAuthError("this session has no usable token")
-        return rec["access_token"]
+        return rec
 
     async def async_auth_flow(
         self, request: httpx2.Request
     ) -> AsyncGenerator[httpx2.Request, httpx2.Response]:
         if _origin(str(request.url)) != _origin(self._server.url or ""):
             raise OAuthError("a request left the MCP server's origin")
-        token = await self._token()
-        request.headers["Authorization"] = f"Bearer {token}"
+        note = _NOTE.get() or RefusalNote()
+        note.reason = None  # whatever happens to this request, it is not an earlier one's 401
+        rec = await self._record()
+        request.headers["Authorization"] = f"Bearer {rec['access_token']}"
         response = yield request
-        if response.status_code != 401:
-            self.refused = None
-            return
-        try:
-            token = await self._token(rejected=token)
-        except OAuthError as e:
-            self.refused = str(e)
-            return  # the 401 stands
-        request.headers["Authorization"] = f"Bearer {token}"
-        response = yield request
-        self.refused = REFUSED if response.status_code == 401 else None
+        if response.status_code == 401:
+            try:
+                rec = await self._record(rejected=rec["access_token"])
+            except OAuthError as e:
+                note.reason = str(e)
+                return  # the 401 stands
+            request.headers["Authorization"] = f"Bearer {rec['access_token']}"
+            response = yield request
+        if response.status_code == 401:
+            note.reason = REFUSED
+        elif response.is_success:
+            self._oauth.accepted(self._server, self._user_id, rec)
 
 
 __all__ = [
@@ -1030,4 +1069,5 @@ __all__ = [
     "UserOAuth",
     "UserTokenAuth",
     "check_url",
+    "note_refusals",
 ]

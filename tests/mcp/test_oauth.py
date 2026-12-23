@@ -1395,3 +1395,146 @@ async def test_padded_issuer_is_refused(caplog):
         with pytest.raises(OAuthSetupError) as ei:
             await e.oauth.start_connect(e.server, "u1", return_to="/")
         assert len(str(ei.value)) < 500 and "too long" in str(ei.value)
+
+
+def break_network(monkeypatch, *, when=lambda body: True, wait: asyncio.Event | None = None):
+    """Requests to the MCP server whose body matches ``when`` fail without a response."""
+    real = httpx2.AsyncHTTPTransport.handle_async_request
+
+    async def handle(self, request):
+        if request.url.path == "/mcp" and request.method == "POST" and when(request.content):
+            if wait is not None:
+                await wait.wait()
+            raise httpx2.ConnectError("no route to host")
+        return await real(self, request)
+
+    monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", handle)
+
+
+async def test_failure_after_a_refused_call_is_reported_as_itself(monkeypatch):
+    async with env(auth=PRE) as e:
+        m = e.manager()
+        try:
+            await e.connect("u1", m.oauth)
+            await headers_of(e, m, "u1")
+            await same_token_again(e)
+            out = await m.call(Identity.user("u1"), "gh__echo", {"text": "x"})
+            assert "refused the user's token" in out.text
+            break_network(monkeypatch)
+            for _ in range(2):  # on the open session, then opening a new one
+                out = await m.call(Identity.user("u1"), "gh__echo", {"text": "x"})
+                assert out.is_error and "refused" not in out.text
+                assert "onnect" in out.text  # ConnectError, or the connection it closed
+        finally:
+            await m.aclose()
+
+
+async def test_one_calls_refusal_does_not_label_a_concurrent_failure(monkeypatch):
+    async with env(auth=PRE) as e:
+        m = e.manager()
+        try:
+            await e.connect("u1", m.oauth)
+            await headers_of(e, m, "u1")
+            first_done = asyncio.Event()
+            break_network(monkeypatch, when=lambda body: b"cut-off" in body, wait=first_done)
+            user = Identity.user("u1")
+            cut = asyncio.create_task(m.call(user, "gh__echo", {"text": "cut-off"}))
+            await asyncio.sleep(0.1)  # on its way, with its token already attached
+            await same_token_again(e)
+            refused = await m.call(user, "gh__echo", {"text": "x"})
+            first_done.set()
+            assert "refused the user's token" in refused.text
+            assert "refused" not in (await cut).text
+        finally:
+            await m.aclose()
+
+
+async def test_slow_store_does_not_let_extra_refreshes_through(monkeypatch):
+    async with env(auth=PRE) as e:
+        await e.connect()
+        token = await same_token_again(e)
+        real, spent = e.store.set_mcp_secret, len(e.fake.token_requests)
+
+        async def slow(*a, **kw):
+            await real(*a, **kw)
+            await asyncio.sleep(0.1)  # written, but the refresh has not heard so yet
+
+        monkeypatch.setattr(e.store, "set_mcp_secret", slow)
+
+        async def caller(i):
+            await asyncio.sleep(i * 0.003)
+            return await e.oauth.credentials(e.server, "u1", rejected=token)
+
+        async with asyncio.timeout(10):
+            got = await asyncio.gather(*map(caller, range(100)), return_exceptions=True)
+        assert len(e.fake.token_requests) == spent + 1
+        assert all(isinstance(g, dict | OAuthUnavailable) for g in got)
+
+
+async def test_cooldown_is_set_even_if_every_caller_is_cancelled():
+    async with env(auth=PRE) as e:
+        await e.connect()
+        token = await same_token_again(e)
+        e.fake.token_delay, spent = 0.1, len(e.fake.token_requests)
+        task = asyncio.create_task(e.oauth.credentials(e.server, "u1", rejected=token))
+        await asyncio.sleep(0.05)
+        task.cancel()
+        await e.oauth.aclose()  # the refresh itself runs to its end
+        with pytest.raises(OAuthUnavailable):
+            await e.oauth.credentials(e.server, "u1", rejected=token)
+        assert len(e.fake.token_requests) == spent + 1
+
+
+@pytest.mark.parametrize(("status", "cleared"), [(200, True), (500, False), (401, False)])
+async def test_cooldown_ends_when_the_same_token_is_accepted(status, cleared):
+    async with env(auth=PRE) as e:
+        await e.connect()
+        await same_token_again(e)
+        cid = (await e.tokens())["cid"]
+        flow = oauth_mod.UserTokenAuth(e.oauth, e.server, "u1", cid).async_auth_flow(
+            httpx2.Request("POST", e.url)
+        )
+        await flow.__anext__()
+        await flow.asend(httpx2.Response(401))  # refreshed: the same token, sent again
+        with pytest.raises(StopAsyncIteration):
+            await flow.asend(httpx2.Response(status))
+        await e.age()
+        e.fake.token_failure, spent = None, len(e.fake.token_requests)
+        assert await e.oauth.refresh_if_needed(e.server, "u1") is cleared
+        assert len(e.fake.token_requests) == spent + cleared
+
+
+async def test_accepted_token_does_not_end_the_cooldown_of_a_failed_refresh():
+    async with env(auth=PRE) as e:
+        await e.connect()
+        rec = await e.tokens()
+        rec["refresh_at"] = 1.0  # due, still valid
+        await MCPSecrets(e.store, SecretBox(KEY)).set_tokens("user:u1", "gh", rec)
+        e.fake.token_failure, spent = (503, {}), len(e.fake.token_requests)
+        for _ in range(3):
+            flow = oauth_mod.UserTokenAuth(e.oauth, e.server, "u1", rec["cid"]).async_auth_flow(
+                httpx2.Request("POST", e.url)
+            )
+            await flow.__anext__()
+            with pytest.raises(StopAsyncIteration):
+                await flow.asend(httpx2.Response(200))
+        assert len(e.fake.token_requests) == spent + 1
+
+
+async def test_each_request_starts_with_a_clean_note():
+    """Within one call: a refused request, then one that never gets an answer."""
+    async with env(auth=PRE) as e:
+        await e.connect()
+        await same_token_again(e)
+        auth = oauth_mod.UserTokenAuth(e.oauth, e.server, "u1", (await e.tokens())["cid"])
+        note = oauth_mod.note_refusals()
+        flow = auth.async_auth_flow(httpx2.Request("POST", e.url))
+        await flow.__anext__()
+        await flow.asend(httpx2.Response(401))
+        with pytest.raises(StopAsyncIteration):
+            await flow.asend(httpx2.Response(401))
+        assert note.reason == oauth_mod.REFUSED
+        flow = auth.async_auth_flow(httpx2.Request("POST", e.url))
+        await flow.__anext__()
+        await flow.aclose()  # what a ConnectError does to it
+        assert note.reason is None
