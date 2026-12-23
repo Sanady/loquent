@@ -325,10 +325,19 @@ class SqliteStore:
     async def heartbeat(self, run_id: str) -> None:
         await self._write("UPDATE runs SET heartbeat_at=? WHERE id=?", (_iso(_now()), run_id))
 
-    async def finish_run(self, run_id: str, status: RunStatus, error: str | None = None) -> None:
+    async def finish_run(
+        self,
+        run_id: str,
+        status: RunStatus,
+        error: str | None = None,
+        *,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        beat = None if heartbeat_at is None else _iso(heartbeat_at)
         await self._write(
-            "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status='running'",
-            (status, error, _iso(_now()), run_id),
+            "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status='running' "
+            "AND (? IS NULL OR heartbeat_at=?)",
+            (status, error, _iso(_now()), run_id, beat, beat),
         )
 
     async def request_cancel(self, run_id: str) -> None:

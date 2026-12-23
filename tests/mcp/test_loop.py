@@ -773,6 +773,62 @@ async def test_a_turn_that_hangs_after_a_widget_call_is_cut_off(monkeypatch):
     assert ev[-1]["outcome"] == {"type": "success", "pendingToolCallIds": ["w1"]}
 
 
+async def test_an_agent_that_answers_its_own_widget_call_may_take_its_time(monkeypatch):
+    monkeypatch.setattr(runner, "TURN_TAIL_S", 0.2)
+
+    async def think():
+        await asyncio.sleep(0.5)
+
+    mine = ToolCallResultEvent(message_id="r1", tool_call_id="w1", content="{}", role="tool")
+    async with web(widget_then(mine, think, *text("done"))) as c:
+        ev = await say(c)
+    assert said(ev).endswith("done") and ev[-1]["outcome"] == {"type": "success"}
+
+
+async def test_the_turn_tail_counts_from_the_widget_that_still_waits(monkeypatch):
+    monkeypatch.setattr(runner, "TURN_TAIL_S", 0.6)
+
+    async def think():
+        await asyncio.sleep(0.4)
+
+    mine = ToolCallResultEvent(message_id="r1", tool_call_id="w1", content="{}", role="tool")
+    second = call("loquent_confirm", {"message": "?"}, "w2")
+    async with web(widget_then(think, *second, mine, think, *text("done"))) as c:
+        ev = await say(c)
+    assert said(ev).endswith("done")
+    assert ev[-1]["outcome"] == {"type": "success", "pendingToolCallIds": ["w2"]}
+
+
+async def test_a_stop_is_remembered_when_the_next_check_fails():
+    """Stop is seen while the first tool finishes; then the store can't be asked any more."""
+    ran, tasks = [], []
+
+    async def limiter(user, server, tool):
+        ran.append(tool)
+        tasks.append(asyncio.current_task())
+        return True
+
+    turn = [*call("web__slow", {"seconds": 0.2}), *call("web__echo", {"text": "never"})]
+    agent = Scripted(turn, text("never"))
+    async with web(agent, tool_limiter=limiter) as c:
+        store = c.app._store._store
+        asked, seen = store.is_cancel_requested, []
+
+        async def flaky(run_id):
+            if seen:
+                raise OSError("store away")
+            if not tasks:
+                return await asked(run_id)
+            await asyncio.wait({tasks[0]})
+            seen.append(True)
+            return True
+
+        store.is_cancel_requested = flaky
+        ev = await say(c)
+    assert ran == ["slow"] and results(ev) == ["done"]
+    assert ev[-1]["outcome"] == {"type": "cancelled"} and len(agent.inputs) == 1
+
+
 async def test_shutdown_during_a_call_interrupts_the_run_with_the_call_stored():
     agent = Scripted(call("web__slow", {"seconds": 30}, "c1"), text("never"))
     async with web(agent) as c:

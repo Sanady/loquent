@@ -241,9 +241,19 @@ class MongoStore:
             {"active_run_id": run_id}, {"$set": {"active_heartbeat_at": now}}
         )
 
-    async def finish_run(self, run_id: str, status: RunStatus, error: str | None = None) -> None:
+    async def finish_run(
+        self,
+        run_id: str,
+        status: RunStatus,
+        error: str | None = None,
+        *,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        only: dict = {"_id": run_id, "status": "running"}
+        if heartbeat_at is not None:
+            only["heartbeat_at"] = _ms(heartbeat_at)
         res = await self._db.runs.update_one(
-            {"_id": run_id, "status": "running"},
+            only,
             {"$set": {"status": status, "error": error, "finished_at": _now()}},
         )
         if res.modified_count:

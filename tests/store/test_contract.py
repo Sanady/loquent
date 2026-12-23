@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -114,6 +114,28 @@ async def test_finish_run_is_idempotent_on_terminal(store: Store):
     got = await store.get_run(run.id)
     assert got.status == "failed" and got.error == "boom" and got.finished_at is not None
     assert await store.get_run("nope") is None
+
+
+async def test_finish_run_only_if_the_heartbeat_has_not_moved(store: Store, monkeypatch):
+    # Microseconds that Mongo can't store: what counts is the value the store handed out.
+    clock = [datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=UTC)]
+    module = sys.modules[type(store).__module__]
+    truncate = getattr(module, "_ms", lambda dt: dt)
+    monkeypatch.setattr(module, "_now", lambda: truncate(clock[0]))
+    t = await _thread(store)
+    run = await store.create_run(t.id)
+    read = (await store.get_run(run.id)).heartbeat_at
+    clock[0] += timedelta(seconds=40)
+    await store.heartbeat(run.id)  # it woke up after ``read``
+    await store.finish_run(run.id, "interrupted", heartbeat_at=read)
+    got = await store.get_run(run.id)
+    assert got.status == "running" and got.finished_at is None
+    with pytest.raises(RunInProgress):
+        await store.create_run(t.id)
+
+    await store.finish_run(run.id, "interrupted", heartbeat_at=got.heartbeat_at)
+    assert (await store.get_run(run.id)).status == "interrupted"
+    await store.create_run(t.id)  # the thread is free again
 
 
 async def test_heartbeat_advances(store: Store):

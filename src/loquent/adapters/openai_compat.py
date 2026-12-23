@@ -29,7 +29,15 @@ from loquent.protocol import new_id
 log = logging.getLogger("loquent.adapters")
 
 _INVALID = "Upstream model returned an invalid response"
+_CUT_OFF = "The model's answer was cut off before its tool call was complete"
 _TEXT_ROLES = ("user", "system", "developer")
+
+
+def _is_object(text: str) -> bool:
+    try:
+        return isinstance(json.loads(text), dict)
+    except (ValueError, RecursionError):
+        return False
 
 
 def _text(content: Any) -> str:
@@ -161,6 +169,7 @@ class OpenAICompatAdapter:
         text_open = False
         calls: dict[int, dict[str, str]] = {}
         finished = False
+        truncated = False  # the model was stopped before it was done
         error: str | None = None
         try:
             async with self._open(body, headers) as resp:
@@ -189,6 +198,8 @@ class OpenAICompatAdapter:
                             raise AgentError(_INVALID)
                         if choice.get("finish_reason"):
                             finished = True
+                            if choice["finish_reason"] in ("length", "content_filter"):
+                                truncated = True
                         d = choice.get("delta") or {}
                         if not isinstance(d, dict):
                             raise AgentError(_INVALID)
@@ -224,6 +235,14 @@ class OpenAICompatAdapter:
                 ):
                     # Cut off: the arguments may be incomplete, so nothing may be run on them.
                     raise AgentError(_INVALID)
+                # A prefix of an object is never an object, so whatever parses is complete. No
+                # arguments at all may mean that they, or part of the name, never arrived.
+                if (
+                    ctx.runs_tools
+                    and truncated
+                    and not all(_is_object(c["args"]) for c in calls.values())
+                ):
+                    raise AgentError(_CUT_OFF)
         except AgentError as e:
             error = str(e)
         except (httpx.HTTPError, httpx.InvalidURL):

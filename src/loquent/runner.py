@@ -146,6 +146,7 @@ class _Call:
     answer: None = None  # as in ``HeldCall``: nobody was asked about it yet
     shown: None = None
     resolved: bool = False  # the agent ran it itself and yielded the result
+    deadline: float = math.inf  # for the agent to finish its turn, if this waits for the user
 
 
 def _json(value: Any) -> str:
@@ -252,6 +253,7 @@ class _Runner:
         self.last_flush = now
         self.last_heartbeat = now
         self.last_cancel_check = -math.inf
+        self.cancel_seen = False  # a stop, once seen, holds even if the store can't be asked
 
     # persistence
 
@@ -315,13 +317,13 @@ class _Runner:
                 await self.store.heartbeat(self.run.id)
             except Exception:
                 log.exception("heartbeat failed for run %s", self.run.id)
-        if now - self.last_cancel_check >= CANCEL_POLL_S:
+        if not self.cancel_seen and now - self.last_cancel_check >= CANCEL_POLL_S:
             self.last_cancel_check = now
             try:
-                return await self.store.is_cancel_requested(self.run.id)
+                self.cancel_seen = await self.store.is_cancel_requested(self.run.id)
             except Exception:
                 log.exception("cancel check failed for run %s", self.run.id)
-        return False
+        return self.cancel_seen
 
     async def next_event(self, pump: _AdapterPump, deadline: float = math.inf) -> Any:
         """Wait for the adapter's next event, doing housekeeping while it is slow."""
@@ -592,8 +594,8 @@ class _Runner:
 
         Without MCP this stops right after the first widget call and returns only that one.
         With it, the turn is read to its end, and every finished call the agent did not answer
-        itself is returned, in order. Once a call waits for the user, the agent has
-        ``TURN_TAIL_S`` to finish, and an error no longer fails the run.
+        itself is returned, in order. While a call waits for the user, the agent has
+        ``TURN_TAIL_S`` from that call to finish, and an error does not fail the run.
         """
         calls: dict[str, _Call] = {}
         if self.mcp is None:
@@ -643,6 +645,8 @@ class _Runner:
                         call.args += event.delta
                 elif event.type == EventType.TOOL_CALL_RESULT:
                     call.resolved = True
+                    deadline = min((c.deadline for c in calls.values() if not c.resolved),
+                                   default=math.inf)  # fmt: skip
                 else:
                     call.ended = True
                     registry = self.ctx.widget_registry
@@ -652,8 +656,9 @@ class _Runner:
                         and not registry.is_internal(call.name)
                     ):
                         return call
-                    if self.needs_user(call):
-                        deadline = min(deadline, self.clock() + TURN_TAIL_S)
+                    if call.deadline == math.inf and self.needs_user(call):
+                        call.deadline = self.clock() + TURN_TAIL_S
+                        deadline = min(deadline, call.deadline)
             if await self.tick():
                 raise _CancelRequested
 
@@ -744,6 +749,8 @@ async def effective_status(
         heartbeat = heartbeat.replace(tzinfo=UTC)
     if now - heartbeat <= timedelta(seconds=stale_after_s):
         return "running"
-    await store.finish_run(run.id, "interrupted")
+    # Not if it has woken up since ``run`` was read: it may be running a tool, which a Retry
+    # would then run again.
+    await store.finish_run(run.id, "interrupted", heartbeat_at=run.heartbeat_at)
     fresh = await store.get_run(run.id)
     return fresh.status if fresh is not None else "interrupted"

@@ -406,3 +406,41 @@ async def test_cut_off_stream_yields_no_tool_calls_when_they_would_run(runs_tool
             got.append(e)
     tool = [] if runs_tools else ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
     assert types(got) == message + tool
+
+
+COMPLETE = {"index": 0, "id": "c0", "function": {"name": "web__a", "arguments": '{"n": 1}'}}
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter"])
+@pytest.mark.parametrize(
+    "arguments", ["", '{"path": "/tm', "null"], ids=["none", "partial", "not-an-object"]
+)
+@pytest.mark.parametrize("runs_tools", [True, False])
+async def test_truncated_calls_never_reach_the_tool_loop(reason, arguments, runs_tools):
+    cut = {"index": 1, "id": "c1", "function": {"name": "web__delete", "arguments": arguments}}
+    end = {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+    adapter = make(ok(delta(tool_calls=[COMPLETE]), delta(tool_calls=[cut]), end))
+    inp = RunAgentInput(
+        thread_id="t", run_id="r", state={}, messages=[], tools=[], context=[], forwarded_props={}
+    )
+    got = []
+    with pytest.raises(AgentError, match="cut off") if runs_tools else nullcontext():
+        async for e in adapter.run(
+            inp, RunContext(thread_id="t", run_id="r", runs_tools=runs_tools)
+        ):
+            got.append(e)
+    assert types(got).count("TOOL_CALL_END") == (0 if runs_tools else 2)
+
+
+@pytest.mark.parametrize("reason", ["length", "content_filter", "tool_calls"])
+async def test_complete_calls_survive_any_finish_reason(reason):
+    end = {"choices": [{"index": 0, "delta": {}, "finish_reason": reason}]}
+    no_args = {"index": 1, "id": "c1", "function": {"name": "web__b", "arguments": ""}}
+    calls = [COMPLETE, no_args] if reason == "tool_calls" else [COMPLETE]
+    adapter = make(ok(delta(tool_calls=calls), end))
+    inp = RunAgentInput(
+        thread_id="t", run_id="r", state={}, messages=[], tools=[], context=[], forwarded_props={}
+    )
+    ctx = RunContext(thread_id="t", run_id="r", runs_tools=True)
+    got = [e async for e in adapter.run(inp, ctx)]
+    assert types(got).count("TOOL_CALL_END") == len(calls)

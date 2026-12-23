@@ -443,6 +443,17 @@ async def test_effective_status_marks_stale_running_run_interrupted(store):
     assert await effective_status(store, run, now=later, stale_after_s=60) == "running"
 
 
+async def test_effective_status_spares_a_run_that_woke_up(store):
+    """Its heartbeat came after ``run`` was read, so it may be running a tool by now."""
+    thread = await store.create_thread("owner", "t")
+    run = await store.create_run(thread.id)
+    later = datetime.now(UTC) + timedelta(seconds=31)
+    await asyncio.sleep(0.002)
+    await store.heartbeat(run.id)
+    assert await effective_status(store, run, now=later) == "running"
+    assert (await store.get_run(run.id)).status == "running"
+
+
 async def test_effective_status_leaves_terminal_runs_alone(store):
     thread = await store.create_thread("owner", "t")
     run = await store.create_run(thread.id)
