@@ -108,11 +108,8 @@ class FunctionAdapter:
         open_id: str | None = None
         last_text_id: str | None = None
         items = self._items(input, ctx)
-        rows = 0
         try:
             async for item in items:
-                if ctx.mcp is not None and ctx.mcp._rows != rows:
-                    rows, open_id = ctx.mcp._rows, None  # the runner ended the text for a tool row
                 if isinstance(item, str):
                     if not item:
                         continue
@@ -153,7 +150,7 @@ class FunctionAdapter:
                     yield item
                 else:
                     raise TypeError(f"unsupported value yielded by agent function: {item!r}")
-            if open_id is not None and (ctx.mcp is None or ctx.mcp._rows == rows):
+            if open_id is not None:
                 yield TextMessageEndEvent(message_id=open_id)
                 open_id = None
         finally:

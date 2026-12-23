@@ -13,11 +13,15 @@ from pathlib import Path
 
 import pytest
 from ag_ui.core import (
+    TextMessageContentEvent,
+    TextMessageEndEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
     ToolCallEndEvent,
     ToolCallResultEvent,
     ToolCallStartEvent,
 )
+from fake_as import FakeAS, serve_protected_mcp
 from servers import build, serve_mcp
 from test_approvals import (
     DECLINED,
@@ -42,7 +46,7 @@ from test_loop import Scripted, client, live_run, said, say, text, web
 
 import loquent
 from loquent import runner, ui
-from loquent.mcp.config import MCPServer, ToolRules
+from loquent.mcp.config import MCPServer, OAuthUser, ToolRules
 from loquent.store.sqlite import SqliteStore
 
 sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
@@ -170,18 +174,28 @@ async def test_explicit_key():
         assert c.ran == ["first", "first"] and said(ev) == "look first, look first"
 
 
-async def test_a_key_belongs_to_one_tool():
+@pytest.mark.parametrize("same_run", [False, True])
+async def test_a_key_belongs_to_one_tool(same_run, caplog):
+    """Also when server and tool make up the same name: ``a`` + ``b__look``, ``a__b`` + ``look``."""
+
     async def agent(messages, ctx):
-        tool = "peek" if ctx.answer else "look"
-        yield (await ctx.mcp.call("web", tool, {"what": "x"}, key="k")).text
+        if ctx.answer is None:
+            yield (await ctx.mcp.call("a", "b__look", {"what": "x"}, key="k")).text
+        if ctx.answer is not None or same_run:
+            yield (await ctx.mcp.call("a__b", "look", {"what": "x"}, key="k")).text
         yield ui.ask(CONFIRM)
 
-    rec = Recorder()
-    rec.add("peek", read_only=True)
-    async with recorded(agent, rec=rec) as c:
-        ev = await say(c)
-        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
-        assert failed(ev) and said(ev) == ""
+    one, two = Recorder(), Recorder()
+    one.add("b__look", read_only=True)
+    async with serve_mcp(one.server) as u1, serve_mcp(two.server) as u2:
+        servers = [MCPServer(name="a", url=u1), MCPServer(name="a__b", url=u2)]
+        async with client(agent, *servers) as c:
+            ev = await say(c)
+            if not same_run:
+                ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+            assert failed(ev) and one.ran == ["x"] and two.ran == []
+    line = next(x for x in caplog.text.splitlines() if x.startswith("ValueError"))
+    assert "a: b__look" in line and "a__b: look" in line
 
 
 async def test_gathered_calls_get_stable_ids():
@@ -351,8 +365,7 @@ async def test_an_approval_covers_only_the_arguments_shown():
     whats = iter(["shown", "other", "other"])
 
     async def agent(messages, ctx):
-        r = await ctx.mcp.call("web", "do", {"what": next(whats)}, key="k", approve=True)
-        yield r.text
+        yield (await ctx.mcp.call("web", "do", {"what": next(whats)}, approve=True)).text
 
     async with recorded(agent) as c:
         ev = await say(c)
@@ -361,6 +374,74 @@ async def test_an_approval_covers_only_the_arguments_shown():
         assert [r[2] for r in rows(ev)] == [{"what": "other"}]  # each row shows what ran
         await answer(c, tid_of(ev), *pending(ev), YES)
         assert c.ran == ["other"]
+
+
+async def test_a_keyed_call_runs_with_the_arguments_shown():
+    """However often the arguments change, one approval is enough, and for what was shown."""
+    whats = iter("abcdef")
+
+    async def agent(messages, ctx):
+        r = await ctx.mcp.call("web", "do", {"what": next(whats)}, key="k", approve=True)
+        yield r.text
+        yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ((card, args),) = cards(ev).items()
+        assert args["args"] == {"what": "a"}
+        ev = await answer(c, tid_of(ev), card, YES)
+        assert c.ran == ["a"] and cards(ev) == {} and rows(ev) == [] and said(ev) == "do a"
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["a"] and said(ev) == "do a"
+        # The user's next message starts afresh.
+        ev = await say(c, "again", thread_id=tid_of(ev))
+        assert [a["args"] for a in cards(ev).values()] == [{"what": "d"}]
+
+
+async def test_a_keyed_call_runs_once_after_connecting():
+    texts = iter("abc")
+
+    async def agent(messages, ctx):
+        try:
+            r = await ctx.mcp.call("gh", "echo", {"text": next(texts)}, key="k")
+        except loquent.NotConnected as e:
+            yield e.connect()
+            return
+        yield r.text
+        yield ui.ask(CONFIRM)
+
+    async with github(agent, connected=False) as c:
+        sent, real = [], c.app.mcp.call
+
+        async def spy(identity, exposed, args, **kw):
+            sent.append(args)
+            return await real(identity, exposed, args, **kw)
+
+        c.app.mcp.call = spy
+        ev = await say(c)
+        await c.connect()
+        ev = await answer(c, tid_of(ev), *pending(ev), {"connected": True})
+        assert said(ev) == "a"
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert said(ev) == "a" and sent == [{"text": "a"}]
+
+
+async def test_a_keyed_call_runs_once_after_a_question():
+    asker = Asker().add("trip", {"q": form()})
+    whats = iter("abc")
+
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "trip", {"what": next(whats)}, key="k")).text
+        yield ui.ask(CONFIRM)
+
+    async with asking(agent, asker) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), OSLO)
+        first = said(ev)
+        assert "Oslo" in first
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert said(ev) == first
+    assert [(what, state) for _, what, _, state in asker.calls] == [("a", None), ("a", "1")]
 
 
 async def test_an_approval_covers_only_the_server_it_was_for(monkeypatch):
@@ -718,20 +799,67 @@ async def test_unsaved_calls_do_not_run(monkeypatch):
 
 
 async def test_stop_ends_a_call_in_flight():
-    after = []
+    after, arrived = [], asyncio.Event()
 
     async def agent(messages, ctx):
-        await ctx.mcp.call("web", "slow", {"seconds": 30})
+        await ctx.mcp.call("web", "trip")
         after.append(1)
         yield "never"
 
-    async with web(agent) as c:
+    async def before():
+        arrived.set()
+        await asyncio.sleep(30)
+
+    asker = Asker().add("trip")
+    asker.before = before
+    async with asking(agent, asker) as c:
         task = asyncio.create_task(say(c))
-        run_id = await live_run(c)
-        await asyncio.sleep(0.2)
-        await c.post(f"/api/runs/{run_id}/cancel")
+        await asyncio.wait_for(arrived.wait(), 5)
+        await c.post(f"/api/runs/{await live_run(c)}/cancel")
         ev = await asyncio.wait_for(task, 5)
         assert ev[-1]["outcome"] == {"type": "cancelled"} and after == []
+        assert len(asker.calls) == 1 and len(rows(ev)) == 1
+
+
+@pytest.mark.parametrize("how", ["reply ends", "stop"])
+@pytest.mark.parametrize("what", ["read", "resources", "prompts", "prompt", "tools", "call"])
+async def test_requests_end_with_the_reply(what, how, monkeypatch):
+    tasks, sent = [], asyncio.Event()
+
+    async def agent(messages, ctx):
+        monkeypatch.setattr(c.app.mcp, "_retiring", stuck)
+        monkeypatch.setattr(c.app.mcp, "_tools_of", stuck_listing)
+        ask = {
+            "read": lambda: ctx.mcp.read("web", "doc://a"),
+            "resources": lambda: ctx.mcp.resources("web"),
+            "prompts": lambda: ctx.mcp.prompts("web"),
+            "prompt": lambda: ctx.mcp.prompt("web", "long"),
+            "tools": lambda: ctx.mcp.tools("web"),
+            "call": lambda: ctx.mcp.call("web", "look"),
+        }[what]
+        tasks.append(asyncio.create_task(ask()))
+        await sent.wait()
+        if how == "stop":
+            await asyncio.sleep(30)
+        yield "bye"
+
+    @asynccontextmanager
+    async def stuck(conn, identity):
+        await stuck_listing(conn)
+        yield
+
+    async def stuck_listing(conn):
+        sent.set()
+        await asyncio.sleep(30)
+
+    async with lib(agent) as c:
+        reply = asyncio.create_task(say(c))
+        await asyncio.wait_for(sent.wait(), 5)
+        if how == "stop":
+            await c.post(f"/api/runs/{await live_run(c)}/cancel")
+        await asyncio.wait_for(reply, 5)
+        await asyncio.wait(tasks, timeout=1)
+        assert tasks[0].done() and [x.users for x in c.app.mcp._conns.values()] == [0]
 
 
 async def test_a_call_the_agent_gave_up_on_is_not_repeated():
@@ -782,12 +910,16 @@ async def test_the_tool_limiter_applies():
         assert "Rate limited" in said(ev) and c.ran == [] and asked == [("web", "look")]
 
 
-async def test_calls_nobody_waits_for_end_with_the_reply():
+@pytest.mark.parametrize("wait", [False, True])
+async def test_calls_nobody_waits_for_end_with_the_reply(wait):
     held = []
 
     async def agent(messages, ctx):
         held.append(asyncio.create_task(ctx.mcp.call("web", "look", {"what": "late"})))
         held.append(ctx)
+        if wait:
+            while not c.ran:
+                await asyncio.sleep(0.01)
         yield "bye"
 
     async with recorded(agent) as c:
@@ -795,10 +927,12 @@ async def test_calls_nobody_waits_for_end_with_the_reply():
         assert said(ev).endswith("bye") and ev[-1]["outcome"] == {"type": "success"}
         await asyncio.wait([held[0]], timeout=2)
         assert held[0].done()
-        ran = list(c.ran)
         with pytest.raises(RuntimeError, match="over"):
             await held[1].mcp.call("web", "look", {"what": "later"})
-        assert c.ran == ran
+        # It runs, and is on record, only if the runner got to it before the reply ended.
+        assert c.ran == (["late"] if wait else [])
+        assert list(own_results(ev).values()) == (["look late"] if wait else [])
+        assert held[0].cancelled() is not wait
 
 
 async def test_a_slow_server_is_waited_for(monkeypatch):
@@ -831,6 +965,100 @@ async def test_two_servers_with_colliding_names():
         async with client(agent, *servers) as c:
             await say(c)
     assert (one.ran, two.ran) == (["1"], ["2"])
+
+
+@pytest.mark.parametrize("order", [1, -1])
+async def test_colliding_names_keep_their_own_rules(order):
+    """Gathered: what one server's tool needs says nothing about the other's."""
+    got = {}
+
+    async def agent(messages, ctx):
+        both = [("a", "b__look"), ("a__b", "look")][::order]
+        out = await asyncio.gather(
+            *(ctx.mcp.call(s, t, {"what": "x"}) for s, t in both), return_exceptions=True
+        )
+        got.update({s: r for (s, _), r in zip(both, out, strict=True)})
+        yield "ok"
+
+    one, two = Recorder(), Recorder()
+    one.add("b__look")  # needs approval; the other one doesn't
+    async with serve_mcp(one.server) as u1, serve_mcp(two.server) as u2:
+        servers = [MCPServer(name="a", url=u1), MCPServer(name="a__b", url=u2)]
+        async with client(agent, *servers) as c:
+            await say(c)
+    assert isinstance(got["a"], loquent.ApprovalRequired) and got["a__b"].text == "look x"
+    assert (one.ran, two.ran) == ([], ["x"])
+
+
+def check_texts(events):
+    """Every piece of text is inside its message. Returns the texts, in order."""
+    open_ids, texts = set(), {}
+    for e in events:
+        if e["type"] == "TEXT_MESSAGE_START":
+            assert e["messageId"] not in texts
+            open_ids.add(e["messageId"])
+            texts[e["messageId"]] = ""
+        elif e["type"] == "TEXT_MESSAGE_CONTENT":
+            assert e["messageId"] in open_ids, e
+            texts[e["messageId"]] += e["delta"]
+        elif e["type"] == "TEXT_MESSAGE_END":
+            open_ids.remove(e["messageId"])
+    assert not open_ids
+    return list(texts.values())
+
+
+@pytest.mark.parametrize("raw", [False, True])
+async def test_text_around_a_call_stays_inside_its_message(raw):
+    async def agent(messages, ctx):
+        if raw:
+            yield TextMessageStartEvent(message_id="m", role="assistant")
+
+        def words(w):
+            return TextMessageContentEvent(message_id="m", delta=w) if raw else w
+
+        yield words("0")
+        for i in range(1, 3):
+            call = asyncio.create_task(ctx.mcp.call("web", "look", {"what": str(i)}))
+            while not call.done():
+                yield words(str(i))
+                await asyncio.sleep(0)
+        yield words("!")
+        if raw:
+            yield TextMessageEndEvent(message_id="m")
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        texts = check_texts(ev)
+        assert c.ran == ["1", "2"] and len(texts) >= 4 and texts[-1].endswith("!")
+        order = "".join(texts[1:-1]) + texts[-1][:-1]
+        assert order == "".join(sorted(order)) and set(order) == {"0", "1", "2"}
+
+
+async def test_a_message_that_ends_during_a_call_ends_once():
+    async def agent(messages, ctx):
+        yield TextMessageStartEvent(message_id="m", role="assistant")
+        yield TextMessageContentEvent(message_id="m", delta="x")
+        await ctx.mcp.call("web", "look", {"what": "1"})
+        yield TextMessageEndEvent(message_id="m")
+
+    async with recorded(agent) as c:
+        assert check_texts(await say(c)) == ["hi", "x"]
+
+
+async def test_a_widget_belongs_to_the_text_right_before_it():
+    async def agent(messages, ctx):
+        yield "a"
+        await ctx.mcp.call("web", "look", {"what": "1"})
+        yield "b"
+        yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert check_texts(ev) == ["hi", "a", "b"]
+        last = [e["messageId"] for e in ev if e["type"] == "TEXT_MESSAGE_START"][-1]
+        (widget,) = pending(ev)
+        start = next(e for e in ev if e.get("toolCallId") == widget)
+        assert start["parentMessageId"] == last
 
 
 async def test_sync_agents_get_a_clear_error(caplog):
@@ -902,6 +1130,41 @@ async def test_not_connected_connect_card():
         ev = await answer(c, tid_of(ev), *pending(ev), {"connected": False})
         # "Not now" is an answer: the call fails, and the card does not come back.
         assert said(ev) == "True The MCP server 'gh' is not connected." and pending(ev) == []
+
+
+async def test_not_now_is_remembered_until_the_next_message():
+    declined = []
+
+    async def agent(messages, ctx):
+        try:
+            r = await ctx.mcp.call("gh", "echo", {"text": "1"})
+            yield f"{r.is_error} "
+        except loquent.NotConnected as e:
+            declined.append(e.declined)
+            yield e.connect()
+            return
+        yield (await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)).text
+        yield f" {(await ctx.mcp.call('gh', 'echo', {'text': '2'})).is_error}"
+        try:
+            await ctx.mcp.resources("gh")
+        except loquent.NotConnected as e:
+            declined.append(e.declined)
+
+    rec = Recorder()
+    async with (
+        serve_mcp(rec.server) as web_url,
+        serve_protected_mcp(FakeAS(dcr=True)) as (issuer, url),
+    ):
+        gh = MCPServer(name="gh", url=url, approval="auto", auth=OAuthUser(issuer=issuer))
+        kw = {"public_url": "https://chat.example.com", "secret_key": KEY}
+        async with client(agent, gh, MCPServer(name="web", url=web_url), **kw) as c:
+            ev = await say(c)
+            tid = tid_of(ev)
+            ev = await answer(c, tid, *pending(ev), {"connected": False})
+            ev = await answer(c, tid, *pending(ev), YES)
+            assert said(ev) == "True do x True" and pending(ev) == [] and declined == [False, True]
+            ev = await say(c, "again", thread_id=tid)
+            assert len(cards(ev, "loquent_connect")) == 1 and declined == [False, True, False]
 
 
 async def test_connecting_as_someone_else_asks_again():

@@ -50,6 +50,9 @@ class HeldCall:
     questions: list[tuple[dict, dict]] | None = None
     # The server and tool, when the agent named them itself (``ctx.mcp``).
     target: tuple[str, str] | None = None
+    # The server and tool a stored ``ctx.mcp`` call was for. Only to compare with: the events of
+    # other agents may claim anything here.
+    made_for: tuple[str, str] | None = None
 
 
 @dataclass
@@ -88,8 +91,8 @@ class ThreadLog:
 
     @property
     def connects(self) -> dict[str, bool]:
-        """Server -> the user's last answer to a Connect card."""
-        return self.reader.connects
+        """Server -> the user's last answer to a Connect card since their last message."""
+        return self.reader.connects_since
 
     def call(self, call_id: str) -> HeldCall | None:
         """A ``ctx.mcp`` call of an earlier run, with the user's answers about it."""
@@ -161,7 +164,8 @@ class _Reader:
         self.pending: list[str] = []
         self.held: list[str] = []
         self.approvals: dict[str, tuple[dict, bool]] = {}  # call id -> card args, answer
-        self.connects: dict[str, bool] = {}
+        self.connects: dict[str, bool] = {}  # for the paused turn
+        self.connects_since: dict[str, bool] = {}  # since the user's last message
         # Call id -> the cards with the server's latest questions, and the answers by card id.
         self.questions: dict[str, list[str]] = {}
         self.replies: dict[str, dict] = {}
@@ -179,6 +183,7 @@ class _Reader:
             if events:
                 self.approvals.clear()
                 self.connects.clear()
+                self.connects_since.clear()
                 self.questions.clear()
             return
         asked: dict[str, list[str]] = {}
@@ -206,6 +211,7 @@ class _Reader:
             if ev.get("type") == "TEXT_MESSAGE_START":  # a new message: the thread moves on
                 self.chain = ev["messageId"]
                 self.connects.clear()
+                self.connects_since.clear()
                 self.unanswered.update(self.pending, self.held)
                 self.pending, self.held = [], []
             elif ev.get("type") == "TOOL_CALL_RESULT":
@@ -226,9 +232,10 @@ class _Reader:
         elif card.name == ELICIT_TOOL and not card.agent_made:
             self.replies[card_id] = answer
         elif card.name == CONNECT_TOOL and isinstance(args.get("server"), str):
-            self.connects[args["server"]] = answer.get("connected") is True
+            connected = answer.get("connected") is True
+            self.connects[args["server"]] = self.connects_since[args["server"]] = connected
             if card.agent_made:
-                self.own_answers[card_id] = answer.get("connected") is True
+                self.own_answers[card_id] = connected
 
     def note_question(self, card_id: Any, asked: dict[str, list[str]]) -> None:
         card = self.calls.get(card_id)
@@ -242,6 +249,10 @@ class _Reader:
         kind, cid = ev.get("type"), ev.get("toolCallId")
         if kind == "TOOL_CALL_START":
             self.calls[cid] = HeldCall(cid, ev["toolCallName"], agent_made=is_agent_made(ev))
+            meta = ev.get("metadata") or {}
+            server, tool = meta.get("server"), meta.get("tool")
+            if cid.startswith(CALL_PREFIX) and isinstance(server, str) and isinstance(tool, str):
+                self.calls[cid].made_for = (server, tool)
         elif kind == "TOOL_CALL_RESULT":
             self.results.add(cid)
             self.done[cid] = ev

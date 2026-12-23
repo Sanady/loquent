@@ -14,7 +14,7 @@ import asyncio
 import hashlib
 import json
 from collections import deque
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Coroutine
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
@@ -124,8 +124,7 @@ class MCPContext:
         # Done when ``_take`` has something.
         self._wake: asyncio.Future[None] = self._running_in.create_future()
         self._over: type[BaseException] | None = None
-        # How many calls this run has shown. The runner ends any open text before each.
-        self._rows = 0
+        self._keys: dict[str, tuple[str, str]] = {}  # key -> the server and tool it names
 
     # -- for agents ---------------------------------------------------------------------
 
@@ -154,8 +153,12 @@ class MCPContext:
 
         The call shows as a tool row in the chat. When the agent runs again for the same user
         message, a call with the same server, tool and arguments returns the stored result.
-        ``key`` names the call instead, for arguments that change between runs. The same call
-        made twice in one run is two calls.
+        The same call made twice in one run is two calls.
+
+        ``key`` names the call instead, for arguments that change between runs. A named call runs
+        once, with the arguments it was first shown with: other arguments under the same key are
+        ignored until the user's next message. A key belongs to one tool of one server; using it
+        for another raises ``ValueError``.
 
         A tool that needs approval raises ``ApprovalRequired``; with ``approve=True`` the run
         pauses for the user's answer instead. Either way ``ToolDeclined`` follows a rejection. A
@@ -216,11 +219,33 @@ class MCPContext:
         async def fetch() -> Any:
             self._check(server)
             try:
-                return await get()
+                return await self._while_live(get())
             except NoConnection:
                 raise self._not_connected(Ask(str(server))) from None
 
         return fetch()
+
+    async def _while_live(self, work: Coroutine[Any, Any, Any]) -> Any:
+        """The result of ``work``, which is cancelled when the reply ends first."""
+        over = self._promise()
+        task = asyncio.create_task(work)
+        try:
+            await asyncio.wait({task, over}, return_when=asyncio.FIRST_COMPLETED)
+            return over.result() if over.done() else task.result()
+        finally:
+            over.cancel()
+            if not task.done():
+                task.cancel()
+                await asyncio.wait({task})
+            if not task.cancelled():
+                task.exception()  # seen: the reply may have ended first
+
+    def _promise(self) -> asyncio.Future:
+        """A future that ``_end`` settles if nothing else has by then."""
+        future = self._running_in.create_future()
+        self._unsettled.add(future)
+        future.add_done_callback(self._unsettled.discard)
+        return future
 
     async def _call(
         self, server: str, tool: str, args: dict | None, key: str | None, approve: bool
@@ -236,18 +261,20 @@ class MCPContext:
         name = f"{server}__{tool}"
         call = HeldCall(self._id(what, n), name, sent, ended=True, target=(server, tool))
         known = self._thread.call(call.id)
-        if known is not None and known.name != name:
-            raise ValueError(f"ctx.mcp.call: key {key!r} was already used for {known.name}")
-        if known is not None and known.args != sent and self._thread.result(call.id) is None:
-            # Asked about with other arguments, and never run: this is a call of its own.
-            call.id = self._id(f"{what}|{sent}", n)
-            known = self._thread.call(call.id)
+        if key is not None:
+            first = self._keys.setdefault(key, (known and known.made_for) or (server, tool))
+            if first != (server, tool):
+                raise ValueError(
+                    f"ctx.mcp.call: key {key!r} is for {first[0]}: {first[1]}, "
+                    f"so it can't be used for {server}: {tool}"
+                )
         done = self._thread.result(call.id)
         if done is None:
             if known is not None:
+                call.args = known.args  # what the user saw, whatever the agent says by now
                 call.answer, call.shown = known.answer, known.shown
                 call.questions = known.questions
-            await self._loop.learn(server)  # here, since it may take long
+            await self._while_live(self._loop.learn(server))  # here, since it may take long
             done = await self._submit(Ask(server, call, known is not None, approve))
         meta = done.get("metadata") or {}
         if meta.get("declined") is True:
@@ -265,9 +292,7 @@ class MCPContext:
 
     async def _submit(self, ask: Ask) -> dict:
         self._check(ask.server)
-        ask.future = self._running_in.create_future()
-        self._unsettled.add(ask.future)
-        ask.future.add_done_callback(self._unsettled.discard)
+        ask.future = self._promise()
         self._asks.append(ask)
         if not self._wake.done():
             self._wake.set_result(None)
@@ -322,7 +347,7 @@ class MCPContext:
         return None
 
     def _end(self, *, paused: bool = False) -> None:
-        """Nothing runs any more. An agent still waiting for a call gets ``Paused``, or is
+        """Nothing runs any more. An agent still waiting for something gets ``Paused``, or is
         cancelled when the reply is over."""
         if self._over is None:
             self._over = Paused if paused else RuntimeError

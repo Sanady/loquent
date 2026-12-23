@@ -34,6 +34,7 @@ from ag_ui.core import (
     RunFinishedEvent,
     RunStartedEvent,
     TextMessageEndEvent,
+    TextMessageStartEvent,
     ToolCallArgsEvent,
     ToolCallEndEvent,
     ToolCallResultEvent,
@@ -278,7 +279,10 @@ class _Runner:
         self.seq = 0
         self.pending: list[StoredEvent] = []
         self.flush_failing = False
-        self.open_texts: dict[str, None] = {}  # ordered set of unclosed text message ids
+        self.open_texts: dict[str, TextMessageStartEvent] = {}  # unclosed text messages by id
+        # Texts ended early for a tool row, by the agent's id for them: how they started, and the
+        # id under which the text goes on after the row.
+        self.split_texts: dict[str, tuple[TextMessageStartEvent, str]] = {}
         self.terminated = False
         now = clock()
         self.last_flush = now
@@ -296,7 +300,7 @@ class _Runner:
         if (self.mcp is not None or self.thread is not None) and not is_input:
             self.own_events.append(data)
         if event.type == EventType.TEXT_MESSAGE_START and not is_input:
-            self.open_texts[event.message_id] = None
+            self.open_texts[event.message_id] = event
         elif event.type == EventType.TEXT_MESSAGE_END:
             self.open_texts.pop(event.message_id, None)
         due = self.clock() - self.last_flush >= FLUSH_INTERVAL_S
@@ -555,6 +559,7 @@ class _Runner:
             await self.close_open_texts()
             card = tools.connect_card(ask.server)
             raise _Pause([await self.open_card(CONNECT_TOOL, card)])
+        assert call.target is not None
         batch = Batch([call], [], thread.connects)
         plan = await tools.plan([call], batch)
         if ask.future.done():
@@ -564,11 +569,17 @@ class _Runner:
             return
         if ask.show and not plan[0].waits:
             raise _Stop(OUTDATED_ERROR)
+        for message_id, start in self.open_texts.items():
+            self.split_texts.setdefault(message_id, (start, message_id))
         await self.close_open_texts()
-        direct._rows += 1
         if not ask.stored:
             cid = call.id
-            await self.emit(ToolCallStartEvent(tool_call_id=cid, tool_call_name=call.name))
+            await self.emit(
+                ToolCallStartEvent(
+                    tool_call_id=cid, tool_call_name=call.name,
+                    metadata={"server": ask.server, "tool": call.target[1]},
+                )
+            )  # fmt: skip
             await self.emit(ToolCallArgsEvent(tool_call_id=cid, delta=call.args))
             await self.emit(ToolCallEndEvent(tool_call_id=cid))
         self.waiter = ask.future
@@ -793,6 +804,8 @@ class _Runner:
                 event = self.unique_call_id(event, renamed)
             if event.type == EventType.TOOL_CALL_START:
                 event = mark_agent_call(event)
+            if self.split_texts and (event := await self.rejoin(event)) is None:
+                continue
             await self.emit(event)
             if event.type == EventType.TOOL_CALL_START:
                 calls[event.tool_call_id] = _Call(event.tool_call_id, event.tool_call_name)
@@ -819,6 +832,31 @@ class _Runner:
                         deadline = min(deadline, call.deadline)
             if await self.tick():
                 raise _CancelRequested
+
+    async def rejoin(self, event: BaseEvent) -> BaseEvent | None:
+        """Put text that goes on after a tool row into a message of its own.
+
+        The agent doesn't know that its message was ended for the row, and may have yielded this
+        event before that. None: there is nothing to emit.
+        """
+        if event.type == EventType.TOOL_CALL_START:
+            _, current = self.split_texts.get(event.parent_message_id, (None, None))
+            return event.model_copy(update={"parent_message_id": current}) if current else event
+        if event.type == EventType.TEXT_MESSAGE_START:
+            self.split_texts.pop(event.message_id, None)  # the agent's own new message
+            return event
+        if event.type not in (EventType.TEXT_MESSAGE_CONTENT, EventType.TEXT_MESSAGE_END):
+            return event
+        if event.message_id not in self.split_texts:
+            return event
+        start, current = self.split_texts[event.message_id]
+        if current not in self.open_texts:
+            if event.type == EventType.TEXT_MESSAGE_END:
+                return None
+            current = new_id()
+            self.split_texts[event.message_id] = (start, current)
+            await self.emit(start.model_copy(update={"message_id": current}))
+        return event.model_copy(update={"message_id": current})
 
     def unique_call_id(self, event: BaseEvent, renamed: dict[str, str]) -> BaseEvent:
         """Give a call whose id the thread already uses a new one.

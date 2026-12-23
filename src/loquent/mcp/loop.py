@@ -128,6 +128,8 @@ class MCPLoop:
         self._box = SecretBox(settings.effective_secret())
         self._targets: dict[str, tuple[str, str]] = {}  # exposed name -> server, tool
         self._kinds: dict[str, Kind] = {}  # what offer() found, by exposed name
+        # What learn() found, by server and tool: exposed names of two servers can be the same.
+        self._direct: dict[tuple[str, str], Kind] = {}
         self._widgets_on = widgets_on  # offer() sets it too
         self.max_steps = settings.max_tool_steps
         self.identity = Identity.user(user.id) if user is not None else Identity.app()
@@ -225,7 +227,7 @@ class MCPLoop:
         except (NoConnection, ServerFailed):
             return
         for t in tools:
-            self._kinds[t.exposed] = self._allowed_kind(t)
+            self._direct[t.server, t.name] = self._allowed_kind(t)
 
     async def tools(self, server: str | None) -> list[MCPTool]:
         """The tools ``ctx.mcp.call`` can run; without a server, of all that answer soon."""
@@ -266,7 +268,10 @@ class MCPLoop:
         connected: dict[str, str | None] = {}
         steps = []
         for call in calls:
-            kind = self.classify(call.name, self.identity)
+            if call.target is not None:
+                kind = self._direct.get(call.target, "unknown")
+            else:
+                kind = self.classify(call.name, self.identity)
             if call.name == CONNECT_TOOL and (batch is not None or kind == "connect"):
                 steps.append(await self._plan_connect(call, batch, connected))
             elif batch is None and kind == "widget":
