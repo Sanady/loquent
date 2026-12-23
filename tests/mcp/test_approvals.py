@@ -971,7 +971,7 @@ async def test_a_call_that_may_have_run_is_not_asked_about_again(monkeypatch):
 
         async def dropped_after_running(*a, **kw):
             ran.append((await call_on(*a, **kw)).text)
-            raise manager._NotConnected("gh")
+            raise manager.NoConnection("gh")
 
         monkeypatch.setattr(c.app.mcp, "_call_on", dropped_after_running)
         ev = await answer(c, tid_of(ev), *pending(ev), YES)

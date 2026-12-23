@@ -29,6 +29,7 @@ UNAVAILABLE = "This tool is not available."
 TOO_LONG = "The arguments are too long for the user to approve."
 EXPIRED = "The question from this tool expired, so the call was not finished."
 NO_ANSWER = "The user did not answer."
+CALL_PREFIX = "mcp_"  # how the ids of ``ctx.mcp`` calls start
 NO_RESULT = "This call has no recorded result."
 
 
@@ -47,6 +48,8 @@ class HeldCall:
     shown: dict | None = None  # the approval card's args: what the answer is about
     # The server's last questions about this call, once all are answered: (card args, answer).
     questions: list[tuple[dict, dict]] | None = None
+    # The server and tool, when the agent named them itself (``ctx.mcp``).
+    target: tuple[str, str] | None = None
 
 
 @dataclass
@@ -63,14 +66,71 @@ class ThreadLog:
     history: list[dict]
     batch: Batch | None
     unanswered: set[str]  # calls of paused turns that the user left for a new message
+    reader: _Reader = field(repr=False)
 
     def messages(self, more: Iterable[dict] = ()) -> list[Message]:
         """The agent's view of the thread, plus ``more`` events: every call has a result."""
         return events_to_messages(
             [*self.history, *more],
             group_turns=True,
-            fill=lambda cid: NO_ANSWER if cid in self.unanswered else NO_RESULT,
+            fill=self._missing,
         )
+
+    def _missing(self, call_id: str) -> str:
+        return NO_ANSWER if call_id in self.unanswered else NO_RESULT
+
+    # For function agents, which run from the top each time.
+
+    @property
+    def chain(self) -> str:
+        """The id of the user's last message: what the agent is replying to, run after run."""
+        return self.reader.chain
+
+    @property
+    def connects(self) -> dict[str, bool]:
+        """Server -> the user's last answer to a Connect card."""
+        return self.reader.connects
+
+    def call(self, call_id: str) -> HeldCall | None:
+        """A ``ctx.mcp`` call of an earlier run, with the user's answers about it."""
+        return self.reader.held_call(call_id)
+
+    def result(self, call_id: str) -> dict | None:
+        """The result event of an earlier call, unless its run was replaced."""
+        return self.reader.done.get(call_id)
+
+    def rerun_messages(self) -> list[Message]:
+        """What a function agent is given: after one of Loquent's own cards was answered, the
+        same as before that card.
+
+        The agent doesn't know that its run was paused, and what it calls may depend on the
+        messages. Its ``ctx.mcp`` calls are each directly followed by their result.
+        """
+        events: list[dict] = []
+        for ev in self.history[: self.reader.given]:
+            cid = str(ev.get("toolCallId", ""))
+            ours = cid.startswith(CALL_PREFIX)
+            if ours and ev["type"] == "TOOL_CALL_RESULT":
+                continue
+            events.append(ev)
+            if ours and ev["type"] == "TOOL_CALL_END":
+                events.append(
+                    self.result(cid)
+                    or {"type": "TOOL_CALL_RESULT", "messageId": f"none-{cid}", "toolCallId": cid,
+                        "content": self._missing(cid)}
+                )  # fmt: skip
+        return events_to_messages(events)
+
+    def attachments(self) -> list[str]:
+        """The ids of the files the user sent with the message, if that is the input the agent
+        is given (and not, say, a widget answer)."""
+        given = self.history[: self.reader.given]
+        if not given or given[-1].get("type") != "TEXT_MESSAGE_END":
+            return []
+        mid = given[-1]["messageId"]
+        start = next(e for e in given if e["type"] == "TEXT_MESSAGE_START"
+                     and e["messageId"] == mid)  # fmt: skip
+        return [a["id"] for a in (start.get("metadata") or {}).get("attachments", [])]
 
 
 def used_mcp(history: Iterable[dict]) -> bool:
@@ -106,6 +166,9 @@ class _Reader:
         self.questions: dict[str, list[str]] = {}
         self.replies: dict[str, dict] = {}
         self.own_answers: dict[str, bool] = {}  # the agent's own loquent_connect calls
+        self.done: dict[str, dict] = {}  # call id -> the event with its last result
+        self.chain = ""  # the id of the user's last message
+        self.given = 0  # how much of ``history`` a function agent is given
 
     def run(self, superseded: bool, events: Sequence[StoredEvent]) -> None:
         self.inputs([e.event for e in events if e.is_input])
@@ -137,7 +200,12 @@ class _Reader:
         """What the user sent. It stays in the thread even when its run is superseded."""
         for ev in events:
             self.history.append(ev)
+            card = self.calls.get(ev.get("toolCallId", ""))
+            if ev.get("type") != "TOOL_CALL_RESULT" or (card is not None and card.agent_made):
+                self.given = len(self.history)  # not just an answer to a card of Loquent's own
             if ev.get("type") == "TEXT_MESSAGE_START":  # a new message: the thread moves on
+                self.chain = ev["messageId"]
+                self.connects.clear()
                 self.unanswered.update(self.pending, self.held)
                 self.pending, self.held = [], []
             elif ev.get("type") == "TOOL_CALL_RESULT":
@@ -176,28 +244,33 @@ class _Reader:
             self.calls[cid] = HeldCall(cid, ev["toolCallName"], agent_made=is_agent_made(ev))
         elif kind == "TOOL_CALL_RESULT":
             self.results.add(cid)
+            self.done[cid] = ev
         elif cid in self.calls and not self.calls[cid].ended:
             if kind == "TOOL_CALL_ARGS":
                 self.calls[cid].args += ev["delta"]
             elif kind == "TOOL_CALL_END":
                 self.calls[cid].ended = True
 
+    def held_call(self, cid: str) -> HeldCall | None:
+        """A complete call with the user's answers about it."""
+        call = self.calls.get(cid)
+        if call is None or not call.ended:
+            return None
+        if call.name == CONNECT_TOOL:
+            call.answer = self.own_answers.get(cid)
+        elif cid in self.approvals:
+            call.shown, call.answer = self.approvals[cid]
+        cards = self.questions.get(cid, [])
+        if cards and all(i in self.replies for i in cards):
+            call.questions = [(_object(self.calls[i].args), self.replies[i]) for i in cards]
+        return call
+
     def batch(self) -> Batch | None:
         calls = []
         for cid in self.held:
-            call = self.calls.get(cid)
-            if call is None or not call.ended:
-                continue
-            if call.name == CONNECT_TOOL:
-                call.answer = self.own_answers.get(cid)
-            elif cid in self.results:
-                continue
-            elif cid in self.approvals:
-                call.shown, call.answer = self.approvals[cid]
-            cards = self.questions.get(cid, [])
-            if cards and all(i in self.replies for i in cards):
-                call.questions = [(_object(self.calls[i].args), self.replies[i]) for i in cards]
-            calls.append(call)
+            call = self.held_call(cid)
+            if call is not None and (call.name == CONNECT_TOOL or cid not in self.results):
+                calls.append(call)
         if not calls and not self.pending:
             return None
         return Batch(calls, list(self.pending), dict(self.connects))
@@ -211,7 +284,7 @@ def read_thread(
     for superseded, events in runs:
         reader.run(superseded, events)
     reader.inputs(inputs)
-    return ThreadLog(reader.history, reader.batch(), reader.unanswered)
+    return ThreadLog(reader.history, reader.batch(), reader.unanswered, reader)
 
 
 async def load_thread(

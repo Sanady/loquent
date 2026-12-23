@@ -63,7 +63,15 @@ from loquent.mcp.redact import (
     install_log_filter,
     server_secrets,
 )
-from loquent.mcp.results import ToolOutcome, error_outcome, to_outcome
+from loquent.mcp.results import (
+    NoConnection,
+    ServerFailed,
+    ToolOutcome,
+    error_outcome,
+    prompt_messages,
+    read_outcome,
+    to_outcome,
+)
 
 if TYPE_CHECKING:
     from loquent.mcp.secrets import MCPSecrets
@@ -114,6 +122,17 @@ class MCPTool:
     description: str
     input_schema: dict
     approval: Approval
+
+
+def _as_tool(server: MCPServer, t: mt.Tool) -> MCPTool:
+    return MCPTool(
+        server=server.name,
+        name=t.name,
+        exposed=f"{server.name}__{t.name}",
+        description=t.description or "",
+        input_schema=dict(t.input_schema or {}),
+        approval=resolve_approval(server, t.name, t.annotations),
+    )
 
 
 def _matches(name: str, globs: list[str]) -> bool:
@@ -171,10 +190,6 @@ def resolve_approval(server: MCPServer, tool_name: str, annotations: Any) -> App
     if server.approval is not None:
         return server.approval
     return "auto" if _read_only(annotations) else "ask"
-
-
-class _NotConnected(Exception):
-    """A per-user server this user has not connected, or has to connect again."""
 
 
 class _Moved(Exception):
@@ -470,7 +485,7 @@ class MCPManager:
             exc = job.exception()
             if exc is None:
                 listed.append((s, job.result()))
-            elif not isinstance(exc, _NotConnected):
+            elif not isinstance(exc, NoConnection):
                 self._warn(s.name, f"mcp server {s.name!r} is unavailable "
                            f"({self._describe(exc)}); its tools are skipped")  # fmt: skip
         return self._expose(listed)
@@ -485,19 +500,21 @@ class MCPManager:
         request_state: str | None = None,
         allow_ask: bool = True,
         connection: str | None = None,
+        target: tuple[str, str] | None = None,
     ) -> ToolOutcome:
         """Run one tool. Never raises: failures, timeouts and unknown tools are error outcomes.
 
         With ``allow_ask=False`` a tool that resolves to ``ask`` at call time is refused, so
         one that stopped being read-only after it was offered can't run unapproved. With
         ``connection`` (see ``connection_id``), the call only runs over that connection of the
-        user's; otherwise nothing runs and the outcome is ``moved``. The caller
+        user's; otherwise nothing runs and the outcome is ``moved``. ``target`` is the server and
+        tool, when the caller knows them better than ``exposed`` can say. The caller
         logs the call (``MCPLoop.execute``).
         """
-        target = self._resolve(exposed)
-        if target is None:
+        found = (self._servers[target[0]], target[1]) if target else self._resolve(exposed)
+        if found is None:
             return error_outcome(UNAVAILABLE)
-        server, tool = target
+        server, tool = found
         if server.per_user and identity.user_id is None:
             return error_outcome(UNAVAILABLE)
         if not encodable([args, input_responses, request_state]):
@@ -510,13 +527,119 @@ class MCPManager:
             return replace(error_outcome(UNAVAILABLE), moved=True)
         except TimeoutError:
             return error_outcome(f"The MCP tool {exposed} timed out after {server.timeout_s:g} s.")
-        except _NotConnected:
+        except NoConnection:
             return error_outcome(f"The MCP server {server.name!r} is not connected.")
         except Exception as exc:  # noqa: BLE001  (a tool call must never crash the run)
             log.warning("mcp server %r: calling %s failed: %s", server.name, tool,
                         _error_label(exc))  # fmt: skip
             text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
             return error_outcome(f"The MCP server {server.name!r} failed: {text}")
+
+    async def tools_on(self, identity: Identity, server: str) -> list[MCPTool]:
+        """One server's tools, waiting for it as long as a call would.
+
+        Raises ``NoConnection`` or ``ServerFailed``.
+        """
+        s = self._servers[server]
+        with self._failures(s, identity):
+            return [_as_tool(s, t) for t in await self._list(s, identity, listing=False)]
+
+    async def resources(self, identity: Identity, server: str) -> list[dict]:
+        return await self._listing(
+            identity, server, "resources", lambda c, cursor: c.list_resources(cursor=cursor)
+        )
+
+    async def prompts(self, identity: Identity, server: str) -> list[dict]:
+        return await self._listing(
+            identity, server, "prompts", lambda c, cursor: c.list_prompts(cursor=cursor)
+        )
+
+    async def read(self, identity: Identity, server: str, uri: str) -> ToolOutcome:
+        """Read a resource. Failures are error outcomes, but for ``NoConnection``."""
+        try:
+            result = await self._request(
+                identity, server,
+                lambda c: c.session.read_resource(uri, allow_input_required=True),
+            )  # fmt: skip
+        except ServerFailed as exc:
+            return error_outcome(str(exc))
+        s = self._servers[server]
+        return read_outcome(result, max_bytes=s.max_result_kb * 1024,
+                            redactor=self._outcome_redactor(s, identity))  # fmt: skip
+
+    async def prompt(self, identity: Identity, server: str, name: str, args: dict) -> list[dict]:
+        result = await self._request(
+            identity, server,
+            lambda c: c.session.get_prompt(name, args, allow_input_required=True),
+        )  # fmt: skip
+        s = self._servers[server]
+        return prompt_messages(result, max_bytes=s.max_result_kb * 1024,
+                               redactor=self._outcome_redactor(s, identity))  # fmt: skip
+
+    async def _listing(
+        self, identity: Identity, server: str, what: str, page: Callable[[Client, Any], Any]
+    ) -> list[dict]:
+        """Everything in a paged list, masked, as far as the server's result cap allows."""
+        s = self._servers[server]
+        found: list[dict] = []
+
+        async def fetch(client: Client) -> None:
+            cursor = None
+            for _ in range(_MAX_PAGES):
+                result = await page(client, cursor)
+                for item in getattr(result, what):
+                    found.append(item.model_dump(mode="json", by_alias=True, exclude_none=True))
+                cursor = result.next_cursor
+                if not cursor:
+                    return
+
+        await self._request(identity, server, fetch)
+        redactor = self._outcome_redactor(s, identity)
+        out: list[dict] = []
+        left = s.max_result_kb * 1024
+        for item in found:
+            item = redactor.redact_value(item)
+            left -= len(json.dumps(item, ensure_ascii=False).encode(errors="replace"))
+            if left < 0:
+                self._warn(f"{what}:{server}", f"mcp server {server!r}: its list of {what} is over "
+                           f"{s.max_result_kb} KB; the rest is left out")  # fmt: skip
+                break
+            out.append(item)
+        return out
+
+    async def _request(
+        self, identity: Identity, server: str, send: Callable[[Client], Awaitable[Any]]
+    ) -> Any:
+        """Send something other than a tool call, under the same connection and timeout rules."""
+        s = self._servers[server]
+        with self._failures(s, identity):
+            async with (
+                asyncio.timeout(s.timeout_s),
+                self._session(s, identity) as conn,
+                self._retiring(conn, identity),
+            ):
+                assert conn.client is not None
+                result = await send(conn.client)
+        if isinstance(result, mt.InputRequiredResult):
+            raise ServerFailed(f"The MCP server {server!r} asked a question, which only works "
+                               "in a tool call.")  # fmt: skip
+        return result
+
+    @contextlib.contextmanager
+    def _failures(self, server: MCPServer, identity: Identity) -> Iterator[None]:
+        """Turn whatever goes wrong into ``ServerFailed`` with a masked message."""
+        try:
+            yield
+        except NoConnection:
+            raise
+        except TimeoutError:
+            raise ServerFailed(
+                f"The MCP server {server.name!r} timed out after {server.timeout_s:g} s."
+            ) from None
+        except Exception as exc:  # noqa: BLE001
+            log.warning("mcp server %r: a request failed: %s", server.name, _error_label(exc))
+            text = self._describe(exc, self._outcome_redactor(server, identity, shapes=True))
+            raise ServerFailed(f"The MCP server {server.name!r} failed: {text}") from None
 
     def _lag(self, key: tuple[str, str], job: asyncio.Task[Any]) -> asyncio.Task[Any]:
         """Remember ``job`` as a listing nobody waits for, until it succeeds."""
@@ -595,6 +718,10 @@ class MCPManager:
             if s.per_user and not await self.is_connected(identity, s)
         ]
 
+    @property
+    def servers(self) -> dict[str, MCPServer]:
+        return self._servers
+
     def server_of(self, exposed: str) -> MCPServer | None:
         target = self._resolve(exposed)
         return target[0] if target else None
@@ -661,11 +788,13 @@ class MCPManager:
         task.add_done_callback(done)
         return task
 
-    async def _list(self, server: MCPServer, identity: Identity) -> list[mt.Tool]:
+    async def _list(
+        self, server: MCPServer, identity: Identity, *, listing: bool = True
+    ) -> list[mt.Tool]:
         # Bounded even when tools_for stopped waiting, so a hung server can't pile up work.
         async with asyncio.timeout(server.timeout_s):
             for attempt in (0, 1):
-                async with self._session(server, identity, listing=True) as conn:
+                async with self._session(server, identity, listing=listing) as conn:
                     try:
                         return await self._tools_of(conn)
                     except Exception as exc:
@@ -704,16 +833,7 @@ class MCPManager:
                         f"{exposed!r}, which models cannot call; it is skipped",
                     )
                     continue
-                by_name.setdefault(exposed, []).append(
-                    MCPTool(
-                        server=server.name,
-                        name=t.name,
-                        exposed=exposed,
-                        description=t.description or "",
-                        input_schema=dict(t.input_schema or {}),
-                        approval=resolve_approval(server, t.name, t.annotations),
-                    )
-                )
+                by_name.setdefault(exposed, []).append(_as_tool(server, t))
         out: list[MCPTool] = []
         for exposed, tools in by_name.items():
             if len(tools) > 1:
@@ -767,7 +887,7 @@ class MCPManager:
                 outcome = await self._call_on(conn, identity, tool, args, input_responses,
                                               request_state, allow_ask)  # fmt: skip
                 return replace(outcome, connection=conn.cid)
-        except _NotConnected:
+        except NoConnection:
             if connection is None or reached:  # once reached, the tool may have run
                 raise
             raise _Moved from None
@@ -783,8 +903,7 @@ class MCPManager:
         allow_ask: bool,
     ) -> ToolOutcome:
         server = conn.server
-        refusal = note_refusals()
-        try:
+        async with self._retiring(conn, identity):
             # The listing tells us the tool still exists and what its annotations say, and a
             # 2026-07-28 server refuses calls to tools this client has not listed.
             listing = {t.name: t for t in await self._tools_of(conn)}
@@ -811,17 +930,24 @@ class MCPManager:
                         raise
                     conn.invalidate()
                     listing = {t.name: t for t in await self._tools_of(conn)}
+        return self._outcome(server, identity, result)
+
+    @contextlib.asynccontextmanager
+    async def _retiring(self, conn: _Conn, identity: Identity) -> AsyncIterator[None]:
+        """Around a request on ``conn``: a broken session is retired, a refused token named."""
+        refusal = note_refusals()
+        try:
+            yield
         except Exception as exc:
             if _broken(exc):
                 # Not retried here: the server may have run the tool before the connection
                 # broke. The next call opens a fresh session.
                 self._retire(conn)
-            if server.per_user:
-                await self._connection_id(server, identity)  # the token may be what failed
+            if conn.server.per_user:
+                await self._connection_id(conn.server, identity)  # the token may be what failed
                 if refusal.reason:
                     raise _Unavailable(refusal.reason) from None
             raise
-        return self._outcome(server, identity, result)
 
     def _outcome_redactor(
         self, server: MCPServer, identity: Identity, *, shapes: bool = False
@@ -874,17 +1000,17 @@ class MCPManager:
     async def _connection_id(self, server: MCPServer, identity: Identity) -> str:
         """The id of the user's stored connection, its token refreshed if due.
 
-        Raises ``_NotConnected`` (and drops the session) when the user has to connect.
+        Raises ``NoConnection`` (and drops the session) when the user has to connect.
         """
         if self.oauth is None or identity.user_id is None:
-            raise _NotConnected(server.name)
+            raise NoConnection(server.name)
         try:
             rec = await self.oauth.credentials(server, identity.user_id)
         except OAuthUnavailable as exc:
             raise _Unavailable(str(exc)) from None
         if rec is None:
             self._drop_user_session(server.name, identity.user_id)
-            raise _NotConnected(server.name)
+            raise NoConnection(server.name)
         return rec["cid"]
 
     @contextlib.asynccontextmanager
@@ -925,7 +1051,7 @@ class MCPManager:
             await conn.ready.wait()
             if conn.error is not None:
                 if conn.error == "not connected":
-                    raise _NotConnected(server.name)
+                    raise NoConnection(server.name)
                 raise _Unavailable(conn.error)
             yield conn
         finally:
@@ -996,7 +1122,7 @@ class MCPManager:
                     tg.start_soon(self._close_when_idle, conn)
                     await conn.closing.wait()
                     tg.cancel_scope.cancel()
-        except _NotConnected:
+        except NoConnection:
             conn.error = "not connected"
         except asyncio.CancelledError:
             if not conn.ready.is_set():
@@ -1078,7 +1204,7 @@ class MCPManager:
             return auth.auth
         if isinstance(auth, OAuthUser):
             if self.oauth is None or identity.user_id is None or cid is None:
-                raise _NotConnected(server.name)
+                raise NoConnection(server.name)
             return UserTokenAuth(self.oauth, server, identity.user_id, cid)
         if isinstance(auth, OAuthApp):
             provider = self._oauth.get(server.name)
@@ -1102,7 +1228,7 @@ class MCPManager:
     def _describe(self, exc: BaseException, redactor: Redactor | None = None) -> str:
         """One line for ``exc``, masked for the log unless given an outcome's ``redactor``."""
         redactor = redactor or self._redactor
-        if isinstance(exc, _Unavailable | _NotConnected):
+        if isinstance(exc, _Unavailable | NoConnection):
             return redactor.redact(str(exc))
         leaves = [e for e in _leaves(exc) if not isinstance(e, asyncio.CancelledError)]
         leaf = leaves[0] if leaves else exc

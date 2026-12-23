@@ -12,6 +12,7 @@ import codecs
 import json
 import math
 from dataclasses import dataclass
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -38,6 +39,14 @@ class ToolOutcome:
     request_state: str | None = None
     connection: str | None = None  # per-user servers: the connection ``input_required`` came over
     moved: bool = False  # not run: the user's connection is not the one that was approved
+
+
+class NoConnection(Exception):
+    """A per-user server this user has not connected, or has to connect again."""
+
+
+class ServerFailed(RuntimeError):
+    """A request other than a tool call failed; the message is already redacted."""
 
 
 def size_label(n: int) -> str:
@@ -159,6 +168,25 @@ def to_outcome(
 
 def error_outcome(text: str) -> ToolOutcome:
     return ToolOutcome(text=text, is_error=True, summary=summarize(text), bytes=len(text.encode()))
+
+
+def read_outcome(result: Any, *, max_bytes: int, redactor: Redactor) -> ToolOutcome:
+    """A ``ReadResourceResult`` under the rules for resources embedded in tool results."""
+    blocks = [SimpleNamespace(type="resource", resource=r) for r in result.contents]
+    return to_outcome(SimpleNamespace(content=blocks), max_bytes=max_bytes, redactor=redactor)
+
+
+def prompt_messages(result: Any, *, max_bytes: int, redactor: Redactor) -> list[dict]:
+    """A ``GetPromptResult`` as chat messages with plain text, together within the cap."""
+    out = []
+    for message in result.messages:
+        content = SimpleNamespace(content=[message.content])
+        outcome = to_outcome(content, max_bytes=max(0, max_bytes), redactor=redactor)
+        out.append({"role": str(message.role), "content": outcome.text})
+        max_bytes -= outcome.bytes
+        if max_bytes < 0:
+            break  # the last one ends with a note that it was cut
+    return out
 
 
 __all__ = ["ToolOutcome", "cap", "error_outcome", "summarize", "to_outcome"]

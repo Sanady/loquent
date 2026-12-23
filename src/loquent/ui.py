@@ -190,8 +190,9 @@ class WidgetRequest:
         return json.dumps(self.widget.args(), separators=(",", ":"))
 
 
-def ask(widget: Widget) -> WidgetRequest:
-    return WidgetRequest(widget)
+def ask(widget: Widget | WidgetRequest) -> WidgetRequest:
+    """Yield the result to ask the user. A ready-made request (``ctx.mcp``) stays as it is."""
+    return widget if isinstance(widget, WidgetRequest) else WidgetRequest(widget)
 
 
 _KEY = {"type": "string"}

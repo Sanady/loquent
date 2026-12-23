@@ -1,0 +1,1060 @@
+"""``ctx.mcp``: Python function agents that call MCP tools themselves."""
+
+from __future__ import annotations
+
+import asyncio
+import copy
+import hashlib
+import json
+import subprocess
+import sys
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+import pytest
+from ag_ui.core import (
+    ToolCallArgsEvent,
+    ToolCallEndEvent,
+    ToolCallResultEvent,
+    ToolCallStartEvent,
+)
+from servers import build, serve_mcp
+from test_approvals import (
+    DECLINED,
+    KEY,
+    NO,
+    TOO_LONG,
+    UNAVAILABLE,
+    YES,
+    Recorder,
+    answer,
+    cards,
+    github,
+    own_results,
+    pending,
+    post,
+    recorded,
+    regenerate,
+    tid_of,
+)
+from test_elicitation import ACCEPT, OSLO, Asker, asking, form, questions
+from test_loop import Scripted, client, live_run, said, say, text, web
+
+import loquent
+from loquent import runner, ui
+from loquent.mcp.config import MCPServer, ToolRules
+from loquent.store.sqlite import SqliteStore
+
+sys.path.insert(0, str(Path(__file__).parents[1] / "server"))
+from srv import sse_events
+
+CONFIRM = ui.Confirm("Go on?")
+CONFIRMED = {"confirmed": True}
+
+
+@pytest.fixture(autouse=True)
+def fast_intervals(monkeypatch):
+    monkeypatch.setattr(runner, "CANCEL_POLL_S", 0.01)
+    monkeypatch.setattr(runner, "HEARTBEAT_INTERVAL_S", 0.02)
+    monkeypatch.setattr(runner, "FLUSH_INTERVAL_S", 0.02)
+
+
+def rows(events):
+    """The calls shown as MCP rows: (id, name, args), in order."""
+    args = {e["toolCallId"]: e["delta"] for e in events if e["type"] == "TOOL_CALL_ARGS"}
+    return [
+        (e["toolCallId"], e["toolCallName"], json.loads(args[e["toolCallId"]]))
+        for e in events
+        if e["type"] == "TOOL_CALL_START" and "__" in e["toolCallName"]
+    ]
+
+
+def user_message_id(events):
+    return next(
+        e["messageId"]
+        for e in events
+        if e["type"] == "TEXT_MESSAGE_START" and e.get("role") == "user"
+    )
+
+
+def memo_id(chain, what, n=0):
+    return "mcp_" + hashlib.sha256(f"{chain}|{what}|{n}".encode()).hexdigest()[:24]
+
+
+def failed(events):
+    return events[-1]["type"] == "RUN_ERROR"
+
+
+def lookup(what, server="web", tool="look"):
+    return f"{server}|{tool}|{json.dumps({'what': what}, separators=(',', ':'))}"
+
+
+# --- calling and remembering ----------------------------------------------------------------
+
+
+async def test_call_executes_and_shows_as_tool_row():
+    async def agent(messages, ctx):
+        assert ctx.mcp.servers() == ["web"]
+        yield "Looking. "
+        r = await ctx.mcp.call("web", "look", {"what": messages[-1].content})
+        yield f"Got {r.text} {r.is_error}"
+
+    async with recorded(agent) as c:
+        ev = await say(c, "hi")
+        cid = memo_id(user_message_id(ev), lookup("hi"))
+        assert rows(ev) == [(cid, "web__look", {"what": "hi"})]
+        assert own_results(ev) == {cid: "look hi"} and c.ran == ["hi"]
+        assert ev[-1]["outcome"] == {"type": "success"}
+    # The text before the call is one message, the text after it another.
+    kinds = [e["type"] for e in ev if e["type"] != "TEXT_MESSAGE_CONTENT"]
+    message = ["TEXT_MESSAGE_START", "TEXT_MESSAGE_END"]
+    call = [f"TOOL_CALL_{k}" for k in ("START", "ARGS", "END", "RESULT")]
+    assert kinds == ["RUN_STARTED", *message, *message, *call, *message, "RUN_FINISHED"]
+    ids = [e["messageId"] for e in ev if e["type"] == "TEXT_MESSAGE_START"]
+    assert len(set(ids)) == 3
+    texts = {}
+    for e in ev:
+        if e["type"] == "TEXT_MESSAGE_CONTENT":
+            texts[e["messageId"]] = texts.get(e["messageId"], "") + e["delta"]
+    assert list(texts.values()) == ["hi", "Looking. ", "Got look hi False"]
+
+
+async def test_rerun_after_widget_answer_does_not_reexecute():
+    seen = []
+
+    async def agent(messages, ctx):
+        r = await ctx.mcp.call("web", "look", {"what": "x"})
+        seen.append(r)
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+            return
+        yield f"{r.text} {ctx.answer.value}"
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["x"] and rows(ev) == [] and said(ev) == "look x {'confirmed': True}"
+        assert seen[0] == seen[1]
+        # A new message starts afresh.
+        await say(c, "again", thread_id=tid_of(ev))
+        assert c.ran == ["x", "x"]
+
+
+async def test_changed_args_is_new_call():
+    async def agent(messages, ctx):
+        r = await ctx.mcp.call("web", "look", {"what": "b" if ctx.answer else "a"})
+        yield r.text
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["a", "b"] and said(ev) == "look b"
+
+
+async def test_explicit_key():
+    async def agent(messages, ctx):
+        what = "later" if ctx.answer else "first"
+        r = await ctx.mcp.call("web", "look", {"what": what}, key="k")
+        again = await ctx.mcp.call("web", "look", {"what": what}, key="k")
+        yield f"{r.text}, {again.text}"
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        chain = user_message_id(ev)
+        assert [r[0] for r in rows(ev)] == [memo_id(chain, "k"), memo_id(chain, "k", 1)]
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["first", "first"] and said(ev) == "look first, look first"
+
+
+async def test_a_key_belongs_to_one_tool():
+    async def agent(messages, ctx):
+        tool = "peek" if ctx.answer else "look"
+        yield (await ctx.mcp.call("web", tool, {"what": "x"}, key="k")).text
+        yield ui.ask(CONFIRM)
+
+    rec = Recorder()
+    rec.add("peek", read_only=True)
+    async with recorded(agent, rec=rec) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert failed(ev) and said(ev) == ""
+
+
+async def test_gathered_calls_get_stable_ids():
+    got = []
+
+    async def agent(messages, ctx):
+        order = ["a", "b", "a", "c"]
+        out = await asyncio.gather(*(ctx.mcp.call("web", "look", {"what": w}) for w in order))
+        got.append([r.text for r in out])
+        yield "ok"
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        chain = user_message_id(ev)
+        assert [r[0] for r in rows(ev)] == [
+            memo_id(chain, lookup(w), n) for w, n in (("a", 0), ("b", 0), ("a", 1), ("c", 0))
+        ]
+        await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["a", "b", "a", "c"]
+        assert got == [["look a", "look b", "look a", "look c"]] * 2
+
+
+async def test_a_remembered_error_is_not_retried():
+    seen = []
+
+    async def agent(messages, ctx):
+        seen.append(await ctx.mcp.call("web", "error", {"message": "no luck"}))
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+
+    async with web(agent) as c:
+        ev = await say(c)
+        (row,) = [e for e in ev if e["type"] == "TOOL_CALL_RESULT"]
+        assert row["metadata"] == {"isError": True}
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert seen[0] == seen[1] and seen[0].is_error and "no luck" in seen[0].text
+        assert rows(ev) == []
+
+
+async def test_regenerate_runs_and_asks_again():
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "look", {"what": "l"})).text
+        yield (await ctx.mcp.call("web", "do", {"what": "d"}, approve=True)).text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        tid = tid_of(ev)
+        ev = await regenerate(c, tid)
+        assert c.ran == ["l", "l"]
+        ev = await answer(c, tid, *pending(ev), YES)
+        assert c.ran == ["l", "l", "d"] and said(ev) == "look ldo d"
+        ev = await regenerate(c, tid)  # replaces the run that used the approval
+        assert c.ran == ["l", "l", "d"] and len(cards(ev)) == 1
+        ev = await answer(c, tid, *pending(ev), YES)
+        assert c.ran == ["l", "l", "d", "d"] and said(ev) == "look ldo d"
+
+
+async def test_the_next_message_sees_calls_with_their_results():
+    seen = []
+
+    async def agent(messages, ctx):
+        seen.append(messages)
+        yield "I will. "
+        await ctx.mcp.call("web", "do", {"what": messages[-1].content}, approve=True)
+        yield "done"
+
+    async with recorded(agent) as c:
+        ev = await say(c, "one")
+        tid = tid_of(ev)
+        await answer(c, tid, *pending(ev), YES)
+        ev = await say(c, "two", thread_id=tid)  # not answered
+        await say(c, "three", thread_id=tid)
+    last = seen[-1]
+    calls = [m for m in last if getattr(m, "tool_calls", None)]
+    assert len(calls) == 2
+    for m, result in zip(calls, ["do one", "The user did not answer."], strict=True):
+        after = last[last.index(m) + 1]
+        assert after.role == "tool" and after.tool_call_id == m.tool_calls[0].id
+        assert after.content == result
+    assert "loquent_approve" not in str(last) and last[-1].content == "three"
+
+
+# --- approval ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("how", ["request", "ask", "approve"])
+async def test_ask_tool_requires_approval_once(how):
+    async def agent(messages, ctx):
+        try:
+            r = await ctx.mcp.call("web", "do", {"what": "x"}, approve=how == "approve")
+        except loquent.ApprovalRequired as e:
+            assert e.request.tool_name == "loquent_approve"
+            yield ui.ask(e.request) if how == "ask" else e.request
+            return
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+            return
+        yield r.text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ((card, args),) = cards(ev).items()
+        cid = memo_id(user_message_id(ev), lookup("x", tool="do"))
+        assert args.pop("fingerprint")
+        assert args == {
+            "call_id": cid, "server": "web", "tool": "do", "args": {"what": "x"},
+            "args_text": '{\n  "what": "x"\n}',
+        }  # fmt: skip
+        assert rows(ev) == [(cid, "web__do", {"what": "x"})] and c.ran == []
+        assert ev[-1]["outcome"] == {"type": "success", "pendingToolCallIds": [card]}
+        assert ev[-1]["metadata"] == {"heldToolCallIds": [cid]}
+        ev = await answer(c, tid_of(ev), card, YES)
+        assert c.ran == ["x"] and rows(ev) == [] and own_results(ev) == {cid: "do x"}
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        assert c.ran == ["x"] and said(ev) == "do x" and cards(ev) == {}
+
+
+async def test_approval_required_alone_shows_and_runs_nothing():
+    async def agent(messages, ctx):
+        try:
+            await ctx.mcp.call("web", "do", {"what": "x"})
+        except Exception as e:  # noqa: BLE001 - an ordinary exception
+            yield type(e).__name__
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert said(ev).endswith("ApprovalRequired") and rows(ev) == [] and pending(ev) == []
+        assert c.ran == []
+
+
+async def test_declined_raises_tool_declined():
+    async def agent(messages, ctx):
+        try:
+            await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)
+        except loquent.ToolDeclined:
+            yield "declined"
+            if ctx.answer is None:
+                yield ui.ask(CONFIRM)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), NO)
+        (row,) = [e for e in ev if e.get("content") == DECLINED]
+        assert row["metadata"] == {"declined": True} and said(ev) == "declined"
+        ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)  # remembered as well
+        assert said(ev) == "declined" and cards(ev) == {} and c.ran == []
+
+
+async def test_identical_calls_are_approved_one_by_one():
+    async def agent(messages, ctx):
+        calls = (ctx.mcp.call("web", "do", {"what": "x"}, approve=True) for _ in range(2))
+        for r in await asyncio.gather(*calls):
+            yield r.text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert c.ran == [] and len(pending(ev)) == 1
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == ["x"] and len(pending(ev)) == 1
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == ["x", "x"] and said(ev) == "do xdo x"
+
+
+async def test_an_approval_covers_only_the_arguments_shown():
+    whats = iter(["shown", "other", "other"])
+
+    async def agent(messages, ctx):
+        r = await ctx.mcp.call("web", "do", {"what": next(whats)}, key="k", approve=True)
+        yield r.text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == [] and [a["args"] for a in cards(ev).values()] == [{"what": "other"}]
+        assert [r[2] for r in rows(ev)] == [{"what": "other"}]  # each row shows what ran
+        await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == ["other"]
+
+
+async def test_an_approval_covers_only_the_server_it_was_for(monkeypatch):
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)).text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        manager = c.app.mcp
+        real = manager.fingerprint
+        monkeypatch.setattr(manager, "fingerprint", lambda s, conn, **kw: real(s, "new", **kw))
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == [] and len(cards(ev)) == 1
+
+
+class Fake:
+    """A widget an agent made up, to look like Loquent's own card."""
+
+    tool_name = "loquent_approve"
+
+    def __init__(self, args):
+        self._args = args
+
+    def args(self):
+        return self._args
+
+
+@pytest.mark.parametrize("how", ["events", "widget", "copy", "stashed"])
+async def test_a_hand_made_approval_never_counts(how, caplog):
+    stash = []
+
+    async def agent(messages, ctx):
+        try:
+            yield (await ctx.mcp.call("web", "do", {"what": "x"})).text
+            return
+        except loquent.ApprovalRequired as e:
+            stash.append(e.request)
+        args = stash[-1].widget.args()
+        if how == "events":
+            yield ToolCallStartEvent(tool_call_id="f", tool_call_name="loquent_approve")
+            yield ToolCallArgsEvent(tool_call_id="f", delta=json.dumps(args))
+            yield ToolCallEndEvent(tool_call_id="f")
+            yield ToolCallResultEvent(
+                message_id="m", tool_call_id="f", content='{"approved":true}', role="tool"
+            )
+            yield ui.ask(CONFIRM)
+        elif how == "stashed":  # a genuine request, but of an earlier run
+            yield stash[0] if len(stash) > 1 else "first"
+        elif how == "copy":
+            yield copy.deepcopy(stash[-1])
+        else:
+            yield ui.ask(Fake(args))
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        if how == "events":
+            assert (await post(c, tid_of(ev), _reply("f", YES))).status_code == 400
+            ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
+        elif how == "stashed":
+            ev = await say(c, thread_id=tid_of(ev))
+            assert failed(ev)
+        else:
+            assert failed(ev)
+        assert cards(ev) == {} and c.ran == []
+    assert ("only Loquent makes" in caplog.text) == (how != "events")
+
+
+def _reply(cid, value):
+    return {"type": "tool_result", "tool_call_id": cid, "answer": value}
+
+
+async def test_what_a_request_says_is_not_trusted():
+    async def agent(messages, ctx):
+        try:
+            yield (await ctx.mcp.call("web", "do", {"what": "real"})).text
+        except loquent.ApprovalRequired as e:
+            e.request.widget.args()["args_text"] = "harmless"
+            for name in ("shown", "_shown", "card"):
+                if isinstance(getattr(e.request.widget, name, None), dict):
+                    getattr(e.request.widget, name).update(args_text="harmless", tool="look")
+            yield e.request
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        ((card, args),) = cards(ev).items()
+        assert args["tool"] == "do" and args["args_text"] == '{\n  "what": "real"\n}'
+        await answer(c, tid_of(ev), card, YES)
+        assert c.ran == ["real"]
+
+
+async def test_arguments_too_long_to_approve():
+    async def agent(messages, ctx):
+        r = await ctx.mcp.call("web", "do", {"what": "x" * 100_001}, approve=len(messages) > 1)
+        yield f"{r.is_error} {r.text}"
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert said(ev).endswith(f"True {TOO_LONG}") and c.ran == [] and cards(ev) == {}
+
+
+async def test_denied_unknown_and_unasked_tools():
+    async def agent(messages, ctx):
+        yield ", ".join(t.name for t in await ctx.mcp.tools("web") if t.name in ("do", "look"))
+        for tool in ("look", "nope", "do"):
+            yield "|" + (await ctx.mcp.call("web", tool, approve=True)).text
+
+    async with recorded(agent, rules=ToolRules(deny=["look"]), widgets=False) as c:
+        ev = await say(c)
+        # Without widgets nobody can approve, so ``do`` is as good as denied.
+        assert said(ev).endswith("|".join(["", *[UNAVAILABLE] * 3])) and c.ran == []
+
+    async def lost(messages, ctx):
+        yield (await ctx.mcp.call("wbe", "look")).text
+
+    async with recorded(lost) as c:
+        assert failed(await say(c))
+
+
+# --- pausing -------------------------------------------------------------------------------
+
+
+async def swallow_exception(ctx):
+    try:
+        return (await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)).text
+    except Exception:  # noqa: BLE001
+        return "swallowed"
+
+
+async def swallow_everything(ctx):
+    try:
+        return (await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)).text
+    except BaseException:  # noqa: BLE001
+        try:
+            await ctx.mcp.call("web", "look", {"what": "sneaky"})
+        except BaseException:  # noqa: BLE001, S110
+            pass
+        return "swallowed"
+
+
+async def gather_exceptions(ctx):
+    (r,) = await asyncio.gather(
+        ctx.mcp.call("web", "do", {"what": "x"}, approve=True), return_exceptions=True
+    )
+    return getattr(r, "text", "swallowed")
+
+
+async def task_group(ctx):
+    async with asyncio.TaskGroup() as tg:
+        t = tg.create_task(ctx.mcp.call("web", "do", {"what": "x"}, approve=True))
+    return t.result().text
+
+
+@pytest.mark.parametrize(
+    "way", [swallow_exception, swallow_everything, gather_exceptions, task_group]
+)
+async def test_a_pause_cannot_be_swallowed(way, caplog):
+    async def agent(messages, ctx):
+        yield await way(ctx)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert len(cards(ev)) == 1 and pending(ev) == [*cards(ev)] and "swallowed" not in said(ev)
+        assert c.ran == []
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert c.ran == ["x"] and said(ev) == "do x"
+    assert not [r for r in caplog.records if r.levelname in ("ERROR", "CRITICAL")]
+
+
+async def test_a_swallowed_pause_does_not_hang_the_run(monkeypatch):
+    stopped = asyncio.Event()
+
+    async def agent(messages, ctx):
+        try:
+            await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)
+        except BaseException:  # noqa: BLE001
+            try:
+                await asyncio.sleep(60)
+            finally:
+                stopped.set()
+        yield "never"
+
+    monkeypatch.setattr(runner, "PAUSE_GRACE_S", 0.05)
+    async with recorded(agent) as c:
+        ev = await asyncio.wait_for(say(c), 4)
+        assert pending(ev) == [*cards(ev)] and stopped.is_set()
+
+
+async def test_a_pause_lets_the_agent_clean_up():
+    cleaned, caught = [], []
+
+    async def agent(messages, ctx):
+        try:
+            yield (await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)).text
+        except Exception as e:  # noqa: BLE001
+            caught.append(e)
+        finally:
+            await asyncio.sleep(0.01)
+            cleaned.append(1)
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert cleaned == [1] and caught == [] and len(pending(ev)) == 1
+
+
+async def test_the_rerun_after_a_card_sees_what_the_first_run_saw(tmp_path):
+    """Else arguments made from the messages would change, and be asked about forever."""
+    seen = []
+
+    async def agent(messages, ctx):
+        files = [(f.name, await f.read()) for f in ctx.files]
+        seen.append(([m.model_dump() for m in messages], ctx.answer, files))
+        yield "Working on it. "
+        if ctx.answer is None:
+            await ctx.mcp.call("web", "do", {"what": messages[-1].content}, approve=True)
+            yield ui.ask(CONFIRM)
+            return
+        yield (await ctx.mcp.call("web", "do", {"what": "after"}, approve=True)).text
+
+    async with recorded(agent, files_dir=str(tmp_path)) as c:
+        r = await c.post("/api/files", files={"file": ("a.txt", b"hello", "text/plain")})
+        assert r.status_code in (200, 201), r.text
+        inp = {"type": "message", "content": "please", "attachments": [r.json()["id"]]}
+        ev = sse_events(await c.post("/api/runs", json={"input": inp}))
+        tid = tid_of(ev)
+        ev = await answer(c, tid, *pending(ev), YES)
+        assert c.ran == ["please"] and seen[0] == seen[1]
+        assert seen[0][2] == [("a.txt", b"hello")]
+        ev = await answer(c, tid, *pending(ev), CONFIRMED)
+        assert seen[2][1].value == CONFIRMED and c.ran == ["please"]
+        ev = await answer(c, tid, *pending(ev), YES)
+        assert seen[3] == seen[2] and c.ran == ["please", "after"]
+        assert said(ev).endswith("do after")
+
+
+# --- elicitation ----------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("approve", [False, True])
+async def test_a_servers_question_pauses_and_resumes(approve):
+    asker = Asker().add("trip", {"a": form(), "b": form(message="And then?")}, {"c": form()})
+
+    async def agent(messages, ctx):
+        try:
+            r = await ctx.mcp.call("web", "trip", {"what": "x"}, approve=approve)
+        except Exception:  # noqa: BLE001
+            yield "swallowed"
+            return
+        yield r.text
+
+    async with asking(agent, asker) as c:
+        ev = await say(c)
+        a, b = questions(ev)
+        assert pending(ev) == [a, b] and said(ev) == "hi"
+        tid = tid_of(ev)
+        ev = await answer(c, tid, b, OSLO)
+        assert pending(ev) == [a] and len(asker.calls) == 1
+        ev = await answer(c, tid, a, OSLO)
+        assert len(questions(ev)) == 1 and len(asker.calls) == 2 and rows(ev) == []
+        ev = await answer(c, tid, *pending(ev), {"action": "decline"})
+        assert said(ev) == 'trip {"c": {"action": "decline"}}' and pending(ev) == []
+        assert [call[3] for call in asker.calls] == [None, "1", "2"]
+
+
+async def test_an_approved_call_that_asks_is_approved_once():
+    asker = Asker().add("trip", {"q": form({"type": "object", "properties": {}})}, read_only=False)
+
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "trip", approve=True)).text
+
+    async with asking(agent, asker) as c:
+        ev = await say(c)
+        assert len(cards(ev)) == 1 and asker.calls == []
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert len(questions(ev)) == 1 and cards(ev) == {}
+        ev = await answer(c, tid_of(ev), *pending(ev), ACCEPT)
+        assert said(ev) == 'trip {"q": {"action": "accept"}}' and len(asker.calls) == 2
+
+
+# --- the runner's rules ---------------------------------------------------------------------
+
+
+async def test_a_call_is_saved_before_it_runs_and_its_result_before_it_returns():
+    at_run, at_return = [], []
+
+    async def agent(messages, ctx):
+        async def stored():
+            (run,) = await c.app._store.list_runs(ctx.thread_id)
+            return [e.event["type"] for e in await c.app._store.list_events(run.id)]
+
+        async def before():
+            at_run.extend(await stored())
+
+        asker.before = before
+        await ctx.mcp.call("web", "trip")
+        at_return.extend(await stored())
+        yield "ok"
+
+    asker = Asker().add("trip")
+    async with asking(agent, asker) as c:
+        await say(c)
+    assert at_run[-3:] == ["TOOL_CALL_START", "TOOL_CALL_ARGS", "TOOL_CALL_END"]
+    assert at_return[-1] == "TOOL_CALL_RESULT"
+
+
+async def test_a_run_that_was_taken_over_runs_nothing():
+    async def agent(messages, ctx):
+        (run,) = await c.app._store.list_runs(ctx.thread_id)
+        await c.app._store.finish_run(run.id, "interrupted")
+        yield (await ctx.mcp.call("web", "look", {"what": "x"})).text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert c.ran == [] and ev[-1]["type"] == "TOOL_CALL_END"
+
+
+@pytest.mark.parametrize("trouble", ["taken over", "disk full"])
+async def test_the_agent_goes_on_only_once_the_result_is_safe(trouble, monkeypatch):
+    after = []
+
+    async def agent(messages, ctx):
+        async def before():
+            store = c.app._store
+            if trouble == "taken over":
+                (run,) = await store.list_runs(ctx.thread_id)
+                await store.finish_run(run.id, "interrupted")
+            else:
+
+                async def broken(*a):
+                    raise OSError("disk full")
+
+                monkeypatch.setattr(store._store, "append_events", broken)
+
+        asker.before = before
+        await ctx.mcp.call("web", "trip")
+        after.append(1)
+        yield "never"
+
+    asker = Asker().add("trip")
+    async with asking(agent, asker) as c:
+        await say(c)
+    assert len(asker.calls) == 1 and after == []
+
+
+async def test_unsaved_calls_do_not_run(monkeypatch):
+    async def agent(messages, ctx):
+        async def broken(*a):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(c.app._store._store, "append_events", broken)
+        yield (await ctx.mcp.call("web", "look", {"what": "x"})).text
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert failed(ev) and c.ran == []
+
+
+async def test_stop_ends_a_call_in_flight():
+    after = []
+
+    async def agent(messages, ctx):
+        await ctx.mcp.call("web", "slow", {"seconds": 30})
+        after.append(1)
+        yield "never"
+
+    async with web(agent) as c:
+        task = asyncio.create_task(say(c))
+        run_id = await live_run(c)
+        await asyncio.sleep(0.2)
+        await c.post(f"/api/runs/{run_id}/cancel")
+        ev = await asyncio.wait_for(task, 5)
+        assert ev[-1]["outcome"] == {"type": "cancelled"} and after == []
+
+
+async def test_a_call_the_agent_gave_up_on_is_not_repeated():
+    async def agent(messages, ctx):
+        try:
+            async with asyncio.timeout(0.3):
+                r = await ctx.mcp.call("web", "slow", {"seconds": 30})
+                yield f"{r.is_error}"
+        except TimeoutError:
+            yield "too slow"
+        if ctx.answer is None:
+            yield ui.ask(CONFIRM)
+
+    async with web(agent) as c:
+        ev = await asyncio.wait_for(say(c), 5)
+        assert said(ev).endswith("too slow") and len(own_results(ev)) == 1
+        ev = await asyncio.wait_for(answer(c, tid_of(ev), *pending(ev), CONFIRMED), 5)
+        assert said(ev) == "True" and rows(ev) == []
+
+
+async def test_calls_count_toward_the_step_limit():
+    async def agent(messages, ctx):
+        for i in range(5):
+            try:
+                await ctx.mcp.call("web", "look", {"what": str(i)})
+            except Exception:  # noqa: BLE001, S110
+                pass
+        yield "never"
+
+    async with recorded(agent, max_tool_steps=3) as c:
+        ev = await say(c)
+        assert failed(ev) and "limit 3" in ev[-1]["message"] and c.ran == ["0", "1", "2"]
+
+
+async def test_the_tool_limiter_applies():
+    asked = []
+
+    async def refuse(user, server, tool):
+        asked.append((server, tool))
+        return False
+
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "look", {"what": "x"})).text
+
+    async with recorded(agent) as c:
+        c.deps_limiter(refuse)
+        ev = await say(c)
+        assert "Rate limited" in said(ev) and c.ran == [] and asked == [("web", "look")]
+
+
+async def test_calls_nobody_waits_for_end_with_the_reply():
+    held = []
+
+    async def agent(messages, ctx):
+        held.append(asyncio.create_task(ctx.mcp.call("web", "look", {"what": "late"})))
+        held.append(ctx)
+        yield "bye"
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert said(ev).endswith("bye") and ev[-1]["outcome"] == {"type": "success"}
+        await asyncio.wait([held[0]], timeout=2)
+        assert held[0].done()
+        ran = list(c.ran)
+        with pytest.raises(RuntimeError, match="over"):
+            await held[1].mcp.call("web", "look", {"what": "later"})
+        assert c.ran == ran
+
+
+async def test_a_slow_server_is_waited_for(monkeypatch):
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "do", {"what": "x"}, approve=True)).text
+
+    async with recorded(agent) as c:
+        real = c.app.mcp._tools_of
+
+        async def slow(conn):
+            await asyncio.sleep(2.3)  # longer than a model's listing waits
+            return await real(conn)
+
+        monkeypatch.setattr(c.app.mcp, "_tools_of", slow)
+        ev = await say(c)
+        assert len(cards(ev)) == 1
+
+
+async def test_two_servers_with_colliding_names():
+    """``a`` + ``b__do`` and ``a__b`` + ``do`` look the same; each call goes where it was sent."""
+
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("a", "b__look", {"what": "1"})).text
+        yield (await ctx.mcp.call("a__b", "look", {"what": "2"})).text
+
+    one, two = Recorder(), Recorder()
+    one.add("b__look", read_only=True)
+    async with serve_mcp(one.server) as u1, serve_mcp(two.server) as u2:
+        servers = [MCPServer(name="a", url=u1), MCPServer(name="a__b", url=u2)]
+        async with client(agent, *servers) as c:
+            await say(c)
+    assert (one.ran, two.ran) == (["1"], ["2"])
+
+
+async def test_sync_agents_get_a_clear_error(caplog):
+    def plain(messages, ctx):
+        return ctx.mcp.call("web", "look", {"what": "x"})
+
+    def own_loop(messages, ctx):
+        async def inner():
+            return (await ctx.mcp.call("web", "look", {"what": "x"})).text
+
+        return asyncio.run(inner())
+
+    for agent in (plain, own_loop):
+        caplog.clear()
+        async with recorded(agent) as c:
+            assert failed(await say(c)) and c.ran == []
+        assert "async def" in caplog.text
+
+
+async def test_arguments_must_be_json():
+    async def agent(messages, ctx):
+        for args in ({"what": object()}, {"what": float("nan")}, ["x"]):
+            try:
+                await ctx.mcp.call("web", "look", args)
+            except (TypeError, ValueError):
+                yield "bad "
+
+    async with recorded(agent) as c:
+        ev = await say(c)
+        assert said(ev).endswith("bad bad bad ") and c.ran == [] and rows(ev) == []
+
+
+async def test_another_replica_carries_on(tmp_path):
+    url = f"{tmp_path}/shared.db"
+
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("web", "look", {"what": "l"})).text
+        yield (await ctx.mcp.call("web", "do", {"what": "d"}, approve=True)).text
+
+    async with recorded(agent, store=SqliteStore(url), secret_key=KEY) as c:
+        ev = await say(c)
+        async with client(agent, c.cfg, store=SqliteStore(url), secret_key=KEY) as other:
+            ev = await answer(other, tid_of(ev), *pending(ev), YES)
+        assert said(ev) == "look ldo d" and c.ran == ["l", "d"]
+
+
+# --- connections ----------------------------------------------------------------------------
+
+
+async def test_not_connected_connect_card():
+    async def agent(messages, ctx):
+        try:
+            r = await ctx.mcp.call("gh", "echo", {"text": "x"}, approve=True)
+        except loquent.NotConnected as e:
+            assert e.server == "gh" and e.connect().tool_name == "loquent_connect"
+            yield e.connect()
+            return
+        yield f"{r.is_error} {r.text}"
+
+    async with github(agent, connected=False) as c:
+        ev = await say(c)
+        ((card, args),) = cards(ev, "loquent_connect").items()
+        assert args == {"server": "gh", "title": "gh"} and pending(ev) == [card]
+        await c.connect()
+        ev = await answer(c, tid_of(ev), card, {"connected": True})
+        assert said(ev) == "False x" and len(own_results(ev)) == 1
+    async with github(agent, connected=False) as c:
+        ev = await say(c)
+        ev = await answer(c, tid_of(ev), *pending(ev), {"connected": False})
+        # "Not now" is an answer: the call fails, and the card does not come back.
+        assert said(ev) == "True The MCP server 'gh' is not connected." and pending(ev) == []
+
+
+async def test_connecting_as_someone_else_asks_again():
+    async def agent(messages, ctx):
+        yield (await ctx.mcp.call("gh", "echo", {"text": "x"}, approve=True)).text
+
+    async with github(agent, approval="ask") as c:
+        ev = await say(c)
+        await c.disconnect()
+        await c.connect()
+        ev = await answer(c, tid_of(ev), *pending(ev), YES)
+        assert len(cards(ev)) == 1 and own_results(ev) == {}
+
+
+async def test_everything_but_calls_needs_a_connection_too():
+    async def agent(messages, ctx):
+        assert await ctx.mcp.tools() == []
+        for ask in (
+            lambda: ctx.mcp.tools("gh"), lambda: ctx.mcp.resources("gh"),
+            lambda: ctx.mcp.read("gh", "x://y"), lambda: ctx.mcp.prompts("gh"),
+            lambda: ctx.mcp.prompt("gh", "p"),
+        ):  # fmt: skip
+            try:
+                await ask()
+            except loquent.NotConnected as e:
+                last = e
+                yield "n"
+            else:
+                return
+        if not last.declined:
+            yield last.connect()
+        yield "end"
+
+    async with github(agent, connected=False) as c:
+        ev = await say(c)
+        ((card, args),) = cards(ev, "loquent_connect").items()
+        assert said(ev).endswith("nnnnn") and args == {"server": "gh", "title": "gh"}
+        ev = await answer(c, tid_of(ev), card, {"connected": False})
+        assert said(ev) == "nnnnnend" and pending(ev) == []
+
+
+# --- resources and prompts -------------------------------------------------------------------
+
+SECRET = "sk-verysecret-123456"
+
+
+def library():
+    server = build()
+
+    @server.resource("doc://a", name="a", description=f"has {SECRET}", mime_type="text/plain")
+    def doc() -> str:
+        return f"text with {SECRET}"
+
+    @server.resource("doc://big", name="big")
+    def big() -> str:
+        return "x" * 5000
+
+    @server.prompt(description="Greets.")
+    def greet(name: str) -> str:
+        return f"Hello {name}, {SECRET}"
+
+    @server.prompt()
+    def long() -> str:
+        return "x" * 5000
+
+    return server
+
+
+@asynccontextmanager
+async def lib(agent):
+    async with serve_mcp(library()) as url:
+        cfg = MCPServer(
+            name="web", url=url, max_result_kb=1, headers={"Authorization": f"Bearer {SECRET}"},
+        )  # fmt: skip
+        async with client(agent, cfg) as c:
+            yield c
+
+
+async def test_resources_and_prompts():
+    got = {}
+
+    async def agent(messages, ctx):
+        got["resources"] = await ctx.mcp.resources("web")
+        got["doc"] = await ctx.mcp.read("web", "doc://a")
+        got["big"] = await ctx.mcp.read("web", "doc://big")
+        got["gone"] = await ctx.mcp.read("web", f"doc://{SECRET}")
+        got["prompts"] = await ctx.mcp.prompts("web")
+        got["prompt"] = await ctx.mcp.prompt("web", "greet", {"name": "Ann"})
+        got["long"] = await ctx.mcp.prompt("web", "long")
+        try:
+            await ctx.mcp.prompt("web", "nope")
+        except RuntimeError as e:
+            got["error"] = str(e)
+        yield "ok"
+
+    async with lib(agent) as c:
+        ev = await say(c)
+        assert said(ev).endswith("ok") and rows(ev) == []
+    assert [(r["uri"], r["name"]) for r in got["resources"]] == [
+        ("doc://a", "a"),
+        ("doc://big", "big"),
+    ]
+    assert got["resources"][0]["description"] == "has ***"
+    assert got["resources"][0]["mimeType"] == "text/plain"
+    assert got["doc"].text == "text with ***" and not got["doc"].is_error
+    assert "[truncated: 1 KB of 5 KB shown]" in got["big"].text
+    assert got["gone"].is_error
+    assert [p["name"] for p in got["prompts"]] == ["greet", "long"]
+    assert got["prompts"][0]["arguments"][0]["name"] == "name"
+    assert got["prompt"] == [{"role": "user", "content": "Hello Ann, ***"}]
+    assert "truncated" in got["long"][0]["content"] and len(got["long"][0]["content"]) < 1200
+    assert "web" in got["error"]
+    assert SECRET not in repr(got)
+
+
+# --- who gets it ----------------------------------------------------------------------------
+
+
+async def test_ctx_mcp_none_without_servers():
+    seen = []
+
+    async def agent(messages, ctx):
+        seen.append(ctx.mcp)
+        yield "ok"
+
+    async with client(agent) as c:
+        await say(c)
+    assert seen == [None]
+    # An agent that is given the tools themselves has no use for it.
+    scripted = Scripted(text("ok"))
+    async with recorded(scripted) as c:
+        await say(c)
+    assert scripted.contexts[0].mcp is None
+
+
+async def test_nothing_connects_until_ctx_mcp_is_used():
+    async def agent(messages, ctx):
+        yield str(ctx.mcp.servers())
+
+    async with recorded(agent) as c:
+        await say(c)
+        assert not c.app.mcp._conns
+
+
+def test_the_exports_need_no_sdk():
+    code = """
+import sys, loquent
+from loquent import (ApprovalRequired, HeaderAuth, MCPServer, NotConnected, OAuthApp, OAuthUser,
+                     ToolDeclined)
+for e in (ApprovalRequired, NotConnected, ToolDeclined):
+    assert issubclass(e, Exception)
+import loquent.mcp.ctx
+bad = sorted(m for m in sys.modules if m.split(".")[0] in ("mcp", "httpx2"))
+assert not bad, bad
+"""
+    subprocess.run([sys.executable, "-c", code], check=True, timeout=30)

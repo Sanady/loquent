@@ -64,7 +64,7 @@ async def _aclose(gen: Any) -> None:
 class FunctionAdapter:
     supports_widgets = True
     supports_attachments = True
-    receives_tools = False  # a function never sees ``input.tools``, so it is not given MCP tools
+    receives_tools = False  # a function never sees ``input.tools``; it has ``ctx.mcp`` instead
 
     def __init__(self, fn: Callable) -> None:
         self._arity = _arity(fn)
@@ -108,8 +108,11 @@ class FunctionAdapter:
         open_id: str | None = None
         last_text_id: str | None = None
         items = self._items(input, ctx)
+        rows = 0
         try:
             async for item in items:
+                if ctx.mcp is not None and ctx.mcp._rows != rows:
+                    rows, open_id = ctx.mcp._rows, None  # the runner ended the text for a tool row
                 if isinstance(item, str):
                     if not item:
                         continue
@@ -122,6 +125,14 @@ class FunctionAdapter:
                     yield TextMessageEndEvent(message_id=open_id)
                     open_id = None
                 if isinstance(item, WidgetRequest):
+                    if ctx.mcp is not None and ctx.mcp._made(item):
+                        await ctx.mcp._show(item)  # raises: the runner opens the card
+                        return
+                    if ctx.widget_registry.is_internal(item.tool_name):
+                        raise ValueError(
+                            f"ui.ask: only Loquent makes {item.tool_name!r} requests; yield the "
+                            "one that ctx.mcp gave you in this run"
+                        )
                     if not ctx.widget_registry.is_widget(item.tool_name):
                         # A PluginWidget whose tool no plugin in plugins_dir declares: the UI
                         # could never draw it, and the run would not stop for an answer.
@@ -142,7 +153,7 @@ class FunctionAdapter:
                     yield item
                 else:
                     raise TypeError(f"unsupported value yielded by agent function: {item!r}")
-            if open_id is not None:
+            if open_id is not None and (ctx.mcp is None or ctx.mcp._rows == rows):
                 yield TextMessageEndEvent(message_id=open_id)
                 open_id = None
         finally:

@@ -22,6 +22,7 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from loquent.context import FileRef, PublicUser, RunContext
+from loquent.mcp.ctx import MCPContext
 from loquent.mcp.paused import load_thread, used_mcp
 from loquent.protocol import encode_sse, event_to_dict, events_to_messages, new_id
 from loquent.runner import GENERIC_ERROR, STALE_AFTER_S, effective_status, start_run
@@ -174,19 +175,21 @@ def routes(deps: Deps) -> list[Route]:
     settings = deps.settings
     allowed_headers = {h.lower() for h in settings.forward_headers} - _NEVER_FORWARD
     registry = deps.plugins.registry
+    # An agent that can't be given tools calls them itself, with ``ctx.mcp``.
+    calls_tools = not getattr(adapter, "receives_tools", True)
     widgets_on = adapter.supports_widgets and settings.widgets
     widget_tools = registry.tools() if widgets_on else []
 
     def mcp_loop(user: PublicUser, thread_id: str) -> MCPLoop | None:
-        """The run's MCP tools, when servers are configured and the agent can be given tools."""
-        if deps.mcp is None or not getattr(adapter, "receives_tools", True):
+        """The run's MCP tools, when servers are configured."""
+        if deps.mcp is None:
             return None
         from loquent.mcp.loop import MCPLoop  # imports the SDK, so never without servers
 
         return MCPLoop(
             deps.mcp, settings, deps.tool_limiter, registry=registry, user=user,
             answers_unknown=getattr(adapter, "answers_unknown_calls", False),
-            thread_id=thread_id,
+            thread_id=thread_id, widgets_on=widgets_on,
         )  # fmt: skip
 
     def forwarded_props(request: Request, user: User, page_query: dict[str, str]) -> dict:
@@ -231,6 +234,16 @@ def routes(deps: Deps) -> list[Route]:
                 )
             )  # fmt: skip
         return public, refs
+
+    async def sent_files(user: User, ids: list[str]) -> list[FileRef]:
+        """The files of an earlier message, for an agent that runs again for it."""
+        refs = []
+        for file_id in ids:
+            try:
+                refs += (await resolve_attachments(user, [file_id]))[1]
+            except ApiError:  # gone by now
+                continue
+        return refs
 
     async def start(request: Request) -> StreamingResponse:
         user = await deps.user(request)
@@ -310,7 +323,14 @@ def routes(deps: Deps) -> list[Route]:
             # for the user are then settled, or dropped, by the same rules.
             if loop is not None or used_mcp(history):
                 thread_log = await load_thread(store, thread.id, current_run=run.id, inputs=inputs)
-            if thread_log is None:
+            mcp_context = None
+            if loop is not None and calls_tools:
+                assert thread_log is not None
+                mcp_context, loop = MCPContext(loop, thread_log), None
+                messages = thread_log.rerun_messages()
+                if not isinstance(inp, MessageInput):
+                    files = await sent_files(user, thread_log.attachments())
+            elif thread_log is None:
                 messages = events_to_messages(history + inputs)
             else:
                 messages = thread_log.messages()
@@ -327,6 +347,7 @@ def routes(deps: Deps) -> list[Route]:
                 thread_id=thread.id, run_id=run.id,
                 user=who, messages=messages,
                 forwarded_props=fp, files=files, widget_registry=registry,
+                mcp=mcp_context,
             )  # fmt: skip
             handle = start_run(
                 store=store, adapter=adapter, run=run, input=agent_input, ctx=ctx,

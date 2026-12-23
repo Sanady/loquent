@@ -31,10 +31,11 @@ from loquent.mcp.manager import (
     UNAVAILABLE,
     Identity,
     MCPManager,
+    MCPTool,
     encodable,
     resolve_approval,
 )
-from loquent.mcp.results import ToolOutcome, error_outcome
+from loquent.mcp.results import NoConnection, ServerFailed, ToolOutcome, error_outcome
 from loquent.mcp.secrets import SecretBox
 from loquent.ui import CONNECT_TOOL, REGISTRY, RESERVED_PREFIX, WidgetRegistry
 
@@ -114,6 +115,7 @@ class MCPLoop:
         user: PublicUser | None = None,
         answers_unknown: bool = False,
         thread_id: str = "",
+        widgets_on: bool = False,
     ) -> None:
         """``answers_unknown``: the agent is a bare model, so every tool it calls is one it
         thinks it was given, and a name nobody knows deserves an answer too."""
@@ -126,7 +128,7 @@ class MCPLoop:
         self._box = SecretBox(settings.effective_secret())
         self._targets: dict[str, tuple[str, str]] = {}  # exposed name -> server, tool
         self._kinds: dict[str, Kind] = {}  # what offer() found, by exposed name
-        self._widgets_on = False
+        self._widgets_on = widgets_on  # offer() sets it too
         self.max_steps = settings.max_tool_steps
         self.identity = Identity.user(user.id) if user is not None else Identity.app()
 
@@ -158,11 +160,10 @@ class MCPLoop:
                 )
                 continue
             self._targets[t.exposed] = (t.server, t.name)
-            if t.approval == "ask" and not widgets_on:
+            kinds[t.exposed] = self._allowed_kind(t)
+            if kinds[t.exposed] != t.approval:
                 hidden.append(t.exposed)
-                kinds[t.exposed] = "deny"
                 continue
-            kinds[t.exposed] = t.approval
             if t.approval != "deny":
                 tools.append(
                     Tool(
@@ -203,9 +204,47 @@ class MCPLoop:
             return "unknown"
         return "own"
 
+    # For ``ctx.mcp``, where the agent names the server and the tool itself.
+
+    @property
+    def widgets_on(self) -> bool:
+        return self._widgets_on
+
+    @property
+    def manager(self) -> MCPManager:
+        return self._manager
+
+    async def learn(self, server: str) -> None:
+        """Find out what one server's tools need, which ``offer`` does for all servers.
+
+        When that fails, the call goes on as one nobody knows: it runs unapproved, so a tool
+        that needs approval is refused, and the outcome says what is wrong.
+        """
+        try:
+            tools = await self._manager.tools_on(self.identity, server)
+        except (NoConnection, ServerFailed):
+            return
+        for t in tools:
+            self._kinds[t.exposed] = self._allowed_kind(t)
+
+    async def tools(self, server: str | None) -> list[MCPTool]:
+        """The tools ``ctx.mcp.call`` can run; without a server, of all that answer soon."""
+        if server is None:
+            listed = await self._manager.tools_for(self.identity)
+        else:
+            listed = await self._manager.tools_on(self.identity, server)
+        return [t for t in listed if self._allowed_kind(t) != "deny"]
+
+    def _allowed_kind(self, tool: MCPTool) -> Kind:
+        return "deny" if tool.approval == "ask" and not self._widgets_on else tool.approval
+
     async def needs_user(self, call: HeldCall) -> bool:
         """Whether a finished call can only be settled by the user."""
         return any(s.waits for s in await self.plan([call]))
+
+    def connect_card(self, server: str) -> dict:
+        """The arguments of the Connect card for ``server``."""
+        return {"server": server, "title": server}
 
     def approve_card(self, step: Step) -> dict:
         """The arguments of the approval card for ``step``."""
@@ -241,8 +280,8 @@ class MCPLoop:
     ) -> Step:
         if call.answer is False:
             return Step(call, "decline")
-        target = self._manager.target_of(call.name)
-        cfg = self._manager.server_of(call.name)
+        target = call.target or self._manager.target_of(call.name)
+        cfg = self._manager.servers.get(target[0]) if target else None
         if kind == "deny" or self._registry.conflicts(call.name):
             return Step(call, "refuse")
         if target is None or cfg is None:
@@ -366,6 +405,7 @@ class MCPLoop:
         approved: bool = False,
         connection: str | None = None,
         round: Round | None = None,
+        target: tuple[str, str] | None = None,
     ) -> ToolOutcome:
         """Run one call and log it. Raises nothing but ``CancelledError``.
 
@@ -373,9 +413,10 @@ class MCPLoop:
         checked again at call time) is refused. With ``connection``, the outcome is ``moved``,
         and nothing ran, if that is no longer the user's connection. ``round`` has the answers to
         the server's questions; the outcome may ask more (``input_required``, see ``questions``).
-        Timeouts and result caps are the manager's.
+        ``target`` is the server and tool, if known apart from ``exposed``. Timeouts and result
+        caps are the manager's.
         """
-        target = self._manager.target_of(exposed)
+        target = target or self._manager.target_of(exposed)
         server, tool = target or self._targets.get(exposed, ("-", "-"))
         started = time.monotonic()
         label, size = "cancelled", 0
@@ -392,6 +433,7 @@ class MCPLoop:
                     identity, exposed, parsed, allow_ask=approved, connection=connection,
                     input_responses=round.responses if round else None,
                     request_state=round.state if round else None,
+                    target=target,
                 )  # fmt: skip
                 label = "error" if outcome.is_error else "ok"
                 if outcome.moved:
