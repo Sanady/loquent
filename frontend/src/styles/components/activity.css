@@ -1,7 +1,8 @@
 @layer lq.components {
   /* Steps and tool calls: compact pill cards (radius-pill, a hairline border) led by a status
    * mark that differs in shape as well as hue: a hollow accent ring while running, a solid
-   * success dot when done, a solid danger dot when its run ended first (state stopped).
+   * success dot when done, a solid danger dot when it failed (state error) or its run ended
+   * first (state stopped).
    * Opening one turns the pill into a full-width card, on the same fill, that shows the
    * arguments and result in the mono face. */
 
@@ -22,6 +23,7 @@
   [data-lq-part~="activity"][data-lq-state="running"] {
     --lqi-dot: var(--lq-accent);
   }
+  [data-lq-part~="activity"][data-lq-state="error"],
   [data-lq-part~="activity"][data-lq-state="stopped"] {
     --lqi-dot: var(--lq-danger);
   }
@@ -77,6 +79,14 @@
     font-size: var(--lq-text-xs);
   }
 
+  /* The MCP server in front of its tool's name. */
+  .lq-activity-server {
+    color: var(--lq-text-muted);
+  }
+  .lq-activity-label:has(.lq-activity-server) {
+    color: var(--lq-text);
+  }
+
   .lq-activity-chevron {
     display: grid;
     flex: none;
@@ -126,6 +136,11 @@
     font-weight: var(--lq-weight-semibold);
     letter-spacing: 0.06em;
     text-transform: uppercase;
+  }
+  .lq-io-name {
+    font-family: var(--lq-font-mono);
+    font-size: var(--lq-text-xs);
+    overflow-wrap: anywhere;
   }
   .lq-io pre {
     max-height: 320px;

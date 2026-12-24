@@ -1,6 +1,7 @@
 import { Component, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type ReactNode, type RefObject } from "react";
 import { api as defaultApi } from "./api/client";
 import { AppearancePanel, SafeModeBanner, type PanelSection } from "./components/AppearancePanel";
+import { ConnectionsPanel } from "./components/ConnectionsPanel";
 import { Composer } from "./components/Composer";
 import { Header } from "./components/Header";
 import { IconArrowDown, IconX } from "./components/icons";
@@ -11,9 +12,10 @@ import { part } from "./parts";
 import { createLq, createPluginRegistry, PluginContext, readTokens, type Lq, type PluginRegistry } from "./plugins/api";
 import { loadPluginCss, loadPlugins, type Importer } from "./plugins/loader";
 import { Slot } from "./plugins/Slot";
-import { appStore, type AppStore } from "./state/store";
+import { appStore, isFor, noticeOf, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
 import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
+import { watchReturn } from "./state/watchReturn";
 import { allowedThemes, previewTheme, useSystemDark } from "./theme";
 import { ThemeContext, type ThemeState } from "./themeContext";
 
@@ -55,7 +57,7 @@ function useMediaQuery(query: string): boolean {
 
 function Notice() {
   const store = useAppStore();
-  const notice = useApp((s) => s.notice);
+  const notice = useApp(noticeOf);
   useEffect(() => {
     if (!notice) return;
     const t = setTimeout(() => store.setState({ notice: null }), 8000);
@@ -97,14 +99,15 @@ export function isAppearanceShortcut(e: KeyboardEvent): boolean {
   return e.code === "Period" && e.shiftKey && (e.ctrlKey || e.metaKey) && !e.altKey;
 }
 
-interface AppearanceButton {
+/** A header button that opens a panel. */
+interface PanelButton {
   ref: RefObject<HTMLButtonElement | null>;
   open: boolean;
-  /** null: no Appearance button (allow_user_prefs off). */
+  /** null: no such button (allow_user_prefs off; no server takes the user's account). */
   onOpen: (() => void) | null;
 }
 
-function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton; inert: boolean; safeBanner: ReactNode }) {
+function Chat({ appearance, connections, inert, safeBanner }: { appearance: PanelButton; connections: PanelButton; inert: boolean; safeBanner: ReactNode }) {
   const store = useAppStore();
   const showThreads = useApp((s) => !(s.config?.hide ?? []).includes("thread_list"));
   const items = useApp((s) => s.view.items);
@@ -188,7 +191,7 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
     wasModal.current = true;
     navOpener.current = deepActiveElement();
     document.querySelector<HTMLElement>(`#${NAV_ID} button`)?.focus();
-    // An Escape something else already handled (the Appearance panel) leaves the drawer open.
+    // An Escape something else already handled (an open panel) leaves the drawer open.
     const onKey = (e: KeyboardEvent) => e.key === "Escape" && !e.defaultPrevented && setDrawerOpen(false);
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -219,6 +222,9 @@ function Chat({ appearance, inert, safeBanner }: { appearance: AppearanceButton;
           appearanceRef={appearance.ref}
           appearanceOpen={appearance.open}
           onAppearance={appearance.onOpen}
+          connectionsRef={connections.ref}
+          connectionsOpen={connections.open}
+          onConnections={connections.onOpen}
         />
         {safeBanner}
         <Notice />
@@ -299,16 +305,22 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     return () => onPrefsUserMismatch(null);
   }, [store]);
 
+  // Safe mode asks for no prefs, so nothing would tell it that: it asks who is signed in.
+  useEffect(() => (safe ? watchReturn(() => void store.getState().checkUser()) : undefined), [safe, store]);
+
   // A layout effect, declared before the one that applies prefs: whoever's prefs were in
   // memory are dropped in the commit that learns the user, never in an effect after paint.
   useLayoutEffect(() => {
     if (userKnown) setPrefsUser(userId);
   }, [userKnown, userId]);
 
-  // ---------- the Appearance panel ----------
+  // ---------- the Appearance and Connections panels: one at a time ----------
   const showChat = !!config && userKnown && !needsLogin;
   const canAppearance = showChat && config.allow_user_prefs !== false;
+  const canConnections = showChat && !!config.mcp_connections;
   const [panel, setPanel] = useState<{ at: PanelSection; nonce: number } | null>(null);
+  const [connections, setConnections] = useState(false);
+  const anyPanel = !!panel || connections;
   // The user CSS is paused (not applied, nothing stored changes) while the panel is open from
   // the shortcut or in safe mode, so CSS that hides or blanks the panel can't lock the user
   // out of Reset (Ruling Q32). It resumes on close, or when the user edits the CSS.
@@ -316,23 +328,51 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
   // The panel's unsaved draft, shown live; null shows the saved prefs.
   const [draft, setDraft] = useState<Prefs | null>(null);
   const appearanceRef = useRef<HTMLButtonElement>(null);
+  const connectionsRef = useRef<HTMLButtonElement>(null);
+  const opener = useRef(appearanceRef);
   const returnTo = useRef<HTMLElement | null>(null);
   const wasOpen = useRef(false);
 
-  const openPanel = useCallback((at: PanelSection) => {
+  const rememberFocus = useCallback((button: typeof appearanceRef) => {
+    opener.current = button;
     if (!(document.activeElement instanceof HTMLElement && document.activeElement.closest('[role="dialog"]'))) {
       returnTo.current = deepActiveElement();
     }
+  }, []);
+  const openPanel = useCallback((at: PanelSection) => {
+    rememberFocus(appearanceRef);
+    setConnections(false);
     setPanel((p) => ({ at, nonce: (p?.nonce ?? 0) + 1 }));
     if (at === "reset" || isSafeMode()) setCssPaused(true);
-  }, []);
+  }, [rememberFocus]);
   const openPanelTop = useCallback(() => openPanel("top"), [openPanel]);
   const closePanel = useCallback(() => {
     setPanel(null);
     setDraft(null);
     setCssPaused(false);
   }, []);
+  // The user has gone, maybe with no login screen in between: the panels go in the same commit,
+  // with everything they hold.
+  const epoch = useApp((s) => s.epoch);
+  const [seenEpoch, setSeenEpoch] = useState(epoch);
+  if (seenEpoch !== epoch) {
+    setSeenEpoch(epoch);
+    closePanel();
+    setConnections(false);
+  }
   const resumeCss = useCallback(() => setCssPaused(false), []);
+  const openConnections = useCallback(() => {
+    rememberFocus(connectionsRef);
+    closePanel();
+    setConnections(true);
+  }, [rememberFocus, closePanel]);
+  const closeConnections = useCallback(() => setConnections(false), []);
+
+  // Back from a sign-in that started in the Connections panel: it says how that went.
+  const signedIn = useApp((s) => s.connectionsResult !== null && isFor(s.connectionsResult.user, s));
+  useEffect(() => {
+    if (signedIn && canConnections) openConnections();
+  }, [signedIn, canConnections, openConnections]);
 
   // Ctrl/Cmd+Shift+. opens the panel at Reset from anywhere, even when user CSS hides the
   // header (Review Focus 1). Captured on window, so nothing in the page can swallow it.
@@ -347,17 +387,17 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     return () => window.removeEventListener("keydown", onKey, true);
   }, [canAppearance, openPanel]);
 
-  // Closed: focus goes back to the Appearance button, or where it was when the button is
-  // hidden (user CSS), the shortcut opened the panel from elsewhere, or a custom element header
+  // Closed: focus goes back to the panel's button, or where it was when the button is hidden
+  // (user CSS), the shortcut opened the panel from elsewhere, or a custom element header
   // opened it (its own button, inside its shadow root). When that is gone too, the composer.
   useEffect(() => {
-    if (panel) {
+    if (anyPanel) {
       wasOpen.current = true;
       return;
     }
     if (!wasOpen.current) return;
     wasOpen.current = false;
-    const btn = appearanceRef.current;
+    const btn = opener.current.current;
     const visible = !!btn && (typeof btn.checkVisibility !== "function" || btn.checkVisibility());
     if (visible) btn.focus();
     else {
@@ -365,12 +405,15 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
       if (back?.isConnected) back.focus();
       if (!document.activeElement || document.activeElement === document.body) focusFallback();
     }
-  }, [panel]);
+  }, [anyPanel]);
 
-  // Signed out or prefs turned off: the panel goes.
+  // Signed out or turned off: the panel goes.
   useEffect(() => {
     if (!canAppearance) closePanel();
   }, [canAppearance, closePanel]);
+  useEffect(() => {
+    if (!canConnections) closeConnections();
+  }, [canConnections, closeConnections]);
 
   const themes = allowedThemes(config?.themes);
   // `?theme=<id>` previews an allowed theme and wins over any pref (preview > pref > default).
@@ -442,8 +485,10 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
   } else {
     body = (
       <Chat
-        inert={!!panel}
+        key={epoch}
+        inert={anyPanel}
         appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? openPanelTop : null }}
+        connections={{ ref: connectionsRef, open: connections, onOpen: canConnections ? openConnections : null }}
         safeBanner={safe ? <SafeModeBanner api={api} /> : null}
       />
     );
@@ -469,6 +514,7 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
             onClose={closePanel}
           />
         )}
+        {connections && canConnections && <ConnectionsPanel onClose={closeConnections} />}
       </div>
     </ThemeContext.Provider>
   );

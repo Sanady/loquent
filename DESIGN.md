@@ -182,8 +182,17 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
 - **Messages.** The user's text sits in a `user-bubble` pill; the assistant's reply is unboxed
   prose in the conversation column. Finished assistant messages show an action bar.
 - **Activity and widgets.** Steps and tool calls are small pills with a status dot (running,
-  done, stopped). Widgets (confirm, select, form) are cards on `surface`; Midnight lets them fall
-  from `surface-raised` into `surface`.
+  done, failed, stopped); an MCP tool's pill puts the server's name before the tool's. Widgets
+  (confirm, select, form) are cards on `surface`; Midnight lets them fall from `surface-raised`
+  into `surface`.
+- **MCP cards.** Approve, Connect and a server's question reuse the widget card. Text from a
+  server or a model sits in a bordered `code-bg` box of its own that wraps, scrolls and says
+  "Scroll to see everything" when it does; server and tool names, a link's host and the buttons
+  stay outside it, and names and hosts wrap, never cut. A question also has a `warning`-tinted
+  band across the top that names the server and stays in view while a long form scrolls, so it
+  can't be taken for an approval; the server's own labels and descriptions carry a line in the
+  same tint, Loquent's hints and errors don't. What a card shows is in a shadow root, so tokens
+  restyle it and other CSS doesn't.
 - **Composer.** A single `surface` card holding pending files, the textarea and the attach and
   send buttons. It gains an accent focus halo while the textarea is focused.
 - **Appearance panel.** A modal sheet from the right edge (full width on narrow screens) on
@@ -194,6 +203,12 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   wash; accent swatches are rings in `text` colour; text size and density are segmented
   controls whose chosen segment carries an `accent` border; custom CSS is a `code-bg`
   monospace editor with a byte counter.
+- **Connections panel.** The same sheet, with one bordered list of services. A row holds the
+  service's name over a status chip, and its button on the right (Needs reconnect has two:
+  Reconnect over Disconnect). The chip always says the status in words with an icon of its own
+  (check, warning triangle, empty circle); its tint is `success`, `warning` or `border-strong`.
+  Questions and errors open inside the row; what worked is said in a `success` box above the
+  list. Dividers and outlined buttons use `border-strong`, to show on dark surfaces.
 - **Motion.** `--lq-duration-fast` 120ms and `--lq-duration-normal` 200ms on
   `cubic-bezier(0.2, 0, 0, 1)`; both drop to 0 under `prefers-reduced-motion: reduce`.
 
@@ -246,11 +261,12 @@ token-list selector `[data-lq-part~="name"]`, never `=`:
 `PART_TARGETS` in `parts.ts` names the element each part lands on; the table below is
 generated from it, including the **conditional parts** (those present only in some situations:
 `empty-state`, `message-user`, `message-actions`, `composer-attach`, `appearance-panel`,
-`login`, `drawer`). The states a part may carry are listed with it.
+`connections-panel`, `login`, `drawer`). The states a part may carry are listed with it.
 
 - `data-lq-state` is one of `streaming` (assistant message while it arrives), `running`,
   `done`, `error`, `stopped`. It appears on `message` (assistant), `activity` (`running`,
-  `done`, or `stopped` when its run ended before it finished), `error`, `attachment` (`error`)
+  `done`, `error` when an MCP tool call failed, or `stopped` when its run ended before it
+  finished), `error`, `attachment` (`error`)
   and the `composer-send` button (`running` while a run is active).
 - `data-lq-theme`, `data-lq-scheme`, `data-lq-density` and `data-lq-text` sit on `<html>` and
   are part of the contract, with the values listed below: scope a rule to one theme with
@@ -261,7 +277,7 @@ generated from it, including the **conditional parts** (those present only in so
 
 <!-- gen:contract:start -->
 
-Contract version: **1.0.0**. Select a part with `[data-lq-part~="<name>"]`.
+Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 
 #### Parts
 
@@ -285,13 +301,16 @@ Contract version: **1.0.0**. Select a part with `[data-lq-part~="<name>"]`.
 | `message-actions` | The action bar under a finished assistant message. Absent while streaming or empty. |
 | `markdown` | The rendered markdown container of an assistant message. |
 | `code-block` | A fenced code block, including its header bar. |
-| `activity` | One step or tool row (same element as activity-step or activity-tool). data-lq-state=running\|done\|stopped (stopped: it was still running when its run ended, so it will not finish). |
+| `activity` | One step or tool row (same element as activity-step or activity-tool). data-lq-state=running\|done\|error\|stopped (error: an MCP tool call that failed; stopped: it was still running when its run ended, so it will not finish). |
 | `activity-step` | Kind token on the activity row for a step. |
 | `activity-tool` | Kind token on the activity row for a tool call. |
-| `widget` | Every widget element, including the pending and fallback placeholders. Kind tokens widget-confirm\|widget-select\|widget-form sit on the same element once rendered. |
+| `widget` | Every widget element, including the pending and fallback placeholders. Kind tokens widget-confirm\|widget-select\|widget-form\|widget-approve\|widget-connect\|widget-elicit sit on the same element once rendered. |
 | `widget-confirm` | Kind token on the widget element for a confirm widget. |
 | `widget-select` | Kind token on the widget element for a select widget. |
 | `widget-form` | Kind token on the widget element for a form widget. |
+| `widget-approve` | Kind token on the widget element for the card that asks to approve an MCP tool call. Its content is in a shadow root: only tokens reach it. |
+| `widget-connect` | Kind token on the widget element for the card that asks the user to connect an account to an MCP server. Its content is in a shadow root: only tokens reach it. |
+| `widget-elicit` | Kind token on the widget element for a question an MCP server asks in the middle of a tool call. Its content is in a shadow root: only tokens reach it. |
 | `error` | An error item in the conversation. data-lq-state=error. |
 | `composer` | The composer card: the visible box around the pending files, the input and its buttons (inside the message form). |
 | `composer-input` | The message textarea. |
@@ -299,6 +318,7 @@ Contract version: **1.0.0**. Select a part with `[data-lq-part~="<name>"]`.
 | `composer-send` | The send button, or the stop button while a run is active (then data-lq-state=running). |
 | `attachment` | An attachment chip in a message. data-lq-state=error when it could not be opened. |
 | `appearance-panel` | The appearance settings region. Conditional: only while the panel is open. |
+| `connections-panel` | The list of MCP servers that take the user's own account, with their status. Conditional: only while the panel is open. |
 | `login` | The sign-in screen. Conditional: only in password mode without a user. |
 | `drawer` | Alias on the sidebar wrapper (the element around sidebar). Conditional: only on narrow screens with the drawer open. |
 
@@ -323,6 +343,27 @@ Contract version: **1.0.0**. Select a part with `[data-lq-part~="<name>"]`.
 
 `graphite`, `graphite-dark`, `editorial`, `midnight`
 
+#### The MCP cards
+
+`widget-approve`, `widget-connect` and `widget-elicit` ask the user to approve something, so CSS
+rules from outside don't match anything in them: what they show is in a shadow root, and the
+element that carries the part fixes its own properties too. Style the inside of these cards with
+tokens only. To place a card, style what is around it.
+
+This guards against CSS that breaks a card by accident. It is no protection against CSS written
+to deceive. CSS outside a card can still:
+
+- cover all or part of it, also with false text, or hide, move or cut off the whole card;
+- redefine a font by its name with `@font-face`, so that letters look like other letters;
+- register a token again with `@property`, so that its value is ignored in the cards.
+
+So take developer, plugin and personal CSS only from a source you trust.
+
+The tokens are the theme author's trusted choice: nothing stops tokens that don't contrast, and
+with those these cards can be unreadable. If you set colour tokens, check that `text` and
+`text-muted` have a contrast of at least 4.5:1 on `surface`, `surface-raised` and `code-bg`,
+`danger` on `surface-raised`, and `accent-text` on `accent` and `accent-hover`.
+
 <!-- gen:contract:end -->
 
 ### Cascade layers
@@ -342,7 +383,10 @@ enough, and so is `:root { --lq-accent: ... }`. The full precedence, strongest f
    `::placeholder`. `!important` reverses layer order, so the
    first layer's `!important` beats every later layer and all unlayered CSS, `!important` or
    not. A locked token (and the tokens derived from it) keeps its brand or theme value.
-2. Unlayered developer and user CSS.
+2. Unlayered developer and user CSS. It doesn't reach the inside of the MCP cards, which are
+   drawn in a shadow root: a rule like `pre { white-space: pre; overflow: hidden }` would
+   otherwise cut off the arguments a user approves, and an overlay on every button could turn a
+   click on them into an approval. Restyle these cards with tokens.
 3. `lq.utilities`.
 4. `lq.prefs`: the user's appearance prefs (the accent family), written at runtime into
    `<style id="lq-prefs">`.
@@ -433,6 +477,18 @@ button and the panel are not rendered.
   `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
   before sending.
 
+### The Connections panel
+
+With MCP servers that take the user's own account, a **Connections** button (a plug) in
+`header-actions` opens the `connections-panel` part. It lists those servers as Connected, Needs
+reconnect or Not connected, with Connect, Reconnect and Disconnect as they apply. Connecting leaves
+the page to sign in; the page then comes back with the panel open and says how it went. An unsent
+message is kept over that, in this tab's `sessionStorage`, until it is sent or cleared or the user
+signs out; attached files can't be kept, so the user is asked first. A disconnect goes on when the
+panel is closed, and a notice then tells the same user how it ended. The panel is an ordinary
+part of the page: style it with your CSS like the Appearance panel. Like that panel, it can't be
+replaced by a plugin.
+
 ### Plugins
 
 A developer can ship JavaScript plugins in `plugins_dir` (`loquent serve --plugins-dir`). The
@@ -468,11 +524,11 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
 
 | `lq.` | What it does |
 |---|---|
-| `version` | `"1.0.0"`, semver'd with the styling contract. The plugin API surface is pinned in `src/__snapshots__/plugin-api.json`: the parts and the modes each allows, the keys of `lq`, the widget props, the `PluginItem` keys, its kinds and each kind's states, the `el.actions` entry keys, the custom element property names (`args`, `answer`, `interactive`, `props`, `actions`) and the `lq-answer` event. Changing any of it means bumping `lq.version`. |
+| `version` | `"1.1.0"`, semver'd with the styling contract. The plugin API surface is pinned in `src/__snapshots__/plugin-api.json`: the parts and the modes each allows, the keys of `lq`, the widget props, the `PluginItem` keys, its kinds and each kind's states, the `el.actions` entry keys, the custom element property names (`args`, `answer`, `interactive`, `props`, `actions`) and the `lq-answer` event. Changing any of it means bumping `lq.version`. |
 | `React`, `ReactDOM` | The app's own instances: use these, never a second copy. `ReactDOM` is react-dom plus `createRoot` and `hydrateRoot` from react-dom/client (for a plugin that renders React into its own element's shadow root). |
-| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar` and `message` (replace or wrap), and `empty-state`, `composer` and `login`, which are **wrap-only in 1.0.0** (their built-ins hold the sending, signing in and suggestions, with no props API yet): replacing one throws an error that says to pass `{mode: "wrap"}`. A replacement gets the part's props (below); a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
-| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only the latest unanswered widget is interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends) and `false` when refused (busy, invalid, a 400); it never throws. A plugin tool answers `{values: {...}}`, like the Form. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
-| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. `label` is its accessible name and tooltip; `icon` is a React node or a string (a custom element header only gets a string icon). A repeated `id` replaces the earlier action. An action has no pressed state in 1.0.0: a toggle shows its state in what it changes, not on the button. |
+| `registerPart(name, C, {mode})` | Replace (`mode: "replace"`, the default) or wrap (`"wrap"`) a part. Parts: `header`, `sidebar` and `message` (replace or wrap), and `empty-state`, `composer` and `login`, which are **wrap-only in 1.x so far** (their built-ins hold the sending, signing in and suggestions, with no props API yet): replacing one throws an error that says to pass `{mode: "wrap"}`. A replacement gets the part's props (below); a wrapper also gets `Default`, the built-in component, to render inside. `C` is a React component or a custom element tag (below). Registering a part twice: the last wins, with a console warning. Any other name throws, listing these. `appearance-panel` can never be replaced. |
+| `registerWidget(tool, C)` | Draw the widget for a tool call, looked up by tool name before the built-ins. Plugin tools are declared in a `<stem>.tools.json` beside the plugin and validated on the server. A React `C` gets `{args, answer, interactive, submit}`; `args` come from the model (render them as text). `interactive` is false while a run is starting or running, or once answered, and only widgets the last run left waiting are interactive. `submit(value)` resolves `true` when the server accepted the answer (after the run it started ends; if the connection dropped, when the stored thread holds that answer) and `false` when refused (busy, invalid, a 400) or when nobody can tell; it never throws. A plugin tool answers `{values: {...}}`, like the Form. Loquent's own MCP cards (`loquent_approve`, `loquent_connect`, `loquent_elicit`) can't be replaced: style them through their parts. A tool the server does not offer (not in `.tools.json`, not a built-in) logs a one-time console warning: its widget would never show. Give plugin tools distinctive, prefixed names (`acme_order_card`, not `confirm` or `search`): the agent sees them beside its own backend tools, and a clash confuses the model and which widget draws the call. |
+| `addHeaderAction({id, label, icon?, onClick})` | Add a button to the header, before Appearance. `label` is its accessible name and tooltip; `icon` is a React node or a string (a custom element header only gets a string icon). A repeated `id` replaces the earlier action. An action has no pressed state yet: a toggle shows its state in what it changes, not on the button. |
 | `useThread()` | Read-only: `{id, title, items, run, busy}` for the open thread. `items` are `PluginItem`s (below). |
 | `useConfig()` | Read-only: `{config, user}`. `user` is `undefined` while not yet known and `null` when nobody is signed in. |
 | `useTheme()` | `{id, scheme, tokens}` for the theme the page shows, following the Appearance panel, and re-read when `branding/custom.css` or a plugin stylesheet finishes loading and when plugin loading ends. |
@@ -483,11 +539,14 @@ default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src
   Development builds deep-freeze them, so a mutation throws there instead of corrupting the
   UI in production.
 - **`PluginItem`.** A stable, minimal view of one thread item, never the app's internal
-  state: `{id, kind, role?, text?, tool?, args?, answer?, state?}`. `kind` is `"message"`,
+  state: `{id, kind, role?, text?, tool?, server?, args?, answer?, state?}`. `kind` is `"message"`,
   `"activity"` (a step, or a tool call the agent ran), `"widget"` or `"error"`. `id` is the
   message or tool call id (`step-<n>` and `error-<n>` otherwise). `role` (`"user"` or
   `"assistant"`) is set on messages. `text` is a message's text, a step's name or an error's
   message. `tool` is a tool call's or widget's tool name (`loquent_confirm` for a built-in).
+  `server` (since 1.1.0) is the MCP server of a tool call, as its row shows it; `tool` stays the
+  full name. It may be guessed from a `<server>__<tool>` name, which an agent's own tool can
+  have too.
   `args` is the parsed arguments object; it is `null` while they stream, and when they are not
   a JSON object (malformed JSON, a string, an array). Empty arguments (`""` or `{}`) are `{}`.
   `answer` is a widget's stored answer. A widget's `args` and `answer` are copies, never the
@@ -569,11 +628,11 @@ warning. Errors are isolated as above.
   nodes. The array keeps its identity until a button changes (not on every streamed token). They are the built-in `toggle-nav` (when the chat list is shown: its `label` is
   "Show chats" or "Hide chats" and `expanded` says whether the list is open; render it with
   `aria-expanded`, or a narrow screen has no way to open the chat list), `new-chat` (when it
-  is hidden), the plugin actions (with `icon` when it is a string), `appearance` (with
-  `expanded` while the panel is open) and `sign-out`, those that apply. Each `onClick` logs a
+  is hidden), the plugin actions (with `icon` when it is a string), `connections` and
+  `appearance` (with `expanded` while the panel is open; `connections` since 1.1.0) and `sign-out`, those that apply. Each `onClick` logs a
   failure instead of throwing into the element's code. Update the buttons in place, keyed by
   `id`, when `el.actions` changes: focus returns to the button that opened the chat drawer or
-  the Appearance panel when it closes (the composer when that button is gone). In wrap mode
+  a panel when it closes (the composer when that button is gone). In wrap mode
   the built-in part is rendered as the element's light-DOM children: show it with a `<slot>`.
 - **Theme tokens.** `--lq-*` tokens are CSS custom properties, which inherit into shadow DOM:
   `var(--lq-accent)`, `var(--lq-surface)`, `var(--lq-font-body)` and the rest work inside the

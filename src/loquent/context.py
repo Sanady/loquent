@@ -5,11 +5,14 @@ from __future__ import annotations
 import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ag_ui.core import AssistantMessage, Message, ToolMessage
 
 from loquent.ui import REGISTRY, WidgetRegistry
+
+if TYPE_CHECKING:
+    from loquent.mcp.ctx import MCPContext
 
 
 @dataclass(frozen=True)
@@ -53,6 +56,11 @@ class RunContext:
     files: list[FileRef] = field(default_factory=list)
     # The app's widget tools (built-ins plus its plugins' tools).
     widget_registry: WidgetRegistry = field(default_factory=lambda: REGISTRY, repr=False)
+    # Set by the runner when Loquent runs the MCP tools the agent calls. An adapter must then
+    # never yield a call that may be incomplete.
+    runs_tools: bool = field(default=False, repr=False)
+    # For Python function agents when MCP servers are configured; None otherwise.
+    mcp: MCPContext | None = field(default=None, repr=False)
 
     @property
     def answer(self) -> WidgetAnswer | None:

@@ -338,6 +338,19 @@ async def test_non_widget_tool_call_does_not_stop_run(store):
     assert live[-1]["outcome"] == {"type": "success"}
 
 
+@pytest.mark.parametrize("name", ["loquent_approve", "loquent_connect"])
+async def test_agent_cannot_open_an_internal_widget(store, name):
+    events = [
+        ToolCallStartEvent(tool_call_id="c1", tool_call_name=name),
+        ToolCallEndEvent(tool_call_id="c1"),
+        *text("a1", "done"),
+    ]
+    _, handle = await begin(store, FakeAdapter(gen_of(events)))
+    live = [e async for _, e in handle.stream()]
+    assert "done" in [e.get("delta") for e in live]
+    assert live[-1]["outcome"] == {"type": "success"}
+
+
 async def test_adapter_exception_yields_generic_run_error_without_secret(store, caplog):
     async def fn():
         yield TextMessageStartEvent(message_id="a1", role="assistant")
@@ -428,6 +441,17 @@ async def test_effective_status_marks_stale_running_run_interrupted(store):
     assert await effective_status(store, run, now=later) == "interrupted"
     assert (await store.get_run(run.id)).status == "interrupted"
     assert await effective_status(store, run, now=later, stale_after_s=60) == "running"
+
+
+async def test_effective_status_spares_a_run_that_woke_up(store):
+    """Its heartbeat came after ``run`` was read, so it may be running a tool by now."""
+    thread = await store.create_thread("owner", "t")
+    run = await store.create_run(thread.id)
+    later = datetime.now(UTC) + timedelta(seconds=31)
+    await asyncio.sleep(0.05)  # some clocks only move every 16 ms
+    await store.heartbeat(run.id)
+    assert await effective_status(store, run, now=later) == "running"
+    assert (await store.get_run(run.id)).status == "running"
 
 
 async def test_effective_status_leaves_terminal_runs_alone(store):

@@ -11,6 +11,15 @@ function mimeOf(f: File): string {
   return (f.type || "application/octet-stream").split(";", 1)[0].trim().toLowerCase();
 }
 
+/** On touch devices, focusing the box pops the on-screen keyboard over the conversation. */
+function coarsePointer(): boolean {
+  try {
+    return typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
+  } catch {
+    return false; // assume a fine pointer
+  }
+}
+
 function names(list: string[]): string {
   return `${list.join(", ")} ${list.length > 1 ? "are" : "is"}`;
 }
@@ -26,8 +35,8 @@ export function Composer() {
   const allowedTypes = useApp((s) => s.config?.allowed_upload_types);
   const threadId = useApp((s) => s.currentThreadId);
 
-  const [text, setText] = useState("");
-  const [files, setFiles] = useState<File[]>([]);
+  const [text, setText] = useState(() => store.getState().heldDraft().text);
+  const [files, setFiles] = useState(() => store.getState().heldDraft().files);
   const [fileError, setFileError] = useState<string | null>(null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
   const mounted = useRef(true);
@@ -38,6 +47,17 @@ export function Composer() {
     };
   }, []);
   const fileRef = useRef<HTMLInputElement>(null);
+
+  // The store knows the draft: another composer goes on with it (a plugin wraps this one, or the
+  // session ended and the same user signs in again), and leaving the page keeps the text.
+  useLayoutEffect(() => store.getState().noteDraft(text, files), [store, text, files]);
+  const kept = useApp((s) => s.restoredDraft);
+  useLayoutEffect(() => {
+    if (kept === null) return;
+    setText((t) => (t === kept.over ? kept.text : t));
+    setFiles((f) => (f.length === 0 ? kept.files : f));
+    store.setState({ restoredDraft: null });
+  }, [kept, store]);
 
   // The accent focus ring shows only when the box was reached from the keyboard. Text fields
   // match :focus-visible on every focus (click and the automatic focus included), so CSS alone
@@ -74,22 +94,59 @@ export function Composer() {
   }, [text]);
 
   // Focus the box when the conversation changes (new chat, thread opened), except on touch
-  // devices where focusing would pop the on-screen keyboard over the conversation.
+  // devices.
   useEffect(() => {
-    let coarse = false;
-    try {
-      coarse = typeof window.matchMedia === "function" && window.matchMedia("(pointer: coarse)").matches;
-    } catch {
-      /* assume a fine pointer */
-    }
-    if (!coarse) boxRef.current?.focus({ preventScroll: true });
+    if (!coarsePointer()) boxRef.current?.focus({ preventScroll: true });
   }, [threadId]);
+
+  // One button is both Stop and Send, so it keeps the focus when it changes. It never submits
+  // the form by itself: the browser does that after the click was handled, and by then a click
+  // on Stop may have made it Send. A press counts for what the button was when it began.
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const role = busy ? "stop" : "send";
+  const pressed = useRef<typeof role | null>(null);
+  // Let go elsewhere, it is over without a click. A finger's events go to the button wherever it
+  // is, and it may slip a little and still tap.
+  useEffect(() => {
+    const onEnd = (e: PointerEvent) => {
+      const at = buttonRef.current?.getBoundingClientRect();
+      const slip = e.pointerType === "touch" ? 16 : 0;
+      const over =
+        at && e.clientX >= at.left - slip && e.clientX <= at.right + slip && e.clientY >= at.top - slip && e.clientY <= at.bottom + slip;
+      if (e.type === "pointercancel" || !over || !e.composedPath().includes(buttonRef.current!)) pressed.current = null;
+    };
+    window.addEventListener("pointerup", onEnd, true);
+    window.addEventListener("pointercancel", onEnd, true);
+    return () => {
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+    };
+  }, []);
+  const onButtonClick = () => {
+    const on = pressed.current ?? role; // null: a click without a press (assistive technology)
+    pressed.current = null;
+    if (on !== role) return;
+    if (role === "stop") void store.getState().stop();
+    else submit();
+  };
+  const onButtonKeyDown = (e: KeyboardEvent<HTMLButtonElement>) => {
+    if (e.key !== "Enter" && e.key !== " ") return;
+    if (!e.repeat) pressed.current = role;
+    else if (e.key === "Enter") e.preventDefault(); // held down, it would click again and again
+  };
+  // Send is often disabled once a reply is over, and would lose the focus: the box takes it.
+  useLayoutEffect(() => {
+    const button = buttonRef.current;
+    if (busy || !button || document.activeElement !== button) return;
+    if (!coarsePointer() || button.matches(":focus-visible")) boxRef.current?.focus({ preventScroll: true });
+  }, [busy]);
 
   const submit = () => {
     if (!canSubmit) return;
     // Keep the draft until the store reports the send was accepted (starting flips true).
     const draftText = text;
     const draftFiles = files;
+    const { epoch } = store.getState();
     let cleared = false;
     const unsub = store.subscribe((s, prev) => {
       if (!cleared && s.starting && !prev.starting) {
@@ -107,8 +164,10 @@ export function Composer() {
       .then((sent) => {
         // Accepted, then not sent after all (an upload or the start failed, or Stop): give the
         // draft back unless the user has started a new one meanwhile.
-        if (sent || !cleared || !mounted.current) return;
-        setText((t) => (t === "" ? draftText : t));
+        if (sent || !cleared) return;
+        const back = store.getState().giveBackDraft({ text: draftText, files: draftFiles, epoch, gone: !mounted.current });
+        if (!mounted.current) return;
+        if (!back) setText((t) => (t === "" ? draftText : t));
         setFiles((f) => (f.length === 0 ? draftFiles : f));
       })
       .finally(unsub);
@@ -124,7 +183,7 @@ export function Composer() {
     // Never send while an IME is composing (Enter confirms the composition there).
     if (e.nativeEvent.isComposing || e.keyCode === 229) return;
     e.preventDefault();
-    submit();
+    if (!e.repeat) submit(); // held down since it was pressed on Stop, it must not send
   };
 
   const addFiles = (list: Iterable<File>) => {
@@ -214,15 +273,20 @@ export function Composer() {
           <span className="lq-composer-hint" aria-hidden="true">
             Enter to send · Shift+Enter for a new line
           </span>
-          {busy ? (
-            <button type="button" className="lq-send is-stop" {...part("composer-send", { state: "running" })} aria-label="Stop response" title="Stop" onClick={() => void store.getState().stop()}>
-              <IconStop />
-            </button>
-          ) : (
-            <button type="submit" className="lq-send" {...part("composer-send")} aria-label="Send message" title="Send" disabled={!canSubmit}>
-              <IconSend />
-            </button>
-          )}
+          <button
+            ref={buttonRef}
+            type="button"
+            className={`lq-send${busy ? " is-stop" : ""}`}
+            {...part("composer-send", busy ? { state: "running" } : undefined)}
+            aria-label={busy ? "Stop response" : "Send message"}
+            title={busy ? "Stop" : "Send"}
+            disabled={!busy && !canSubmit}
+            onPointerDown={() => (pressed.current = role)}
+            onKeyDown={onButtonKeyDown}
+            onClick={onButtonClick}
+          >
+            {busy ? <IconStop /> : <IconSend />}
+          </button>
         </div>
       </div>
       {fileError && (

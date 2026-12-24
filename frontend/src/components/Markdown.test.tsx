@@ -67,14 +67,15 @@ describe("Markdown", () => {
   });
 
   it("code blocks highlighted and math rendered (once the lazy libraries load)", async () => {
+    const LOAD = { timeout: 10_000 }; // the libraries can take a while on a busy machine
     const md = "```python\ndef f(x):\n    return x\n```\n\nInline $a^2 + b^2$ and block:\n\n$$\n\\int_0^1 x\\,dx\n$$\n";
     const { container } = render(<Markdown text={md} />);
-    await waitFor(() => expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(2));
-    await waitFor(() => expect(container.querySelector("pre code")?.className).toContain("hljs"));
+    await waitFor(() => expect(container.querySelectorAll(".katex").length).toBeGreaterThanOrEqual(2), LOAD);
+    await waitFor(() => expect(container.querySelector("pre code")?.className).toContain("hljs"), LOAD);
     const code = container.querySelector("pre code");
     expect(code!.querySelector(".hljs-keyword")?.textContent).toBe("def");
     expect(container.querySelector(".lq-math-pending")).toBeNull();
-  });
+  }, 25_000);
 
   it("renders GFM tables and opens links in a new tab safely", () => {
     const { container } = render(<Markdown text={"| a | b |\n|---|---|\n| 1 | 2 |\n\n[x](https://e.com)"} />);

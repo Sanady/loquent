@@ -51,3 +51,25 @@ async def test_sqlite_init_adds_user_prefs_to_existing_db(tmp_path):
         assert await store.get_user_prefs("u1") == {"theme": "dark"}
     finally:
         await store.close()
+
+
+async def test_sqlite_init_adds_mcp_secrets_to_existing_db(tmp_path):
+    path = str(tmp_path / "release1.db")
+    async with aiosqlite.connect(path) as db:
+        await db.executescript(_RELEASE_1)
+        await db.commit()
+    store = SqliteStore(path)
+    await store.init()
+    try:
+        tables = {
+            r[0]
+            for r in await (
+                await store.db.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            ).fetchall()
+        }
+        assert "mcp_secrets" in tables
+        assert (await store.get_user("u1")).username == "alice"
+        await store.set_mcp_secret("app", "s", "tokens", "v")
+        assert await store.get_mcp_secret("app", "s", "tokens") == "v"
+    finally:
+        await store.close()

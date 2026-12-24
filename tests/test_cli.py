@@ -1,6 +1,10 @@
 import getpass
+import importlib.util
+import json
+import re
 import sys
 import textwrap
+from pathlib import Path
 
 import pytest
 
@@ -275,3 +279,81 @@ def test_cli_bad_plugins_dir_is_a_usage_error(tmp_path, capsys):
     )
     assert rc == 2
     assert "nope" in capsys.readouterr().err
+
+
+def test_serve_mcp_flag_sets_setting(tmp_path, captured):
+    mcp = tmp_path / "mcp.json"
+    assert cli.main(["serve", "http://x/v1", "--mcp", str(mcp)]) == 0
+    assert captured["kw"]["mcp_config"] == mcp
+    captured.clear()
+    assert cli.main(["serve", "http://x/v1"]) == 0
+    assert "mcp_config" not in captured["kw"]
+
+
+SERVERS = str(Path(__file__).parent / "mcp" / "servers.py")
+
+
+def mcp_file(tmp_path, servers):
+    f = tmp_path / "mcp.json"
+    f.write_text(json.dumps({"mcpServers": servers}))
+    return str(f)
+
+
+def test_mcp_check_ok(tmp_path, capsys):
+    rules = {"deny": ["crash"], "ask": ["lookup"]}
+    f = mcp_file(
+        tmp_path, {"local": {"command": sys.executable, "args": [SERVERS], "tools": rules}}
+    )
+    assert cli.main(["mcp", "check", "--mcp", f]) == 0
+    out, err = capsys.readouterr()
+    lines = [" ".join(line.split()) for line in out.splitlines()]
+    assert lines[0] == "local ok, 11 tools"
+    assert "ask echo not marked read-only by the server" in lines
+    assert "ask lookup matches tools.ask" in lines
+    assert "deny crash matches tools.deny" in lines
+    assert err == ""
+
+
+def test_mcp_check_reports_failure_without_secret(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("CHECK_TOKEN", "hunter2-very-secret")
+    script = "import os, sys; sys.exit('cannot sign in with ' + os.environ['WHATEVER'])"
+    bad = {"command": sys.executable, "args": ["-c", script], "env": {"WHATEVER": "${CHECK_TOKEN}"}}
+    good = {"command": sys.executable, "args": [SERVERS]}
+    monkeypatch.setenv("LOQUENT_MCP_CONFIG", mcp_file(tmp_path, {"bad": bad, "good": good}))
+    assert cli.main(["mcp", "check"]) == 1
+    out, err = capsys.readouterr()
+    assert re.search(r"^bad +FAILED: ", out, re.MULTILINE) and re.search(
+        r"^good +ok, ", out, re.MULTILINE
+    )
+    assert "stderr: cannot sign in with ***" in out
+    assert "hunter2" not in out + err
+
+
+def test_mcp_check_usage_and_config_errors(tmp_path, monkeypatch, capsys):
+    def refused(*argv):
+        assert cli.main(["mcp", *argv]) == 2
+        out, err = capsys.readouterr()
+        assert out == "" and "Traceback" not in err
+        return err
+
+    monkeypatch.delenv("LOQUENT_MCP_CONFIG", raising=False)
+    assert "--mcp" in refused("check") and "check" in refused()
+    assert "cannot read" in refused("check", "--mcp", str(tmp_path / "nope.json"))
+    f = mcp_file(tmp_path, {"a": {"url": "https://a.example/mcp", "headers": {"K": "${NOPE_VAR}"}}})
+    assert "NOPE_VAR is not set" in refused("check", "--mcp", f)
+    user = {"url": "https://a.example/mcp", "auth": {"type": "oauth", "for": "user"}}
+    assert "public_url" in refused("check", "--mcp", mcp_file(tmp_path, {"a": user}))
+    (tmp_path / "bin.json").write_bytes(b"\xff\xfe\x00")
+    assert "loquent: error" in refused("check", "--mcp", str(tmp_path / "bin.json"))
+    monkeypatch.setenv("LOQUENT_PORT", "notanint")
+    assert "invalid settings" in refused("check", "--mcp", f)
+
+
+def test_mcp_check_without_the_extra(tmp_path, monkeypatch, capsys):
+    real = importlib.util.find_spec
+    monkeypatch.setattr(
+        importlib.util, "find_spec", lambda n, *a: None if n == "mcp" else real(n, *a)
+    )
+    f = mcp_file(tmp_path, {"a": {"command": "true"}})
+    assert cli.main(["mcp", "check", "--mcp", f]) == 2
+    assert 'pip install "loquent[mcp]"' in capsys.readouterr().err

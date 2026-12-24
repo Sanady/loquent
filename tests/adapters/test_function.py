@@ -1,3 +1,6 @@
+import runpy
+import sys
+
 import pytest
 from ag_ui.core import RunAgentInput, StepStartedEvent, Tool
 
@@ -207,3 +210,31 @@ async def test_a_plugin_widget_the_app_does_not_declare_fails_the_run():
 
     with pytest.raises(ValueError, match="'order_card' is not a widget tool of this app"):
         await collect(FunctionAdapter(fn))
+
+
+# Names imported only under TYPE_CHECKING, and no ``from __future__ import annotations``: fine
+# on Python 3.14, where nothing evaluates an annotation until somebody asks for it.
+LAZY_AGENTS = """
+def one(messages: list[Message]) -> Reply:
+    return "one"
+
+async def two(messages: list[Message], ctx: loquent.RunContext) -> Reply:
+    return "two"
+
+class Agent:
+    async def __call__(self, messages: list[Message]) -> Reply:
+        yield "three"
+
+three = Agent()
+"""
+
+
+@pytest.mark.skipif(
+    sys.version_info < (3, 14), reason="annotations are evaluated lazily from Python 3.14 on"
+)
+@pytest.mark.parametrize("name", ["one", "two", "three"])
+async def test_hints_that_only_exist_for_type_checkers(name, tmp_path):
+    path = tmp_path / "lazy_agents.py"
+    path.write_text(LAZY_AGENTS)
+    ev = await collect(FunctionAdapter(runpy.run_path(str(path))[name]))
+    assert ev[1].delta == name

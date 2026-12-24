@@ -116,9 +116,31 @@ export const IconPalette = () => (
     <circle cx="14.5" cy="7.2" r="1.1" fill="currentColor" stroke="none" />
   </Svg>
 );
+/** Connections: a plug. */
+export const IconPlug = () => (
+  <Svg>
+    <path d="M9 3v5M15 3v5M6 8h12v3a6 6 0 0 1-12 0V8zM12 17v4" />
+  </Svg>
+);
+export const IconWarning = () => (
+  <Svg size={14}>
+    <path d="M12 4l9 16H3l9-16zM12 10v4.5M12 17.2v.01" />
+  </Svg>
+);
+export const IconCircle = () => (
+  <Svg size={14}>
+    <circle cx="12" cy="12" r="7" />
+  </Svg>
+);
 /** Safe mode: a shield. */
 export const IconShield = () => (
   <Svg size={16}>
     <path d="M12 3l7 3v5.5c0 4.3-3 8-7 9.5-4-1.5-7-5.2-7-9.5V6l7-3z" />
+  </Svg>
+);
+export const IconQuestion = () => (
+  <Svg size={16}>
+    <circle cx="12" cy="12" r="9" />
+    <path d="M9.4 9.3a2.7 2.7 0 0 1 5.2.9c0 1.8-2.6 2.2-2.6 3.8M12 17v.01" />
   </Svg>
 );

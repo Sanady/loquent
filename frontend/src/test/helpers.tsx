@@ -22,6 +22,7 @@ export const defaultConfig = (over: Partial<AppConfig> = {}): AppConfig => ({
   plugins: [],
   plugin_css: [],
   plugin_widgets: [],
+  mcp_connections: false,
   ...over,
 });
 
@@ -47,6 +48,9 @@ export function fakeApi(config: AppConfig = defaultConfig(), over: Partial<Recor
     upload: vi.fn(),
     fileUrl: vi.fn(async (id: string) => ({ url: `https://files.test/${id}?sig=1` })),
     startRun: vi.fn(),
+    mcpConnections: vi.fn(async () => []),
+    mcpConnect: vi.fn(),
+    mcpDisconnect: vi.fn(async () => undefined),
     getPrefs: vi.fn(async () => owned({})),
     putPrefs: vi.fn(async (p: Prefs) => owned(p)),
     deletePrefs: vi.fn(async () => owned({})),

@@ -6,7 +6,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from functools import partial
-from typing import Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
 from ag_ui.core import (
     BaseEvent,
@@ -22,12 +22,17 @@ from starlette.responses import JSONResponse, StreamingResponse
 from starlette.routing import Route
 
 from loquent.context import FileRef, PublicUser, RunContext
+from loquent.mcp.ctx import MCPContext
+from loquent.mcp.paused import load_thread, used_mcp
 from loquent.protocol import encode_sse, event_to_dict, events_to_messages, new_id
 from loquent.runner import GENERIC_ERROR, STALE_AFTER_S, effective_status, start_run
 from loquent.store.models import Run, RunInProgress, Thread, User
 from loquent.ui import InvalidAnswer
 
 from .deps import ApiError, Deps, invalid_input, json_body, not_found, public_user
+
+if TYPE_CHECKING:
+    from loquent.mcp.loop import MCPLoop
 
 log = logging.getLogger("loquent.server")
 
@@ -97,8 +102,9 @@ async def pending_widget_call(
 
     The call must be a widget tool's TOOL_CALL_START (a built-in ``loquent_*`` widget or a
     plugin's widget tool, see ``WidgetRegistry.is_widget``) in the thread's last non-superseded run,
-    that run must have ended with RUN_FINISHED listing it in ``pendingToolCallIds``, and no
-    TOOL_CALL_RESULT for it may exist yet. Anything else is ``invalid_answer``.
+    or in an earlier one if several answers were pending and came one by one. The last run must
+    have ended with RUN_FINISHED listing it in ``pendingToolCallIds``, and no TOOL_CALL_RESULT
+    for it may exist yet. Anything else is ``invalid_answer``.
     """
     store = deps.store
     runs = [r for r in await store.list_runs(thread_id) if not r.superseded and r.id != ignore_run]
@@ -111,6 +117,11 @@ async def pending_widget_call(
     pending = outcome.get("pendingToolCallIds") if isinstance(outcome, dict) else None
     if not isinstance(pending, list) or tool_call_id not in pending:
         raise invalid_answer()
+    for run in reversed(runs[:-1]):
+        if any(e.get("toolCallId") == tool_call_id and e.get("type") == "TOOL_CALL_START"
+               for e in events):  # fmt: skip
+            break
+        events = [e.event for e in await store.list_events(run.id)]
     name: str | None = None
     parts: list[str] = []
     for e in events:
@@ -164,7 +175,22 @@ def routes(deps: Deps) -> list[Route]:
     settings = deps.settings
     allowed_headers = {h.lower() for h in settings.forward_headers} - _NEVER_FORWARD
     registry = deps.plugins.registry
-    widget_tools = registry.tools() if adapter.supports_widgets and settings.widgets else []
+    # An agent that can't be given tools calls them itself, with ``ctx.mcp``.
+    calls_tools = not getattr(adapter, "receives_tools", True)
+    widgets_on = adapter.supports_widgets and settings.widgets
+    widget_tools = registry.tools() if widgets_on else []
+
+    def mcp_loop(user: PublicUser, thread_id: str) -> MCPLoop | None:
+        """The run's MCP tools, when servers are configured."""
+        if deps.mcp is None:
+            return None
+        from loquent.mcp.loop import MCPLoop  # imports the SDK, so never without servers
+
+        return MCPLoop(
+            deps.mcp, settings, deps.tool_limiter, registry=registry, user=user,
+            answers_unknown=getattr(adapter, "answers_unknown_calls", False),
+            thread_id=thread_id, widgets_on=widgets_on,
+        )  # fmt: skip
 
     def forwarded_props(request: Request, user: User, page_query: dict[str, str]) -> dict:
         headers = {
@@ -208,6 +234,16 @@ def routes(deps: Deps) -> list[Route]:
                 )
             )  # fmt: skip
         return public, refs
+
+    async def sent_files(user: User, ids: list[str]) -> list[FileRef]:
+        """The files of an earlier message, for an agent that runs again for it."""
+        refs = []
+        for file_id in ids:
+            try:
+                refs += (await resolve_attachments(user, [file_id]))[1]
+            except ApiError:  # gone by now
+                continue
+        return refs
 
     async def start(request: Request) -> StreamingResponse:
         user = await deps.user(request)
@@ -276,22 +312,46 @@ def routes(deps: Deps) -> list[Route]:
         try:
             if supersede is not None:
                 await store.mark_superseded(supersede.id)
-            history = await store.thread_events(thread.id)
-            messages = events_to_messages(history + [event_to_dict(e) for e in input_events])
             fp = forwarded_props(request, user, body.page_query)
+            who = PublicUser(id=user.id, username=user.username)
+            tools = list(widget_tools)
+            loop = mcp_loop(who, thread.id)
+            inputs = [event_to_dict(e) for e in input_events]
+            thread_log = None
+            history = await store.thread_events(thread.id) if loop is None else []
+            # Also without a loop when MCP servers were configured earlier: calls that waited
+            # for the user are then settled, or dropped, by the same rules.
+            if loop is not None or used_mcp(history):
+                thread_log = await load_thread(store, thread.id, current_run=run.id, inputs=inputs)
+            mcp_context = None
+            if loop is not None and calls_tools:
+                assert thread_log is not None
+                mcp_context, loop = MCPContext(loop, thread_log), None
+                messages = thread_log.rerun_messages()
+                if not isinstance(inp, MessageInput):
+                    files = await sent_files(user, thread_log.attachments())
+            elif thread_log is None:
+                messages = events_to_messages(history + inputs)
+            else:
+                messages = thread_log.messages()
+                # A run that only records one of several answers needs no tools.
+                waiting = thread_log.batch is not None and thread_log.batch.waiting
+                if loop is not None and not waiting:
+                    tools += await loop.offer(loop.identity, widgets_on=widgets_on)
             agent_input = RunAgentInput(
                 thread_id=thread.id, run_id=run.id, state={}, messages=messages,
-                tools=list(widget_tools), context=[],
+                tools=tools, context=[],
                 forwarded_props=fp,
             )  # fmt: skip
             ctx = RunContext(
                 thread_id=thread.id, run_id=run.id,
-                user=PublicUser(id=user.id, username=user.username), messages=messages,
+                user=who, messages=messages,
                 forwarded_props=fp, files=files, widget_registry=registry,
+                mcp=mcp_context,
             )  # fmt: skip
             handle = start_run(
                 store=store, adapter=adapter, run=run, input=agent_input, ctx=ctx,
-                input_events=input_events,
+                input_events=input_events, mcp=loop, thread=thread_log,
             )  # fmt: skip
         except BaseException:
             log.exception("could not start run %s", run.id)

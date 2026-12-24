@@ -4,15 +4,23 @@ from __future__ import annotations
 
 import json
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any
+from urllib.parse import urlsplit
 
 from ag_ui.core import Tool
 
 CONFIRM_TOOL = "loquent_confirm"
 SELECT_TOOL = "loquent_select"
 FORM_TOOL = "loquent_form"
+# Loquent's own cards for MCP tools. The runner opens them; only ``loquent_connect`` is ever
+# offered to a model, and only by ``loquent.mcp.loop`` when there is something to connect.
+APPROVE_TOOL = "loquent_approve"
+CONNECT_TOOL = "loquent_connect"
+ELICIT_TOOL = "loquent_elicit"
 
 MAX_OPTIONS = 20
 _FIELD_TYPES = {"string", "number", "integer", "boolean"}
@@ -185,8 +193,9 @@ class WidgetRequest:
         return json.dumps(self.widget.args(), separators=(",", ":"))
 
 
-def ask(widget: Widget) -> WidgetRequest:
-    return WidgetRequest(widget)
+def ask(widget: Widget | WidgetRequest) -> WidgetRequest:
+    """Yield the result to ask the user. A ready-made request (``ctx.mcp``) stays as it is."""
+    return widget if isinstance(widget, WidgetRequest) else WidgetRequest(widget)
 
 
 _KEY = {"type": "string"}
@@ -297,6 +306,60 @@ def _check_field(name: str, spec: Any, value: Any) -> None:
         raise InvalidAnswer(f"field {name!r} must be of type {t}")
 
 
+# As browsers check <input type="email">.
+_EMAIL = re.compile(
+    r"[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@"
+    r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+    r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*"
+)
+_URI = re.compile(
+    r"[A-Za-z][A-Za-z0-9+.-]*:(?:[A-Za-z0-9._~:/?#\[\]@!$&'()*+,;=-]|%[0-9A-Fa-f]{2})+"
+)
+_DATE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+_TIME = re.compile(r"T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]+)?(?:Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def _parses(parse: Callable[[str], Any], value: str) -> bool:
+    try:
+        parse(value)
+    except ValueError:
+        return False
+    return True
+
+
+def _is_date(value: str) -> bool:
+    return bool(_DATE.fullmatch(value)) and _parses(date.fromisoformat, value)
+
+
+def _is_date_time(value: str) -> bool:
+    """RFC 3339, so with seconds and an offset."""
+    value = value.upper()
+    return bool(_DATE.fullmatch(value[:10]) and _TIME.fullmatch(value[10:])) and _parses(
+        datetime.fromisoformat, value
+    )
+
+
+# The string formats of MCP forms. Others are never put on a card.
+FORMATS: dict[str, Callable[[str], bool]] = {
+    "email": lambda v: len(v) <= 254 and bool(_EMAIL.fullmatch(v)),
+    "uri": lambda v: bool(_URI.fullmatch(v)) and _parses(urlsplit, v),
+    "date": _is_date,
+    "date-time": _is_date_time,
+}
+
+
+def _check_limits(name: str, spec: dict, value: Any) -> None:
+    """The size limits and formats an MCP server's form may have besides the types."""
+    size = len(value) if isinstance(value, str) else value
+    low, high = ("minLength", "maxLength") if isinstance(value, str) else ("minimum", "maximum")
+    if low in spec and size < spec[low]:
+        raise InvalidAnswer(f"field {name!r} is below its {low}")
+    if high in spec and size > spec[high]:
+        raise InvalidAnswer(f"field {name!r} is above its {high}")
+    if "format" in spec and not FORMATS[spec["format"]](value):
+        raise InvalidAnswer(f"field {name!r} is not a valid {spec['format']}")
+
+
 def _validate_confirm(args: dict, answer: dict) -> None:
     if not isinstance(answer.get("confirmed"), bool):
         raise InvalidAnswer("confirm answer needs boolean 'confirmed'")
@@ -349,6 +412,29 @@ def _validate_form(args: dict, answer: dict) -> None:
     check_form_values(args.get("schema"), answer)
 
 
+def _validate_flag(field: str) -> Callable[[dict, Any], None]:
+    def validate(args: dict, answer: dict) -> None:
+        if not isinstance(answer.get(field), bool):
+            raise InvalidAnswer(f"answer needs boolean {field!r}")
+
+    return validate
+
+
+def _validate_elicit(args: dict, answer: dict) -> None:
+    mode, action = args.get("mode"), answer.get("action")
+    if mode not in ("form", "url", "confirm"):
+        raise InvalidAnswer("the question is malformed")
+    allowed = ("accept", "cancel") if mode == "url" else ("accept", "decline", "cancel")
+    if action not in allowed:
+        raise InvalidAnswer(f"answer needs 'action': one of {allowed}")
+    if mode == "form" and action == "accept":
+        check_form_values(args.get("schema"), answer)
+        for name, value in answer["values"].items():
+            _check_limits(name, args["schema"]["properties"][name], value)
+    elif "values" in answer:
+        raise InvalidAnswer("'values' only go with an accepted form")
+
+
 Validator = Callable[[dict, Any], None]
 
 
@@ -357,18 +443,21 @@ class WidgetRegistry:
 
     ``REGISTRY`` holds the built-ins and is frozen; each app works on its own ``copy()``
     with its plugin tools added, so apps in one process never share plugin tools.
+
+    Tools registered with ``offered=False`` are internal: their answers are validated like any
+    widget's, but ``tools()`` leaves them out and an agent calling one opens nothing.
     """
 
     def __init__(self) -> None:
-        self._entries: dict[str, tuple[Tool, Validator]] = {}
+        self._entries: dict[str, tuple[Tool, Validator, bool]] = {}
         self._frozen = False
 
-    def register(self, tool: Tool, validator: Validator) -> None:
+    def register(self, tool: Tool, validator: Validator, *, offered: bool = True) -> None:
         if self._frozen:
             raise RuntimeError("this widget registry is frozen; register on a copy()")
         if self.conflicts(tool.name):
             raise ValueError(f"widget tool name collision: {tool.name}")
-        self._entries[tool.name] = (tool, validator)
+        self._entries[tool.name] = (tool, validator, offered)
 
     def conflicts(self, name: str) -> bool:
         """Whether ``name`` matches a registered tool, ignoring case."""
@@ -388,8 +477,13 @@ class WidgetRegistry:
     def is_widget(self, name: Any) -> bool:
         return isinstance(name, str) and name in self._entries
 
+    def is_internal(self, name: Any) -> bool:
+        """Whether ``name`` is a widget tool that only Loquent itself may open."""
+        return self.is_widget(name) and not self._entries[name][2]
+
     def tools(self) -> list[Tool]:
-        return [tool for tool, _ in self._entries.values()]
+        """The widget tools to offer to every agent."""
+        return [tool for tool, _, offered in self._entries.values() if offered]
 
     def validate(self, name: str, args: Any, answer: Any) -> None:
         """Raise InvalidAnswer (and only InvalidAnswer) unless `answer` is valid for the call."""
@@ -412,6 +506,21 @@ REGISTRY = WidgetRegistry()
 REGISTRY.register(_CONFIRM, _validate_confirm)
 REGISTRY.register(_SELECT, _validate_select)
 REGISTRY.register(_FORM, _validate_form)
+REGISTRY.register(
+    Tool(name=APPROVE_TOOL, description="Approve an MCP tool call.", parameters={}),
+    _validate_flag("approved"),
+    offered=False,
+)
+REGISTRY.register(
+    Tool(name=CONNECT_TOOL, description="Connect an account.", parameters={}),
+    _validate_flag("connected"),
+    offered=False,
+)
+REGISTRY.register(
+    Tool(name=ELICIT_TOOL, description="Answer an MCP server's question.", parameters={}),
+    _validate_elicit,
+    offered=False,
+)
 REGISTRY.freeze()
 
 # Kept for compatibility: the built-in tools, as before.

@@ -2,7 +2,7 @@
 
 import asyncio
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
@@ -114,6 +114,28 @@ async def test_finish_run_is_idempotent_on_terminal(store: Store):
     got = await store.get_run(run.id)
     assert got.status == "failed" and got.error == "boom" and got.finished_at is not None
     assert await store.get_run("nope") is None
+
+
+async def test_finish_run_only_if_the_heartbeat_has_not_moved(store: Store, monkeypatch):
+    # Microseconds that Mongo can't store: what counts is the value the store handed out.
+    clock = [datetime(2026, 1, 1, 0, 0, 0, 123456, tzinfo=UTC)]
+    module = sys.modules[type(store).__module__]
+    truncate = getattr(module, "_ms", lambda dt: dt)
+    monkeypatch.setattr(module, "_now", lambda: truncate(clock[0]))
+    t = await _thread(store)
+    run = await store.create_run(t.id)
+    read = (await store.get_run(run.id)).heartbeat_at
+    clock[0] += timedelta(seconds=40)
+    await store.heartbeat(run.id)  # it woke up after ``read``
+    await store.finish_run(run.id, "interrupted", heartbeat_at=read)
+    got = await store.get_run(run.id)
+    assert got.status == "running" and got.finished_at is None
+    with pytest.raises(RunInProgress):
+        await store.create_run(t.id)
+
+    await store.finish_run(run.id, "interrupted", heartbeat_at=got.heartbeat_at)
+    assert (await store.get_run(run.id)).status == "interrupted"
+    await store.create_run(t.id)  # the thread is free again
 
 
 async def test_heartbeat_advances(store: Store):
@@ -254,3 +276,77 @@ async def test_user_prefs_isolated_between_users(store: Store):
     await store.set_user_prefs("u2", {"theme": "light"})
     assert await store.get_user_prefs("u1") == {"theme": "dark"}
     assert await store.get_user_prefs("u2") == {"theme": "light"}
+
+
+# mcp secrets
+async def test_mcp_secret_roundtrip(store: Store):
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") is None
+    await store.set_mcp_secret("user:1", "gh", "tokens", "blob1")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") == "blob1"
+    await store.set_mcp_secret("user:1", "gh", "tokens", "blob2")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") == "blob2"
+    await store.delete_mcp_secret("user:1", "gh", "tokens")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") is None
+    await store.delete_mcp_secret("user:1", "gh", "tokens")  # idempotent
+
+
+async def test_mcp_secret_expired_is_none(store: Store):
+    past = datetime(2020, 1, 1, tzinfo=UTC)
+    future = datetime(2999, 1, 1, tzinfo=UTC)
+    await store.set_mcp_secret("app", "s", "k", "old", expires_at=past)
+    await store.set_mcp_secret("app", "t", "k", "new", expires_at=future)
+    await store.set_mcp_secret("app", "u", "k", "forever")
+    assert await store.get_mcp_secret("app", "s", "k") is None
+    assert await store.get_mcp_secret("app", "t", "k") == "new"
+    assert await store.get_mcp_secret("app", "u", "k") == "forever"
+    assert await store.pop_mcp_secret("app", "s", "k") is None
+    assert await store.list_mcp_secret_servers("app", "k") == ["t", "u"]
+
+
+async def test_mcp_secret_isolated_by_owner(store: Store):
+    await store.set_mcp_secret("user:1", "gh", "tokens", "a")
+    await store.set_mcp_secret("user:2", "gh", "tokens", "b")
+    await store.set_mcp_secret("app", "gh", "tokens", "c")
+    assert await store.get_mcp_secret("user:1", "gh", "tokens") == "a"
+    assert await store.get_mcp_secret("user:2", "gh", "tokens") == "b"
+    assert await store.get_mcp_secret("app", "gh", "tokens") == "c"
+    await store.delete_mcp_secret("user:1", "gh", "tokens")
+    assert await store.get_mcp_secret("user:2", "gh", "tokens") == "b"
+
+
+async def test_mcp_secret_fields_cannot_collide(store: Store):
+    await store.set_mcp_secret("as:https://a|b", "c", "client", "1")
+    await store.set_mcp_secret("as:https://a", "b|c", "client", "2")
+    assert await store.get_mcp_secret("as:https://a|b", "c", "client") == "1"
+    assert await store.get_mcp_secret("as:https://a", "b|c", "client") == "2"
+
+
+async def test_list_mcp_secret_servers(store: Store):
+    await store.set_mcp_secret("user:1", "b", "tokens", "x")
+    await store.set_mcp_secret("user:1", "a", "tokens", "x")
+    await store.set_mcp_secret("user:1", "c", "client", "x")
+    await store.set_mcp_secret("user:2", "z", "tokens", "x")
+    assert await store.list_mcp_secret_servers("user:1", "tokens") == ["a", "b"]
+    assert await store.list_mcp_secret_servers("user:1", "client") == ["c"]
+    assert await store.list_mcp_secret_servers("nobody", "tokens") == []
+
+
+async def test_pop_mcp_secret_is_single_use_under_concurrency(store: Store):
+    await store.set_mcp_secret("state", "", "state:x", "v")
+    got = await asyncio.gather(*[store.pop_mcp_secret("state", "", "state:x") for _ in range(20)])
+    assert got.count("v") == 1 and got.count(None) == 19
+    assert await store.get_mcp_secret("state", "", "state:x") is None
+
+
+async def test_mcp_secret_naive_expires_at_rejected(store: Store):
+    with pytest.raises(ValueError):
+        await store.set_mcp_secret("a", "b", "c", "v", expires_at=datetime(2999, 1, 1))
+
+
+async def test_pop_mcp_secret_single_use_without_returning(store: Store, monkeypatch):
+    import loquent.store.sqlite as sq
+
+    monkeypatch.setattr(sq, "_HAS_RETURNING", lambda: False)
+    await store.set_mcp_secret("state", "", "state:y", "v")
+    got = await asyncio.gather(*[store.pop_mcp_secret("state", "", "state:y") for _ in range(20)])
+    assert got.count("v") == 1 and got.count(None) == 19

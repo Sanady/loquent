@@ -7,10 +7,17 @@ from loquent import (  # noqa: F401 - the import itself is under test
     Adapter,
     AgentError,
     App,
+    ApprovalRequired,
     FileRef,
+    HeaderAuth,
+    MCPServer,
+    NotConnected,
+    OAuthApp,
+    OAuthUser,
     PublicUser,
     RunContext,
     Settings,
+    ToolDeclined,
     WidgetAnswer,
     serve,
     ui,
@@ -18,7 +25,8 @@ from loquent import (  # noqa: F401 - the import itself is under test
 
 EXPORTS = [
     "App", "serve", "Settings", "ui", "RunContext", "WidgetAnswer", "FileRef", "Adapter",
-    "AgentError", "PublicUser",
+    "AgentError", "PublicUser", "ApprovalRequired", "HeaderAuth", "MCPServer", "NotConnected",
+    "OAuthApp", "OAuthUser", "ToolDeclined",
 ]  # fmt: skip
 
 

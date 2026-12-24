@@ -26,6 +26,9 @@ const fixture: Item[] = [
   widget("w1", "confirm", { message: "Sure?" }),
   widget("w2", "select", { message: "Pick", options: [{ value: "a", label: "A" }] }),
   widget("w3", "form", { message: "Fill", schema: { type: "object", properties: { n: { type: "string" } } } }),
+  widget("w4", "approve", { server: "web", tool: "do", args_text: "{}" }),
+  widget("w5", "connect", { server: "gh", title: "gh" }),
+  widget("w6", "elicit", { server: "web", tool: "do", mode: "confirm", message: "Sure?" }),
   { kind: "error", message: "boom" } as unknown as Item,
 ];
 
@@ -84,8 +87,15 @@ describe("named parts", () => {
     add(partsIn(document.body));
     withPanel.unmount();
 
+    // The connections panel, where the app has servers that take the user's own account.
+    const withConnections = await mount(defaultConfig({ mcp_connections: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    await screen.findByRole("dialog", { name: "Connections" });
+    add(partsIn(document.body));
+    withConnections.unmount();
+
     expect([...seen].sort()).toEqual([...PARTS].sort());
-  });
+  }, 30_000); // renders the whole app many times
 
   it("exposes state attributes", async () => {
     const { store } = await mount();

@@ -53,6 +53,8 @@ def routes(deps: Deps) -> list[Route]:
                 "plugin_widgets": sorted(
                     t.name for t in deps.plugins.registry.tools() if not REGISTRY.is_widget(t.name)
                 ),
+                # Whether any MCP server has per-user accounts to connect.
+                "mcp_connections": deps.mcp is not None and deps.mcp.oauth is not None,
             }
         )
 

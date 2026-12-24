@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import time
 from datetime import UTC, datetime, timedelta
 
@@ -77,6 +78,9 @@ class MongoStore:
         await self._db.threads.create_index("active_run_id")  # heartbeat/finish look runs up
         await self._db.runs.create_index([("thread_id", 1), ("created_at", 1)])
         await self._db.events.create_index([("run_id", 1), ("seq", 1)], unique=True)
+        # TTL acts only on date values; rows without expires_at never expire.
+        await self._db.mcp_secrets.create_index("expires_at", expireAfterSeconds=0)
+        await self._db.mcp_secrets.create_index([("owner", 1), ("kind", 1)])
 
     async def close(self) -> None:
         if self._client is not None:
@@ -119,6 +123,45 @@ class MongoStore:
         await self._db.user_prefs.replace_one(
             {"_id": user_id}, {"_id": user_id, "prefs": prefs, "updated_at": _now()}, upsert=True
         )
+
+    # mcp secrets
+    @staticmethod
+    def _sid(owner: str, server: str, kind: str) -> str:
+        # JSON, not a joined string: an owner may hold any character (``as:{issuer}``).
+        return json.dumps([owner, server, kind])
+
+    @staticmethod
+    def _live(d: dict | None) -> bool:
+        if not d:
+            return False
+        exp = _utc(d.get("expires_at"))
+        return exp is None or exp > _now()
+
+    async def get_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
+        d = await self._db.mcp_secrets.find_one({"_id": self._sid(owner, server, kind)})
+        return d["value"] if self._live(d) else None
+
+    async def set_mcp_secret(
+        self, owner: str, server: str, kind: str, value: str, *, expires_at: datetime | None = None
+    ) -> None:
+        doc = {"_id": self._sid(owner, server, kind), "owner": owner, "server": server,
+               "kind": kind, "value": value, "updated_at": _now()}  # fmt: skip
+        if expires_at is not None and expires_at.tzinfo is None:
+            raise ValueError("expires_at must be timezone-aware")
+        if expires_at is not None:  # absent (not None) so the TTL index ignores the row
+            doc["expires_at"] = _ms(expires_at)
+        await self._db.mcp_secrets.replace_one({"_id": doc["_id"]}, doc, upsert=True)
+
+    async def delete_mcp_secret(self, owner: str, server: str, kind: str) -> None:
+        await self._db.mcp_secrets.delete_one({"_id": self._sid(owner, server, kind)})
+
+    async def pop_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
+        d = await self._db.mcp_secrets.find_one_and_delete({"_id": self._sid(owner, server, kind)})
+        return d["value"] if self._live(d) else None
+
+    async def list_mcp_secret_servers(self, owner: str, kind: str) -> list[str]:
+        cur = self._db.mcp_secrets.find({"owner": owner, "kind": kind}).sort("server", 1)
+        return [d["server"] async for d in cur if self._live(d)]
 
     # threads
     async def create_thread(self, owner_id: str, title: str) -> Thread:
@@ -198,9 +241,19 @@ class MongoStore:
             {"active_run_id": run_id}, {"$set": {"active_heartbeat_at": now}}
         )
 
-    async def finish_run(self, run_id: str, status: RunStatus, error: str | None = None) -> None:
+    async def finish_run(
+        self,
+        run_id: str,
+        status: RunStatus,
+        error: str | None = None,
+        *,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        only: dict = {"_id": run_id, "status": "running"}
+        if heartbeat_at is not None:
+            only["heartbeat_at"] = _ms(heartbeat_at)
         res = await self._db.runs.update_one(
-            {"_id": run_id, "status": "running"},
+            only,
             {"$set": {"status": status, "error": error, "finished_at": _now()}},
         )
         if res.modified_count:

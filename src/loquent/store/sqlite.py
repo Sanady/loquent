@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from datetime import UTC, datetime, timedelta
 
 import aiosqlite
@@ -36,7 +37,14 @@ CREATE TABLE IF NOT EXISTS files (
     content_type TEXT NOT NULL, size INTEGER NOT NULL, created_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS user_prefs (
     user_id TEXT PRIMARY KEY, json TEXT NOT NULL, updated_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS mcp_secrets (
+    owner TEXT NOT NULL, server TEXT NOT NULL, kind TEXT NOT NULL, value TEXT NOT NULL,
+    expires_at TEXT, updated_at TEXT NOT NULL, PRIMARY KEY (owner, server, kind));
 """
+
+
+def _HAS_RETURNING() -> bool:
+    return sqlite3.sqlite_version_info >= (3, 35)
 
 
 def _now() -> datetime:
@@ -98,6 +106,7 @@ class SqliteStore:
         ]
         if "ord" not in cols:
             await self._db.execute("ALTER TABLE threads ADD COLUMN ord INTEGER NOT NULL DEFAULT 0")
+        await self._purge_mcp_secrets()
 
     async def close(self) -> None:
         if self._db is not None:
@@ -156,6 +165,74 @@ class SqliteStore:
             (user_id, json.dumps(prefs), _iso(_now())),
         )
 
+    # mcp secrets
+    @staticmethod
+    def _live(expires_at: str | None) -> bool:
+        return expires_at is None or _dt(expires_at) > _now()
+
+    async def get_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
+        r = await self._one(
+            "SELECT value, expires_at FROM mcp_secrets WHERE owner=? AND server=? AND kind=?",
+            (owner, server, kind),
+        )
+        return r["value"] if r and self._live(r["expires_at"]) else None
+
+    async def set_mcp_secret(
+        self, owner: str, server: str, kind: str, value: str, *, expires_at: datetime | None = None
+    ) -> None:
+        if expires_at is not None and expires_at.tzinfo is None:
+            raise ValueError("expires_at must be timezone-aware")
+        if expires_at is not None:
+            await self._purge_mcp_secrets()
+        await self._write(
+            "INSERT INTO mcp_secrets (owner, server, kind, value, expires_at, updated_at) "
+            "VALUES (?,?,?,?,?,?) ON CONFLICT(owner, server, kind) DO UPDATE SET "
+            "value=excluded.value, expires_at=excluded.expires_at, "
+            "updated_at=excluded.updated_at",
+            (owner, server, kind, value, _iso(expires_at) if expires_at else None,
+             _iso(_now())),
+        )  # fmt: skip
+
+    async def _purge_mcp_secrets(self) -> None:
+        await self._write(
+            "DELETE FROM mcp_secrets WHERE expires_at IS NOT NULL AND expires_at < ?",
+            (_iso(_now()),),
+        )
+
+    async def delete_mcp_secret(self, owner: str, server: str, kind: str) -> None:
+        await self._write(
+            "DELETE FROM mcp_secrets WHERE owner=? AND server=? AND kind=?",
+            (owner, server, kind),
+        )
+
+    async def pop_mcp_secret(self, owner: str, server: str, kind: str) -> str | None:
+        """Atomically delete and return a live value; at most one caller ever gets it."""
+        args = (owner, server, kind)
+        where = "WHERE owner=? AND server=? AND kind=?"
+        async with self._lock:
+            if _HAS_RETURNING():
+                async with self.db.execute(
+                    f"DELETE FROM mcp_secrets {where} RETURNING value, expires_at", args
+                ) as cur:
+                    r = await cur.fetchone()
+            else:  # SQLite < 3.35 has no RETURNING
+                await self.db.execute("BEGIN IMMEDIATE")
+                try:
+                    r = await self._one(f"SELECT value, expires_at FROM mcp_secrets {where}", args)
+                    await self.db.execute(f"DELETE FROM mcp_secrets {where}", args)
+                    await self.db.execute("COMMIT")
+                except BaseException:
+                    await self.db.execute("ROLLBACK")
+                    raise
+        return r["value"] if r and self._live(r["expires_at"]) else None
+
+    async def list_mcp_secret_servers(self, owner: str, kind: str) -> list[str]:
+        rows = await self._all(
+            "SELECT server, expires_at FROM mcp_secrets WHERE owner=? AND kind=? ORDER BY server",
+            (owner, kind),
+        )
+        return [r["server"] for r in rows if self._live(r["expires_at"])]
+
     # threads
     async def create_thread(self, owner_id: str, title: str) -> Thread:
         now = _now()
@@ -204,7 +281,13 @@ class SqliteStore:
         now = _now()
         cutoff = _iso(now - timedelta(seconds=stale_after_s))
         async with self._lock:
-            await self.db.execute("BEGIN IMMEDIATE")
+            try:
+                await self.db.execute("BEGIN IMMEDIATE")
+            except sqlite3.OperationalError as e:
+                if "locked" not in str(e):
+                    raise
+                # Others kept the database busy for all of the timeout: the caller may try again.
+                raise RunInProgress(thread_id) from e
             try:
                 live = await self._one(
                     "SELECT 1 FROM runs WHERE thread_id=? AND status='running' "
@@ -248,10 +331,19 @@ class SqliteStore:
     async def heartbeat(self, run_id: str) -> None:
         await self._write("UPDATE runs SET heartbeat_at=? WHERE id=?", (_iso(_now()), run_id))
 
-    async def finish_run(self, run_id: str, status: RunStatus, error: str | None = None) -> None:
+    async def finish_run(
+        self,
+        run_id: str,
+        status: RunStatus,
+        error: str | None = None,
+        *,
+        heartbeat_at: datetime | None = None,
+    ) -> None:
+        beat = None if heartbeat_at is None else _iso(heartbeat_at)
         await self._write(
-            "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status='running'",
-            (status, error, _iso(_now()), run_id),
+            "UPDATE runs SET status=?, error=?, finished_at=? WHERE id=? AND status='running' "
+            "AND (? IS NULL OR heartbeat_at=?)",
+            (status, error, _iso(_now()), run_id, beat, beat),
         )
 
     async def request_cancel(self, run_id: str) -> None:

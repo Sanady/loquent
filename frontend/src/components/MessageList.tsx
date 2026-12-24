@@ -1,8 +1,9 @@
 import { part } from "../parts";
 import { toPluginItem } from "../plugins/items";
 import { Slot } from "../plugins/Slot";
-import type { Item } from "../state/reducer";
+import { isMcpCard, type Item } from "../state/reducer";
 import { useApp } from "../storeContext";
+import { AnswerIssueNote } from "../widgets/common";
 import { renderWidget } from "../widgets/registry";
 import { StepRow, ToolRow } from "./ActivityRow";
 import { IconAlert, IconRefresh } from "./icons";
@@ -73,14 +74,16 @@ export function MessageList() {
   const idle = !starting && (run === "idle" || run === "cancelled");
   const regenAt = idle ? lastAssistantIndex(items) : -1;
   const last = items[items.length - 1];
-  // Only the latest run's output can hold an answerable widget: one after the last user message.
+  // Only what the last run left pending can be answered, and only after the last user message.
+  // Without that list (no run has finished yet) it is the last widget without an answer.
   let lastUser = -1;
   let lastPending = -1;
   items.forEach((it, i) => {
     if (it.kind === "message" && it.role === "user") lastUser = i;
     if (it.kind === "widget" && it.answer === undefined) lastPending = i;
   });
-  if (lastPending < lastUser) lastPending = -1;
+  const answerable = (id: string, i: number) =>
+    i > lastUser && (run === "idle" || running) && (view.pending ? view.pending.includes(id) : i === lastPending);
   // A step or tool still "running" is stopped once its run is over: the run is no longer live,
   // or it belongs to an earlier turn (before the last user message).
   const runLive = starting || running;
@@ -113,9 +116,16 @@ export function MessageList() {
           case "step":
             return <StepRow key={`s-${i}`} item={it} runEnded={!runLive || i < lastUser} />;
           case "tool":
-            return <ToolRow key={`t-${it.id}`} item={it} runEnded={!runLive || i < lastUser} />;
-          case "widget":
-            return <div key={`w-${it.id}`} className="lq-widget-slot">{renderWidget(it, { interactive: i === lastPending })}</div>;
+            return <ToolRow key={`t-${it.id}`} item={it} runEnded={!runLive || i < lastUser} held={!runLive && !!view.held?.includes(it.id)} />;
+          case "widget": {
+            const interactive = answerable(it.id, i);
+            return (
+              <div key={`w-${it.id}`} className="lq-widget-slot">
+                {renderWidget(it, { interactive, closed: it.answer === undefined && !interactive && (!runLive || i < lastUser) })}
+                {!isMcpCard(it.widget) && it.answer === undefined && <AnswerIssueNote id={it.id} />}
+              </div>
+            );
+          }
           case "error":
             return (
               <ErrorItem

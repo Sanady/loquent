@@ -20,6 +20,7 @@ from ag_ui.core import (
 
 from loquent.context import RunContext
 from loquent.protocol import new_id
+from loquent.signatures import signature
 from loquent.ui import WidgetRequest
 
 _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
@@ -27,7 +28,7 @@ _POSITIONAL = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_O
 
 def _arity(fn: Callable) -> int:
     try:
-        params = inspect.signature(fn).parameters.values()
+        params = signature(fn).parameters.values()
     except (TypeError, ValueError) as e:
         raise TypeError(f"cannot inspect signature of {fn!r}") from e
     n = sum(1 for p in params if p.kind in _POSITIONAL)
@@ -63,6 +64,7 @@ async def _aclose(gen: Any) -> None:
 class FunctionAdapter:
     supports_widgets = True
     supports_attachments = True
+    receives_tools = False  # a function never sees ``input.tools``; it has ``ctx.mcp`` instead
 
     def __init__(self, fn: Callable) -> None:
         self._arity = _arity(fn)
@@ -120,6 +122,14 @@ class FunctionAdapter:
                     yield TextMessageEndEvent(message_id=open_id)
                     open_id = None
                 if isinstance(item, WidgetRequest):
+                    if ctx.mcp is not None and ctx.mcp._made(item):
+                        await ctx.mcp._show(item)  # raises: the runner opens the card
+                        return
+                    if ctx.widget_registry.is_internal(item.tool_name):
+                        raise ValueError(
+                            f"ui.ask: only Loquent makes {item.tool_name!r} requests; yield the "
+                            "one that ctx.mcp gave you in this run"
+                        )
                     if not ctx.widget_registry.is_widget(item.tool_name):
                         # A PluginWidget whose tool no plugin in plugins_dir declares: the UI
                         # could never draw it, and the run would not stop for an answer.

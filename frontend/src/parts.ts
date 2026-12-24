@@ -7,7 +7,7 @@
  */
 import { COLOR_TOKENS, THEMES } from "./themes";
 
-export const STYLE_CONTRACT_VERSION = "1.0.0";
+export const STYLE_CONTRACT_VERSION = "1.1.0";
 
 /** The documented selector form for a part; `data-lq-part` is a token list, so `~=`. */
 export const PART_SELECTOR = '[data-lq-part~="<name>"]';
@@ -38,6 +38,9 @@ export const PARTS = [
   "widget-confirm",
   "widget-select",
   "widget-form",
+  "widget-approve",
+  "widget-connect",
+  "widget-elicit",
   "error",
   "composer",
   "composer-input",
@@ -45,6 +48,7 @@ export const PARTS = [
   "composer-send",
   "attachment",
   "appearance-panel",
+  "connections-panel",
   "login",
   "drawer",
 ] as const;
@@ -150,13 +154,16 @@ export const PART_TARGETS: Record<PartName, string> = {
   "message-actions": "The action bar under a finished assistant message. Absent while streaming or empty.",
   markdown: "The rendered markdown container of an assistant message.",
   "code-block": "A fenced code block, including its header bar.",
-  activity: "One step or tool row (same element as activity-step or activity-tool). data-lq-state=running|done|stopped (stopped: it was still running when its run ended, so it will not finish).",
+  activity: "One step or tool row (same element as activity-step or activity-tool). data-lq-state=running|done|error|stopped (error: an MCP tool call that failed; stopped: it was still running when its run ended, so it will not finish).",
   "activity-step": "Kind token on the activity row for a step.",
   "activity-tool": "Kind token on the activity row for a tool call.",
-  widget: "Every widget element, including the pending and fallback placeholders. Kind tokens widget-confirm|widget-select|widget-form sit on the same element once rendered.",
+  widget: "Every widget element, including the pending and fallback placeholders. Kind tokens widget-confirm|widget-select|widget-form|widget-approve|widget-connect|widget-elicit sit on the same element once rendered.",
   "widget-confirm": "Kind token on the widget element for a confirm widget.",
   "widget-select": "Kind token on the widget element for a select widget.",
   "widget-form": "Kind token on the widget element for a form widget.",
+  "widget-approve": "Kind token on the widget element for the card that asks to approve an MCP tool call. Its content is in a shadow root: only tokens reach it.",
+  "widget-connect": "Kind token on the widget element for the card that asks the user to connect an account to an MCP server. Its content is in a shadow root: only tokens reach it.",
+  "widget-elicit": "Kind token on the widget element for a question an MCP server asks in the middle of a tool call. Its content is in a shadow root: only tokens reach it.",
   error: "An error item in the conversation. data-lq-state=error.",
   composer: "The composer card: the visible box around the pending files, the input and its buttons (inside the message form).",
   "composer-input": "The message textarea.",
@@ -164,6 +171,7 @@ export const PART_TARGETS: Record<PartName, string> = {
   "composer-send": "The send button, or the stop button while a run is active (then data-lq-state=running).",
   attachment: "An attachment chip in a message. data-lq-state=error when it could not be opened.",
   "appearance-panel": "The appearance settings region. Conditional: only while the panel is open.",
+  "connections-panel": "The list of MCP servers that take the user's own account, with their status. Conditional: only while the panel is open.",
   login: "The sign-in screen. Conditional: only in password mode without a user.",
   drawer: "Alias on the sidebar wrapper (the element around sidebar). Conditional: only on narrow screens with the drawer open.",
 };

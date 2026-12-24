@@ -12,7 +12,7 @@ const oldNameRe = new RegExp(`(?:${OLD_NAMES.join("|")})(?![\\w-])`);
 
 const COMPONENT_CSS = import.meta.glob<string>("./styles/components/*.css", { query: "?raw", import: "default", eager: true });
 
-const SHELL_FILES = ["shell", "sidebar", "header", "composer", "empty", "login", "drawer", "appearance"];
+const SHELL_FILES = ["shell", "controls", "sidebar", "header", "composer", "empty", "login", "drawer", "appearance", "connections"];
 const CONVERSATION_FILES = ["message", "markdown", "code", "activity", "widget", "error", "attachment"];
 
 const files = () => Object.entries(COMPONENT_CSS).map(([path, css]) => [path.replace(/^.*\//, ""), css] as const);
@@ -59,7 +59,7 @@ const SHADOW_PX_ALLOWLIST = ["0 0 0 3px var(--lq-accent-soft)"];
 
 /** `property: value` pairs in a CSS text (comments stripped). */
 function declarations(css: string): [string, string][] {
-  return [...stripComments(css).matchAll(/(?:^|[;{\s])([a-z-]+)\s*:\s*([^;{}]+);/g)].map((m) => [m[1], m[2].trim()]);
+  return [...stripComments(css).matchAll(/(?:^|[;{\s])([a-z-]+)\s*:\s*([^;{}]+);/g)].map((m) => [m[1], m[2].replace(/!important$/, "").trim()]);
 }
 
 describe("component css", () => {
@@ -70,6 +70,7 @@ describe("component css", () => {
 
   it("all component css is layered", () => {
     for (const [name, css] of files()) {
+      if (name === "mcp.css") continue; // not on the page: see below
       expect(stripComments(css).trimStart(), name).toMatch(/^@layer lq\.components\s*\{/);
     }
   });
@@ -79,7 +80,7 @@ describe("component css", () => {
       const css = withoutVarFallbacks(stripComments(raw));
       expect(css, `${name}: hex color`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
       expect(css, `${name}: color function`).not.toMatch(/\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/);
-      expect(css, `${name}: !important`).not.toMatch(/!\s*important/);
+      expect(name === "mcp.css" ? css.replace(/:host[^{]*\{[^}]*\}/g, "") : css, `${name}: !important`).not.toMatch(/!\s*important/);
       for (const [prop, value] of declarations(css)) {
         // Named colors as values (property names like white-space are not values).
         if (!prop.startsWith("--")) {
@@ -101,6 +102,18 @@ describe("component css", () => {
           expect(value, `${name}: ${prop} uses space tokens`).not.toMatch(/(?:^|[\s(,])[1-9]\d*(?:\.\d+)?px\b/);
         }
       }
+    }
+  });
+
+  it("mcp.css is for the cards' shadow roots only, and lets nothing set their host", () => {
+    expect(mainSrc).not.toContain("mcp.css");
+    const css = stripComments(COMPONENT_CSS["./styles/components/mcp.css"]);
+    const hosts = [...css.matchAll(/(:host[^{]*)\{([^}]*)\}/g)];
+    expect(hosts.map((m) => m[1].replace(/\s+/g, " ").trim())).toEqual([":host", ":host::before, :host::after", ":host::scroll-button(*)", ":host::scroll-marker", ":host::selection"]);
+    for (const [, selector, body] of hosts) {
+      const all = body.split(";").map((d) => d.trim()).filter(Boolean);
+      expect(all[0], selector).toBe("all: initial !important");
+      for (const d of all) expect(d, selector).toMatch(/ !important$/);
     }
   });
 

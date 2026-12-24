@@ -637,6 +637,58 @@ describe("store", () => {
     expect(api.startRun).toHaveBeenCalledTimes(2);
   });
 
+  it("stop before RUN_STARTED in a thread frees the composer at once, though reading the thread would hang", async () => {
+    const hang = (_b: RunBody, signal?: AbortSignal) =>
+      (async function* () {
+        await new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))));
+        yield* [] as StreamedEvent[];
+      })();
+    const api = fakeApi({ startRun: vi.fn(hang), thread: vi.fn(async () => detail([], null)) });
+    const s = createAppStore(api);
+    await s.getState().openThread("t1");
+    api.thread.mockImplementation(() => new Promise(() => {}));
+    for (const start of [() => s.getState().send("a", []), () => s.getState().regenerate()]) {
+      const p = start();
+      await vi.advanceTimersByTimeAsync(0);
+      await s.getState().stop();
+      expect(s.getState()).toMatchObject({ starting: false, busy: false });
+      expect(await p).toBe(false);
+    }
+  });
+
+  it("a regenerated run is shown even when reading the thread again hangs", async () => {
+    const api = fakeApi({
+      startRun: vi.fn(() => stream(seqd([started("r2"), ...text("m2", "New"), { type: "RUN_FINISHED" }]))),
+      thread: vi.fn(async () => detail([], null)),
+    });
+    const s = createAppStore(api);
+    await s.getState().openThread("t1");
+    api.thread.mockImplementation(() => new Promise(() => {}));
+    void s.getState().regenerate();
+    await vi.advanceTimersByTimeAsync(10_000);
+    expect(messages(s)).toEqual(["assistant:New"]);
+    expect(s.getState().busy).toBe(false);
+  });
+
+  it("after leaving a thread whose answer is unsettled, stop still ends an upload in the new one", async () => {
+    const api = fakeApi({
+      startRun: vi.fn(() => stream([], "drop")),
+      thread: vi.fn(async () => detail([], null)),
+      upload: vi.fn(() => new Promise(() => {})),
+    });
+    const s = createAppStore(api);
+    await s.getState().openThread("t1");
+    api.thread.mockImplementation(() => new Promise(() => {}));
+    void s.getState().answer("k1", {});
+    await vi.advanceTimersByTimeAsync(0);
+    s.getState().newThread();
+    void s.getState().send("a", [new File(["x"], "a.txt")]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.getState().starting).toBe(true);
+    await s.getState().stop();
+    expect(s.getState()).toMatchObject({ starting: false, busy: false });
+  });
+
   it("a send during openThread's fetch is refused and not overwritten", async () => {
     let resolveThread!: (v: unknown) => void;
     const api = fakeApi({
@@ -858,5 +910,87 @@ describe("the open thread lives in location.hash (item 3)", () => {
     await s.getState().login("a", "b");
     expect(thread).toHaveBeenCalledWith("t1");
     expect(s.getState().currentThreadId).toBe("t1");
+  });
+});
+
+describe("late replies to what the last user started", () => {
+  const who = (id: string) => ({ user: { id }, csrf: "" });
+  const held = () => {
+    let settle!: { resolve: (v?: unknown) => void; reject: (e: unknown) => void };
+    const fn = vi.fn(() => new Promise((resolve, reject) => (settle = { resolve, reject })));
+    return { fn, get settle() { return settle; } };
+  };
+  const detail = (id: string, status: RunStatus | null = null) => ({ thread: { id, title: "x", updated_at: "" }, events: [], last_run: status && { id: "r1", status, last_seq: 0 } });
+  const gone = new ApiError(401, "unauthorized");
+  const lost = new ApiError(404, "not_found");
+  type S = ReturnType<typeof createAppStore>;
+  const cases: [string, keyof Api, (s: S) => unknown, unknown][] = [
+    ["the chat list", "threads", (s) => s.getState().refreshThreads(), [{ id: "t1", title: "otters", updated_at: "" }]],
+    ["the chat list, refused", "threads", (s) => s.getState().refreshThreads(), gone],
+    ["a rename", "renameThread", (s) => s.getState().renameThread("t1", "otters"), lost],
+    ["a delete", "deleteThread", (s) => s.getState().deleteThread("t2"), lost],
+    ["a delete, refused", "deleteThread", (s) => s.getState().deleteThread("t2"), gone],
+    ["opening a chat", "thread", (s) => s.getState().openThread("t2"), lost],
+    ["Stop", "cancel", (s) => s.getState().stop(), lost],
+    ["the connections", "mcpConnections", (s) => s.getState().mcpConnections().catch(() => {}), gone],
+    ["connecting", "mcpConnect", (s) => s.getState().connect("gh"), gone],
+    ["disconnecting", "mcpDisconnect", (s) => s.getState().disconnect({ server: "gh", title: "GitHub", status: "connected" }), gone],
+    ["who is signed in", "me", (s) => s.getState().init(), who("alice")],
+    ["who is signed in, refused", "me", (s) => s.getState().init(), gone],
+  ];
+  it.each(cases)("%s: nothing reaches the next user", async (_name, method, start, reply) => {
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)), thread: vi.fn(async (id: string) => detail(id)), mcpConnections: vi.fn(async () => []) });
+    const s = createAppStore(api);
+    await s.getState().init();
+    if (method === "cancel") s.setState((x) => ({ view: { ...x.view, run: "running", runId: "r1" } }));
+    const { [method]: before } = api;
+    const h = held();
+    (api as Record<string, unknown>)[method] = h.fn;
+    void start(s);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.fn).toHaveBeenCalled();
+    (api as Record<string, unknown>)[method] = before;
+    await s.getState().login("bob", "x");
+    const bobs = { ...s.getState() };
+    if (reply instanceof Error) h.settle.reject(reply);
+    else h.settle.resolve(reply);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.getState()).toEqual(bobs);
+  });
+
+  it("an address that was not opened is not the next user's either", async () => {
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)) });
+    const s = createAppStore(api);
+    await s.getState().init();
+    history.replaceState(null, "", "/#t=t1");
+    await s.getState().login("bob", "x");
+    expect(location.hash).toBe("");
+    expect(api.thread).not.toHaveBeenCalled();
+  });
+
+  it("a delete that waits for a run asks for nothing more", async () => {
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)), thread: vi.fn(async (id: string) => detail(id, "running")) });
+    const s = createAppStore(api);
+    await s.getState().init();
+    void s.getState().deleteThread("t2");
+    await vi.advanceTimersByTimeAsync(1500);
+    await s.getState().login("bob", "x");
+    api.thread.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.thread).not.toHaveBeenCalled();
+    expect(api.deleteThread).not.toHaveBeenCalled();
+  });
+
+  it("back from a sign-in: the next user's cards are not answered, and they are told nothing", async () => {
+    history.replaceState(null, "", "/#mcp=connected:gh");
+    const h = held();
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)), mcpConnections: h.fn });
+    const s = createAppStore(api);
+    await s.getState().init();
+    await s.getState().login("bob", "x");
+    const bobs = { ...s.getState() };
+    h.settle.resolve([{ server: "gh", title: "GitHub", status: "connected" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.getState()).toEqual(bobs);
   });
 });

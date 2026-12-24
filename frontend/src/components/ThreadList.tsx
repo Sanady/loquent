@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type KeyboardEvent } from "react";
 import type { ThreadSummary } from "../api/client";
 import { useApp } from "../storeContext";
 import { plainTitle } from "../text";
+import { ignoreHeldEnter } from "./dialog";
 import { IconPencil, IconPlus, IconTrash, IconX } from "./icons";
 import { part } from "../parts";
 
@@ -82,6 +83,7 @@ function ThreadRow({
   const onRenameKey = (e: KeyboardEvent<HTMLInputElement>) => {
     if (e.key === "Enter") {
       e.preventDefault();
+      if (e.repeat) return; // held down since it was pressed on Rename
       refocus.current = "rename";
       commitRename();
     } else if (e.key === "Escape") {
@@ -180,7 +182,7 @@ export function ThreadList({ id, onNavigate, onClose }: { id: string; onNavigate
   const logo = useApp((s) => s.config?.logo_url ?? null);
 
   return (
-    <nav id={id} className="lq-sidebar" aria-label="Chats" {...part("sidebar")}>
+    <nav id={id} className="lq-sidebar" aria-label="Chats" onKeyDown={ignoreHeldEnter} {...part("sidebar")}>
       <div className="lq-sidebar-top" {...part("sidebar-header")}>
         <div className="lq-sidebar-brand">
           {logo && <img src={logo} alt="" className="lq-logo" />}

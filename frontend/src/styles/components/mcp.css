@@ -1,0 +1,217 @@
+/* The inside of Loquent's cards around MCP tool calls: approve, connect and a server's question.
+ *
+ * Each card is drawn in a shadow root (widgets/mcpCard.tsx), so no other CSS on the page can
+ * restyle, hide or cover part of what the user is asked, or stretch a button over it. This file
+ * is therefore not one of the page's stylesheets (main.tsx): the cards adopt it, after
+ * controls.css and widget.css. Only custom properties come in from outside, so the cards follow
+ * the theme tokens and nothing else. */
+
+/* The host is on the page, where other CSS can match it. !important here beats all of that,
+ * !important or not. `all` leaves custom properties alone, and also direction and unicode-bidi. */
+:host {
+  all: initial !important;
+  /* Not a block: ::first-line and ::first-letter, its own or an ancestor's, don't reach into a grid. */
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  color-scheme: var(--lqi-scheme, normal) !important;
+  direction: ltr !important;
+  unicode-bidi: isolate !important;
+}
+:host::before,
+:host::after {
+  all: initial !important;
+  content: none !important;
+  display: none !important;
+}
+/* A rule each, because a browser that doesn't know one of them drops its whole rule. Scroll
+ * buttons are drawn even though the host never scrolls; a marker needs a scrolling ancestor. */
+:host::scroll-button(*) {
+  all: initial !important;
+  content: none !important;
+  display: none !important;
+}
+:host::scroll-marker {
+  all: initial !important;
+  content: none !important;
+  display: none !important;
+}
+/* Selected text takes its look from the elements around it, across the boundary. */
+:host::selection {
+  all: initial !important;
+  background-color: Highlight !important;
+  color: HighlightText !important;
+}
+
+@layer lq.components {
+  /* The box itself is the widget card (widget.css). Text from a server or a model sits in a
+   * bordered box of its own (.lq-mcp-quote), which wraps, scrolls and says when it does; names,
+   * hosts and buttons stay outside it. A question also carries a tinted band across the top,
+   * which stays in view and names the server, so it never passes for an approval. */
+
+  .lq-mcp-card {
+    position: relative;
+    box-sizing: border-box;
+    min-width: 0;
+    font-family: var(--lq-font-body);
+    overflow-wrap: anywhere;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
+  }
+  .lq-mcp-card:focus {
+    outline: 2px solid transparent;
+  }
+  .lq-mcp-card:focus-visible {
+    outline: 2px solid var(--lq-focus-ring);
+  }
+
+  .lq-mcp-card .lq-mcp-title {
+    margin-bottom: var(--lq-space-2);
+  }
+
+  /* ---------- labelled values ---------- */
+
+  .lq-mcp-facts {
+    margin-bottom: var(--lq-space-3);
+  }
+  .lq-mcp-facts dd {
+    font-family: var(--lq-font-mono);
+    font-variant-ligatures: none;
+    font-weight: var(--lq-weight-medium);
+  }
+
+  /* ---------- text from outside ---------- */
+
+  .lq-mcp-quote {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--lq-space-1);
+    margin: var(--lq-space-3) 0;
+  }
+  /* Not in capitals, as elsewhere: it may hold a server's name, which keeps its spelling. */
+  .lq-mcp-label {
+    color: var(--lq-text-muted);
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-semibold);
+  }
+  .lq-mcp-quote pre {
+    max-height: 240px;
+    margin: 0;
+    padding: var(--lq-space-3);
+    overflow: auto;
+    border: 1px solid color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
+    border-radius: var(--lq-radius-md);
+    background: var(--lq-code-bg);
+    font-family: inherit;
+    font-size: var(--lq-text-sm);
+    unicode-bidi: isolate;
+    white-space: pre-wrap;
+  }
+  .lq-mcp-quote pre.is-mono {
+    font-family: var(--lq-font-mono);
+    font-size: var(--lq-text-xs);
+    font-variant-ligatures: none;
+  }
+  /* A block, so that its own size changes are seen (ScrollBox). */
+  .lq-mcp-quote pre > span {
+    display: block;
+  }
+  .lq-mcp-more {
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-semibold);
+  }
+  .lq-mcp-more::before {
+    content: "↓ " / "";
+  }
+
+  /* ---------- a server's question ---------- */
+
+  .lq-mcp-card.is-elicit {
+    border-color: color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
+  }
+  /* Opaque, because a long form scrolls under it. */
+  .lq-mcp-card .lq-mcp-band {
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
+    align-items: center;
+    gap: var(--lq-space-2);
+    margin: calc(-1 * var(--lq-space-4)) calc(-1 * var(--lq-space-5)) var(--lq-space-4);
+    padding: var(--lq-space-2) var(--lq-space-5);
+    border-bottom: 1px solid color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
+    border-radius: var(--lq-radius-lg) var(--lq-radius-lg) 0 0;
+    background: var(--lqi-question-bg, color-mix(in srgb, var(--lq-warning) 14%, var(--lq-surface-raised)));
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-semibold);
+  }
+  .lq-mcp-band svg {
+    flex: none;
+  }
+  /* A field that takes the focus must not end up under the band. */
+  .lq-widget-field :is(input, select) {
+    scroll-margin-top: calc(2 * var(--lq-space-10));
+  }
+  .lq-widget-group {
+    gap: var(--lq-space-4);
+  }
+  /* The group is dimmed when disabled; the browser would dim a select once more. */
+  .lq-widget-field select {
+    opacity: 1;
+  }
+  .lq-widget-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  /* The server's own words in a form: its labels and descriptions, beside a line. */
+  .lq-mcp-said {
+    padding-left: var(--lq-space-2);
+    border-left: 3px solid color-mix(in srgb, var(--lq-warning) 65%, var(--lq-border));
+  }
+  .lq-mcp-card .lq-mcp-legend {
+    margin-bottom: var(--lq-space-3);
+  }
+  .lq-widget-values:not(.lq-mcp-facts) {
+    margin-bottom: var(--lq-space-3);
+  }
+  /* A link's host, in full, beside the button that opens it. */
+  .lq-mcp-link {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--lq-space-2) var(--lq-space-4);
+  }
+  .lq-mcp-link > dl {
+    flex: 1 1 220px;
+    margin: 0;
+  }
+
+  /* ---------- buttons with a name in them: wrapped, never cut ---------- */
+
+  .lq-btn {
+    height: auto;
+    min-height: 34px;
+    padding-block: var(--lq-space-1);
+    border-color: color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
+    background: transparent;
+    font-size: var(--lq-text-sm);
+    text-decoration: none;
+  }
+  .lq-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--lq-text) 6%, transparent);
+  }
+  .lq-btn:disabled {
+    opacity: 0.6;
+  }
+  .lq-btn-primary {
+    border-color: transparent;
+    background: var(--lq-accent);
+  }
+  .lq-btn-primary:hover:not(:disabled) {
+    background: var(--lq-accent-hover);
+  }
+  .lq-widget-actions + .lq-widget-error,
+  form + .lq-widget-error {
+    margin-top: var(--lq-space-3);
+  }
+}

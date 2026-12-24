@@ -34,7 +34,7 @@ export type SlotPart = (typeof SLOT_PARTS)[number];
 export type PartMode = "replace" | "wrap";
 
 /**
- * The modes each part allows. `composer`, `login` and `empty-state` are wrap-only in 1.0.0:
+ * The modes each part allows. `composer`, `login` and `empty-state` are wrap-only in 1.x so far:
  * their built-ins hold behaviour (sending, signing in, suggestions) with no props API yet.
  */
 export const PART_MODES: Readonly<Record<SlotPart, readonly PartMode[]>> = Object.freeze({
@@ -71,14 +71,14 @@ export interface HeaderAction {
 
 /**
  * A header button as data, for a custom element header (`el.actions`): the built-in
- * `toggle-nav`, `new-chat`, `appearance` and `sign-out` that apply, and the plugin actions.
+ * `toggle-nav`, `new-chat`, `connections`, `appearance` and `sign-out` that apply, and the plugin actions.
  */
 export interface ElementAction {
   id: string;
   label: string;
   /** A plugin action's icon, when it is a string (a React node cannot be passed on). */
   icon?: string;
-  /** `toggle-nav` and `appearance`: whether the chat list or the panel is open (aria-expanded). */
+  /** `toggle-nav`, `connections` and `appearance`: whether the chat list or the panel is open (aria-expanded). */
   expanded?: boolean;
   onClick(): void;
 }

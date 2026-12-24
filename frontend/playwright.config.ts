@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
-import { PLUGIN_PORT, PORT, SHOT_PORT } from "./e2e/ports";
+import { MCP_MODEL_PORT, MCP_PORT, MCP_SERVERS_PORT, PLUGIN_PORT, PORT, SHOT_PORT, USERS_PORT } from "./e2e/ports";
 
 // The server runs the built UI from src/loquent/server/static: use `npm run e2e`, which
 // builds first. Each run gets a fresh store and files dir under the OS temp dir (override
@@ -51,6 +51,65 @@ export default defineConfig({
       command: `uv run loquent serve e2e/fixtures/plugin_agent.py:agent --port ${PLUGIN_PORT} --plugins-dir e2e/fixtures/plugins --store sqlite:///${join(dir, "plugins.db")}`,
       env: { LOQUENT_FILES_DIR: join(dir, "plugin-files") },
       url: `http://127.0.0.1:${PLUGIN_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+    {
+      // The MCP servers and the fake model for mcp.spec.ts and mcp-model.spec.ts.
+      command: `uv run python e2e/fixtures/mcp_servers.py ${MCP_SERVERS_PORT}`,
+      url: `http://127.0.0.1:${MCP_SERVERS_PORT + 1}/.well-known/oauth-authorization-server`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+    {
+      // An app that uses them.
+      command: `uv run loquent serve e2e/fixtures/mcp_agent.py:agent --port ${MCP_PORT} --mcp e2e/fixtures/mcp.json --store sqlite:///${join(dir, "mcp.db")}`,
+      env: {
+        LOQUENT_FILES_DIR: join(dir, "mcp-files"),
+        LOQUENT_PUBLIC_URL: `http://127.0.0.1:${MCP_PORT}`,
+        LOQUENT_SECRET_KEY: "e2e-only-not-a-secret-0123456789abcdef",
+        E2E_WEB_URL: `http://127.0.0.1:${MCP_SERVERS_PORT}/mcp`,
+        E2E_GH_URL: `http://127.0.0.1:${MCP_SERVERS_PORT + 2}/mcp`,
+      },
+      url: `http://127.0.0.1:${MCP_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+    {
+      // An app with sign-in and an OpenAI-compatible model that calls them.
+      command: "uv run python e2e/fixtures/mcp_model_app.py",
+      env: {
+        LOQUENT_PORT: `${MCP_MODEL_PORT}`,
+        LOQUENT_STORE_URL: `sqlite:///${join(dir, "mcp-model.db")}`,
+        LOQUENT_FILES_DIR: join(dir, "mcp-model-files"),
+        LOQUENT_PUBLIC_URL: `http://127.0.0.1:${MCP_MODEL_PORT}`,
+        LOQUENT_SECRET_KEY: "e2e-only-not-a-secret-fedcba9876543210",
+        E2E_WEB_URL: `http://127.0.0.1:${MCP_SERVERS_PORT}/mcp`,
+        E2E_TRACKER_URL: `http://127.0.0.1:${MCP_SERVERS_PORT + 4}/mcp`,
+        E2E_MODEL_URL: `http://127.0.0.1:${MCP_SERVERS_PORT + 5}/v1`,
+      },
+      url: `http://127.0.0.1:${MCP_MODEL_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+    {
+      // An app with sign-in, for users.spec.ts.
+      command: "uv run python e2e/fixtures/users_app.py",
+      env: {
+        LOQUENT_PORT: `${USERS_PORT}`,
+        LOQUENT_STORE_URL: `sqlite:///${join(dir, "users.db")}`,
+        LOQUENT_FILES_DIR: join(dir, "users-files"),
+        LOQUENT_SECRET_KEY: "e2e-only-not-a-secret-9876543210fedcba",
+      },
+      url: `http://127.0.0.1:${USERS_PORT}/healthz`,
       reuseExistingServer: false,
       timeout: 60_000,
       stdout: "ignore",
