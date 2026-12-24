@@ -230,6 +230,10 @@ class MCPServer(BaseModel):
         if self.url is not None:
             if not self.url.startswith(("https://", "http://")):
                 raise ValueError("url must be an absolute http(s) URL")
+            try:
+                urlsplit(self.url).port  # noqa: B018  (raises when it is not a valid port)
+            except ValueError:  # its message can quote the password in the URL
+                raise ValueError("url is malformed") from None
             if self.url.startswith("http://") and not is_loopback_url(self.url):
                 raise ValueError("url must use https (http is allowed only for loopback)")
         elif self.headers or not isinstance(self.auth, NoneAuth):

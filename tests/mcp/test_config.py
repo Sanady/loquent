@@ -4,6 +4,7 @@ import traceback
 import httpx
 import httpx2
 import pytest
+from pydantic import ValidationError
 
 from loquent import App
 from loquent.mcp import config as cfg
@@ -398,3 +399,18 @@ def test_repr_shows_no_secrets():
         assert secret not in repr(server) and secret not in str(server)
         assert secret in str(server.model_dump())
     assert secret not in repr(app) + repr(user)
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "https://user:p\u2100ss-hunter2@h.example/mcp",
+        "http://user:p\u2100ss-hunter2@h.example/mcp",
+        "https://user:hunter2@[::1/mcp",
+    ],
+)
+def test_a_malformed_url_fails_at_startup_without_its_password(url):
+    # urllib's own message quotes the part of the URL that holds the password.
+    with pytest.raises(ValidationError, match="url is malformed") as ei:
+        MCPServer(name="a", url=url)
+    assert "hunter2" not in str(ei.value)
