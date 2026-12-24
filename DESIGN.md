@@ -483,8 +483,9 @@ With MCP servers that take the user's own account, a **Connections** button (a p
 `header-actions` opens the `connections-panel` part. It lists those servers as Connected, Needs
 reconnect or Not connected, with Connect, Reconnect and Disconnect as they apply. Connecting leaves
 the page to sign in; the page then comes back with the panel open and says how it went. An unsent
-message is kept over that, in this tab's `sessionStorage`; attached files can't be, so the user is
-asked first. A disconnect goes on when the panel is closed, and a notice then says how it ended. It is an ordinary
+message is kept over that, in this tab's `sessionStorage`, until it is sent or cleared or the user
+signs out; attached files can't be kept, so the user is asked first. A disconnect goes on when the
+panel is closed, and a notice then tells the same user how it ended. The panel is an ordinary
 part of the page: style it with your CSS like the Appearance panel. Like that panel, it can't be
 replaced by a plugin.
 

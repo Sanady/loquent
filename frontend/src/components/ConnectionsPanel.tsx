@@ -2,6 +2,7 @@ import { useCallback, useEffect, useId, useLayoutEffect, useRef, useState } from
 import type { McpConnection } from "../api/client";
 import { part } from "../parts";
 import { lossText, type DraftLoss } from "../state/draft";
+import { isFor } from "../state/store";
 import { useApp, useAppStore } from "../storeContext";
 import { useTabTrap } from "./dialog";
 import { IconCheck, IconCircle, IconWarning, IconX } from "./icons";
@@ -101,12 +102,14 @@ export function ConnectionsPanel({ onClose }: { onClose: () => void }) {
   // announced.
   const result = useApp((s) => s.connectionsResult);
   useEffect(() => {
-    if (!result) return;
+    if (!result || !isFor(result.user, store.getState())) return;
     const { server, ok, text, rows: list } = result;
     if (list !== undefined) {
       asked.current++; // a list asked for before may be from before
-      if (list) show(list);
-      else if (!known.current) void load();
+      if (list) {
+        setFailed(false);
+        show(list);
+      } else if (!known.current) void load();
       else if (ok) show(known.current.map((r) => (r.server === server ? { ...r, status: "not_connected" } : r)));
       else setFailed(true);
     }

@@ -792,6 +792,28 @@ describe("connect", () => {
     expect(button("Connect GitHub").disabled).toBe(false);
   });
 
+  it("waits for a disconnect that goes on, so that its result is not lost", async () => {
+    let end!: () => void;
+    let url!: (v: unknown) => void;
+    const mcpConnect = vi.fn(() => new Promise((r) => (url = r)));
+    const { assign, store } = setup({ mcpConnect, mcpDisconnect: vi.fn(() => new Promise<void>((r) => (end = r))) });
+    const disconnect = () => act(() => void store.getState().disconnect({ server: "crm", title: "CRM", status: "connected" }));
+    disconnect();
+    expect(button("Connect GitHub").disabled).toBe(true);
+    expect(card("connect").textContent).toMatch(/being disconnected/);
+    expect(await store.getState().connect("gh")).toMatch(/being disconnected/);
+    expect(mcpConnect).not.toHaveBeenCalled();
+    await act(async () => end());
+    expect(store.getState().notice).toBe("CRM disconnected");
+    expect(card("connect").textContent).not.toMatch(/being disconnected/);
+    // One that was started while the server was asked for the address counts too.
+    fireEvent.click(button("Connect GitHub"));
+    disconnect();
+    await act(async () => url({ authorize_url: "https://a.example/x" }));
+    expect(assign).not.toHaveBeenCalled();
+    expect(screen.getByRole("alert").textContent).toMatch(/being disconnected/);
+  });
+
   it("asks before leaving drops attached files, and can be used again when the page never left", async () => {
     vi.useFakeTimers();
     try {

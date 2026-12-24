@@ -108,12 +108,41 @@ test("the Connections panel: connect, come back to it, disconnect", async ({ pag
   await expect(panel).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Connections" })).toBeFocused();
 
-  // The unsent message came back with the user, once.
+  // The unsent message came back with the user, and stays until it is sent or cleared.
   await expect(box).toHaveValue("not sent yet");
+  await box.fill("not sent yet, edited");
+  await page.reload();
+  await expect(box).toHaveValue("not sent yet, edited");
+  await box.fill("");
   await page.reload();
   await expect(card(page, "connect").getByText("Not connected")).toBeVisible();
   await expect(box).toHaveValue("");
 });
+
+for (const ms of [50, 300])
+  test(`an unsent message survives a plugin that wraps the composer ${ms} ms late`, async ({ page }) => {
+    await disconnect(page);
+    await page.route("**/api/config", async (route) => {
+      const response = await route.fetch();
+      await route.fulfill({ response, json: { ...(await response.json()), plugins: ["late.js"] } });
+    });
+    await page.route("**/plugins/late.js", async (route) => {
+      await new Promise((r) => setTimeout(r, ms));
+      await route.fulfill({
+        contentType: "text/javascript",
+        body: `export default (lq) => lq.registerPart("composer", ({ Default, ...p }) => lq.React.createElement("div", { id: "late" }, lq.React.createElement(Default, p)), { mode: "wrap" });`,
+      });
+    });
+    const box = page.getByRole("textbox", { name: "Message" });
+    await page.goto("/");
+    await expect(page.locator("#late")).toBeVisible();
+    await box.fill("not sent yet");
+    await page.getByRole("button", { name: "Connections" }).click();
+    await page.getByRole("button", { name: "Connect gh" }).click();
+    await expect(page.getByRole("dialog").getByRole("status")).toHaveText("gh connected");
+    await expect(page.locator("#late")).toBeVisible();
+    await expect(box).toHaveValue("not sent yet");
+  });
 
 /** Hold back the reply to every POST api/runs for `ms`, after the server has taken it. */
 const slowReplies = (page: Page, ms: number) =>

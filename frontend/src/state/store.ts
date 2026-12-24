@@ -12,7 +12,7 @@ import {
   type User,
 } from "../api/client";
 import { safeUrl } from "../safeUrl";
-import { canSaveDraft, dropDraft, readDraft, saveDraft, type DraftLoss } from "./draft";
+import { canSaveDraft, dropDrafts, dropOthersDrafts, forgetDraft, readDraft, saveDraft, type DraftLoss } from "./draft";
 import { applyEvent, applyEvents, emptyView, setPluginWidgetTools, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
 
 const POLL_MS = 1000;
@@ -65,6 +65,8 @@ export interface AnswerIssue {
 
 /** How something that started in the Connections panel went. */
 export interface ConnectionsResult {
+  /** Whose it is: nobody else is shown it. */
+  user: string | null;
   server: string | null;
   ok: boolean;
   text: string;
@@ -103,8 +105,10 @@ export interface AppState {
   connectionsShown: boolean;
   /** The MCP server being disconnected, also after the panel has been closed. */
   disconnecting: string | null;
-  /** The message kept over a sign-in, for the composer to take back. */
-  restoredDraft: string | null;
+  /** For a notice about somebody's account: whose it is. Nobody else is shown it. */
+  noticeFor: { user: string | null; text: string } | null;
+  /** What the composer is to show, in place of `over` (see heldDraft for a new composer). */
+  restoredDraft: { text: string; over: string } | null;
 
   init(): Promise<void>;
   login(username: string, password: string): Promise<void>;
@@ -139,6 +143,10 @@ export interface AppState {
   connect(server: string, opts?: { inPanel?: () => boolean; loseDraft?: boolean }): Promise<string | DraftLoss | null>;
   /** The composer says what it holds: its text, and how many files. */
   noteDraft(text: string, files: number): void;
+  /** What a composer made anew, as when a plugin wraps it, starts with. */
+  heldDraft(): string;
+  /** Sending failed. True if the store sees to the text: then the composer needn't show it. */
+  giveBackDraft(text: string): boolean;
   /** The MCP servers that take the user's own account, and whether it is connected. */
   mcpConnections(): Promise<McpConnection[]>;
   /**
@@ -154,6 +162,14 @@ export interface AppState {
 }
 
 export type AppStore = StoreApi<AppState>;
+
+const idOf = (user: User | null | undefined): string | null => (user ? String(user.id ?? user.username ?? "") : null);
+
+/** Whether what belongs to `user` may be shown: not when somebody else is signed in. */
+export const isFor = (user: string | null, s: AppState) => !s.user || idOf(s.user) === user;
+
+/** The notice to show, if it is for the one who is signed in. */
+export const noticeOf = (s: AppState) => (s.noticeFor && s.noticeFor.text === s.notice && !isFor(s.noticeFor.user, s) ? null : s.notice);
 
 /** Whether two JSON values are the same, whatever the order of their keys. */
 function sameJson(a: unknown, b: unknown): boolean {
@@ -273,27 +289,81 @@ export function createAppStore(
   let busyToken: number | null = null;
   // The result of a sign-in this page came back from, until it has been dealt with.
   let mcpReturn: ReturnType<typeof takeMcpReturn> = null;
-  // Bumped on sign-out: what was asked for before is nobody's business any more.
+  // Bumped when the user goes (signed out, or somebody else signs in): what was asked for before
+  // is nobody's business any more.
   let session = 0;
-  // What the composer holds, and the thread that the page is being left from, if it is: until
-  // the page has gone, the saved draft follows the composer.
+  // The last user this page knew, also after the session has ended.
+  let owner: string | null = null;
+  // The disconnect that is waited for.
+  let ending: object | null = null;
+  // What the composer holds.
   let draft = { text: "", files: 0 };
-  let leaving: { thread: string | null } | null = null;
+  // The composer's text while a copy of it is kept: once the page has been left for a sign-in,
+  // or a copy was handed back. The copy follows the text until it is sent or cleared.
+  let kept: { user: string | null; thread: string | null; text: string; saved: boolean } | null = null;
+  // A kept text that is being sent: its copy is gone, but comes back if it isn't sent after all.
+  let sending: { user: string | null; thread: string | null; text: string } | null = null;
   // Whether the thread in the address has been opened: only then is it known where the user is.
   let restored = false;
 
-  const userId = () => store.getState().user?.id ?? null;
+  const userId = () => idOf(store.getState().user);
 
-  /** Hand a saved draft back to its own user in its own thread, once. */
-  function offerDraft() {
-    if (!restored || leaving || !store.getState().user) return;
-    const saved = readDraft();
-    if (!saved) return;
-    if (saved.user !== userId()) return dropDraft();
-    if (saved.thread !== store.getState().currentThreadId || draft.text !== "") return;
-    dropDraft();
-    store.setState({ restoredDraft: saved.text });
+  /** Tell the composer to show `text`, if it still holds `over`. */
+  function showDraft(text: string, over: string) {
+    draft = { ...draft, text };
+    store.setState({ restoredDraft: { text, over } });
   }
+
+  /** Hand the open thread's copy to its own user, unless something is being written. */
+  function offerDraft() {
+    if (!restored || kept || draft.text !== "" || !store.getState().user) return;
+    const [user, thread] = [userId(), store.getState().currentThreadId];
+    const text = readDraft(user, thread);
+    if (text === null) return;
+    kept = { user, thread, text, saved: true };
+    showDraft(text, "");
+  }
+
+  /** Another thread is open: a kept text stays behind in its own. */
+  function threadChanged() {
+    const old = kept;
+    kept = null;
+    // Without a copy it stays in the composer, as any text does.
+    if (old?.saved && old.text.trim() !== "") {
+      showDraft("", old.text);
+      const over = old.text;
+      offerDraft();
+      if (kept) showDraft((kept as { text: string }).text, over);
+    } else offerDraft();
+  }
+
+  /** Somebody else is signed in than before: nothing of the last user's is theirs. */
+  function userChanged() {
+    const id = userId();
+    if (id === null || id === owner) return;
+    const before = owner;
+    owner = id;
+    if (before === null) return dropOthersDrafts(id);
+    session++;
+    ending = null;
+    const over = kept?.text;
+    kept = sending = null;
+    dropDrafts();
+    const { notice, noticeFor } = store.getState();
+    store.setState({ disconnecting: null, connectionsResult: null, restoredDraft: null, noticeFor: null, ...(noticeFor?.text === notice ? { notice: null } : {}) });
+    if (over) showDraft("", over);
+  }
+
+  // Back can bring an old page back, after a later one has sent, changed or cleared the text.
+  if (typeof window !== "undefined")
+    window.addEventListener("pageshow", (e) => {
+      if (!e.persisted || !kept?.saved || kept.text.trim() === "") return;
+      const { text: over, user, thread } = kept;
+      const text = readDraft(user, thread) ?? "";
+      if (text === over) return;
+      kept.text = text;
+      showDraft(text, over);
+    });
 
   // An answer whose fate is not known yet (sent, or being looked up), and whether the user
   // pressed Stop since. `stop` may change during any await: read it when it is needed.
@@ -627,7 +697,7 @@ export function createAppStore(
       if (!back) return;
       const threadId = get().currentThreadId; // the one it came back to, whatever is opened next
       const { server } = back;
-      const say = (text: string, ok = false) => set(back.panel && get().config?.mcp_connections ? { connectionsResult: { server, ok, text } } : { notice: text });
+      const say = (text: string, ok = false) => set(back.panel && get().config?.mcp_connections ? { connectionsResult: { user: userId(), server, ok, text } } : { notice: text });
       if (server === null) return say("Couldn’t connect. Please try again.");
       let row;
       try {
@@ -720,6 +790,7 @@ export function createAppStore(
       connectionsResult: null,
       connectionsShown: false,
       disconnecting: null,
+      noticeFor: null,
       restoredDraft: null,
 
       async init() {
@@ -759,9 +830,9 @@ export function createAppStore(
 
       async logout() {
         session++;
+        ending = kept = sending = null;
         draft = { text: "", files: 0 };
-        leaving = null;
-        dropDraft();
+        dropDrafts();
         try {
           await api.logout();
         } catch {
@@ -831,6 +902,12 @@ export function createAppStore(
 
       send: (text, files) =>
         exclusive(async (myGen, threadId, ac, release) => {
+          sending = null;
+          if (kept && kept.text === text && kept.thread === threadId) {
+            forgetDraft(kept.user, kept.thread);
+            sending = { user: kept.user, thread: kept.thread, text };
+            kept.text = "";
+          }
           let ids: string[];
           try {
             ids = await Promise.all(files.map(async (f) => (f instanceof File ? (await api.upload(f)).id : f.id)));
@@ -875,13 +952,14 @@ export function createAppStore(
       regenerate: () => exclusive(startRunFlow({ type: "regenerate" })),
 
       async connect(server, { inPanel, loseDraft = false } = {}) {
+        const held = () => (get().disconnecting === null ? null : "Another account is being disconnected. Please try again when that is done.");
+        const wait = held(); // leaving would lose how that ended
+        if (wait) return wait;
         const mine = session;
         const { pathname, search, hash } = window.location;
-        const thread = get().currentThreadId;
         const back = `${pathname}${search}${inPanel ? `${hash ? `${hash}&` : "#"}${FROM_PANEL}` : hash}`;
-        const copy = () => ({ user: userId(), thread, text: draft.text });
         const loss = (): DraftLoss | null => {
-          const text = draft.text.trim() !== "" && !canSaveDraft(copy());
+          const text = draft.text.trim() !== "" && !canSaveDraft(userId(), get().currentThreadId, draft.text);
           return !loseDraft && (draft.files > 0 || text) ? { files: draft.files, text } : null;
         };
         const before = loss();
@@ -895,26 +973,23 @@ export function createAppStore(
         }
         if (mine !== session || inPanel?.() === false) return null;
         if (!url) return CONNECT_MESSAGES.mcp_setup;
+        const late = held();
+        if (late) return late;
         const now = loss(); // the user may have gone on writing
         if (now) return now;
-        if (draft.text.trim() !== "") saveDraft(copy());
-        leaving = { thread };
+        const [user, at, { text: unsent }] = [userId(), get().currentThreadId, draft];
+        kept = { user, thread: at, text: unsent, saved: unsent.trim() !== "" && saveDraft(user, at, unsent) };
         window.location.assign(url.href);
         // Nothing says that the browser stays here after all: wait, then say so. The draft is
-        // still saved then, because a slow page may yet open.
+        // kept all the same: a slow page may yet open, and Back is followed by Forward.
         const stayed = await new Promise<boolean>((resolve) => {
           const end = (late: boolean) => {
             clearTimeout(timer);
             window.removeEventListener("pageshow", onShow);
             resolve(late);
           };
-          // The Back button can bring this page back as it was left, draft and all.
-          const onShow = (e: PageTransitionEvent) => {
-            if (!e.persisted) return;
-            leaving = null;
-            dropDraft();
-            end(false);
-          };
+          // The Back button can bring this page back as it was left.
+          const onShow = (e: PageTransitionEvent) => void (e.persisted && end(false));
           const timer = setTimeout(end, LEAVE_WAIT_MS, true);
           window.addEventListener("pageshow", onShow);
         });
@@ -927,10 +1002,25 @@ export function createAppStore(
 
       noteDraft(text, files) {
         draft = { text, files };
-        if (!leaving) return;
-        if (text.trim() === "") dropDraft();
-        // In another thread the copy stays what it was: that thread's.
-        else if (get().currentThreadId === leaving.thread) saveDraft({ user: userId(), thread: leaving.thread, text });
+        if (kept && !isFor(kept.user, get())) kept = null;
+        if (!kept || kept.text === text) return;
+        kept.text = text;
+        if (text.trim() === "") forgetDraft(kept.user, kept.thread);
+        else kept.saved = saveDraft(kept.user, kept.thread, text);
+      },
+
+      heldDraft: () => (kept && isFor(kept.user, get()) ? kept.text : ""),
+
+      giveBackDraft(text) {
+        const was = sending;
+        if (was?.text !== text) return false;
+        sending = null;
+        if (!isFor(was.user, get())) return true;
+        if (was.thread !== get().currentThreadId) return readDraft(was.user, was.thread) !== null || saveDraft(was.user, was.thread, text);
+        if (draft.text !== "") return true; // something new is being written
+        kept = { ...was, saved: saveDraft(was.user, was.thread, text) };
+        showDraft(text, "");
+        return true;
       },
 
       async mcpConnections() {
@@ -944,7 +1034,7 @@ export function createAppStore(
 
       async disconnect({ server, title }) {
         if (get().disconnecting !== null) return;
-        const mine = session;
+        const mine = (ending = {});
         const user = userId();
         set({ disconnecting: server });
         let why: string | null = null;
@@ -957,12 +1047,14 @@ export function createAppStore(
           // It may have worked all the same: the list says.
           else rows = await get().mcpConnections().catch(() => null);
         }
-        if (mine !== session) return;
+        // Signed out, or somebody else has signed in since: this is not theirs to know.
+        if (mine !== ending) return;
+        ending = null;
         const ok = why === null || rows?.find((r) => r.server === server)?.status === "not_connected";
         const unsure = !ok && !rows && !!get().user;
         const text = ok ? `${title} disconnected` : unsure ? `We can’t tell whether ${title} was disconnected. Please check in Connections.` : `Couldn’t disconnect ${title}. ${why}`;
-        if (get().user && userId() !== user) return set({ disconnecting: null });
-        set({ disconnecting: null, ...(get().connectionsShown ? { connectionsResult: { server, ok, text, rows } } : { notice: text }) });
+        // The session may be over: then it waits for the same user (see userChanged).
+        set({ disconnecting: null, ...(get().connectionsShown ? { connectionsResult: { user, server, ok, text, rows } } : { notice: text, noticeFor: { user, text } }) });
       },
 
       async stop() {
@@ -993,9 +1085,10 @@ export function createAppStore(
   });
   // The open thread lives in the URL hash, so a reload reopens it.
   store.subscribe((s, prev) => {
+    if (s.user !== prev.user) userChanged();
     if (s.currentThreadId === prev.currentThreadId) return;
     writeThreadHash(s.currentThreadId);
-    offerDraft();
+    threadChanged();
   });
   return store;
 }

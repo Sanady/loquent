@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { lossText, type DraftLoss } from "../state/draft";
-import { useAppStore } from "../storeContext";
+import { useApp, useAppStore } from "../storeContext";
 import type { CardProps } from "./registry";
 import { Badge, Card, text, useCard } from "./mcpCard";
 
@@ -22,6 +22,8 @@ export function Connect(props: CardProps) {
   // When the agent opened the card, its title is the model's, not Loquent's.
   const name = (!item.agentMade && text(args.title)) || server || "This service";
   const disabled = card.disabled || leaving;
+  // Leaving the page now would lose how that ends, as in the Connections panel.
+  const waiting = useApp((s) => s.disconnecting !== null);
   const connect = (loseDraft = false) =>
     void card.run(async () => {
       setLeaving(true);
@@ -52,7 +54,7 @@ export function Connect(props: CardProps) {
           <button type="button" className="lq-btn" disabled={disabled} onClick={stay}>
             Stay here
           </button>
-          <button type="button" className="lq-btn lq-btn-primary" disabled={disabled} onClick={() => connect(true)}>
+          <button type="button" className="lq-btn lq-btn-primary" disabled={disabled || waiting} onClick={() => connect(true)}>
             Leave and connect
           </button>
         </div>
@@ -61,10 +63,12 @@ export function Connect(props: CardProps) {
   } else {
     body = interactive && (
       <>
-        <p className="lq-widget-hint">You will leave this page to sign in, and come back here afterwards.</p>
+        <p className="lq-widget-hint">
+          {waiting ? "Another account is being disconnected. You can connect this one when that is done." : "You will leave this page to sign in, and come back here afterwards."}
+        </p>
         <div className="lq-widget-actions">
           {server && (
-            <button type="button" className="lq-btn lq-btn-primary" disabled={disabled} onClick={() => connect()}>
+            <button type="button" className="lq-btn lq-btn-primary" disabled={disabled || waiting} onClick={() => connect()}>
               <span>
                 Connect <bdi>{name}</bdi>
               </span>

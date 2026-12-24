@@ -1,5 +1,5 @@
-import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
-import { StrictMode, type ReactNode } from "react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { StrictMode, type ComponentType, type ReactNode } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { ApiError, type McpConnection } from "../api/client";
@@ -339,6 +339,134 @@ describe("ConnectionsPanel", () => {
     });
   });
 
+  describe("a disconnect and who is signed in", () => {
+    const user = (id: string) => ({ user: { id }, csrf: "" });
+    /** Ann confirms the disconnect; `end` settles it. The session can end meanwhile. */
+    async function ann() {
+      const del = held<void>();
+      const m = await mount(
+        { mcpDisconnect: del.fn, me: vi.fn(async () => user("ann")), login: vi.fn(async (name: string) => user(name)) },
+        { config: { auth: "password" } },
+      );
+      await open();
+      fireEvent.click(button("Disconnect GitHub"));
+      fireEvent.click(button("Yes, disconnect"));
+      const signIn = (name: string) => act(() => m.store.getState().login(name, "x"));
+      const end = (e?: unknown) => act(async () => (e ? del.calls[0].reject(e) : del.calls[0].resolve()));
+      return { ...m, del, signIn, end, expire: () => act(() => m.store.setState({ user: null })) };
+    }
+    const nothingShown = () => {
+      expect(screen.queryByRole("dialog")).toBeNull();
+      expect(document.body.textContent).not.toMatch(/disconnect/i);
+    };
+
+    it("refused with the session over: nobody else is told", async () => {
+      const { signIn, end } = await ann();
+      await end(new ApiError(401, "unauthorized"));
+      await signIn("bob");
+      nothingShown();
+      await signIn("ann");
+      nothingShown();
+    });
+
+    it("refused with the session over: the same user is told", async () => {
+      const { signIn, end } = await ann();
+      await end(new ApiError(401, "unauthorized"));
+      await signIn("ann");
+      expect((await within(item("GitHub")).findByRole("alert")).textContent).toMatch(/Couldn’t disconnect GitHub/);
+    });
+
+    it("that works after the session is over: nobody else is told", async () => {
+      const { signIn, end, expire } = await ann();
+      await expire();
+      await end();
+      await signIn("bob");
+      nothingShown();
+    });
+
+    it("that works after the session is over: the same user is told", async () => {
+      const { signIn, end, expire } = await ann();
+      await expire();
+      await end();
+      await signIn("ann");
+      expect(screen.getByText("GitHub disconnected")).toBeTruthy();
+    });
+
+    it("that ends with somebody else signed in: they are not told, and not held up", async () => {
+      const { api, signIn, end, expire } = await ann();
+      await expire();
+      await signIn("bob");
+      await open();
+      expect(status()).toBe("");
+      expect(button("Disconnect GitHub").disabled).toBe(false);
+      const own = held<void>();
+      api.mcpDisconnect.mockImplementation(own.fn);
+      fireEvent.click(button("Disconnect CRM"));
+      fireEvent.click(button("Yes, disconnect"));
+      await end();
+      expect(status()).toBe("Disconnecting CRM…"); // their own goes on
+      await act(async () => own.calls[0].resolve());
+      expect(status()).toBe("CRM disconnected");
+      expect(document.body.textContent).not.toContain("GitHub disconnected");
+    });
+
+    it("that ends after somebody else signed in, who does nothing: they are not told", async () => {
+      const { store, signIn, end, expire } = await ann();
+      await expire();
+      await signIn("bob");
+      await end();
+      nothingShown();
+      expect(store.getState()).toMatchObject({ notice: null, noticeFor: null, connectionsResult: null });
+    });
+
+    it("told on the page: the next user does not see it", async () => {
+      const { signIn, end, expire } = await ann();
+      fireEvent.keyDown(document, { key: "Escape" });
+      await end();
+      expect(screen.getByText("GitHub disconnected")).toBeTruthy();
+      await expire();
+      await signIn("bob");
+      nothingShown();
+    });
+  });
+
+  it("a restored draft survives a plugin that wraps the composer late", async () => {
+    const composer = () => screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+    const first = await mount({ mcpConnect: vi.fn(async () => ({ authorize_url: "https://auth.example.com/a" })) }, { address: "/#t=t1" });
+    await waitFor(() => expect(first.store.getState().busy).toBe(false));
+    fireEvent.change(composer(), { target: { value: "not sent yet" } });
+    await open();
+    const assign = watchLocation();
+    fireEvent.click(button("Connect Wiki"));
+    await waitFor(() => expect(assign).toHaveBeenCalled());
+    vi.unstubAllGlobals();
+    cleanup();
+
+    const registry = createPluginRegistry();
+    const { store } = await mount({}, { address: "/#t=t1&mcp=connected:gh", registry });
+    await waitFor(() => expect(composer().value).toBe("not sent yet"));
+    const old = composer();
+    act(() =>
+      createLq(store, registry).registerPart("composer", ({ Default, ...p }: { Default: ComponentType }) => <div data-testid="wrap"><Default {...p} /></div>, { mode: "wrap" }),
+    );
+    expect(within(screen.getByTestId("wrap")).getByRole("textbox")).toBe(composer());
+    expect(composer()).not.toBe(old);
+    expect(composer().value).toBe("not sent yet");
+  });
+
+  it("the warning of an old list goes with the list that a disconnect brings", async () => {
+    const { api, rows } = await mount({ mcpDisconnect: vi.fn(async () => Promise.reject(new ApiError(500, "http_error"))) });
+    await open();
+    api.mcpConnections.mockImplementationOnce(async () => Promise.reject(new TypeError("network")));
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await inPanel().findByText(/may be out of date/);
+    rows([row("gh", "not_connected", "GitHub"), ...ROWS.slice(1)]);
+    fireEvent.click(button("Disconnect GitHub"));
+    fireEvent.click(button("Yes, disconnect"));
+    await waitFor(() => expect(status()).toBe("GitHub disconnected"));
+    expect(inPanel().queryByText(/may be out of date/)).toBeNull();
+  });
+
   it("a connection that needs reconnecting can be disconnected too", async () => {
     const { api } = await mount();
     await open();
@@ -504,7 +632,7 @@ describe("ConnectionsPanel", () => {
   it("a result that comes while Appearance is open takes its place", async () => {
     const { store } = await mount();
     fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
-    act(() => store.setState({ connectionsResult: { server: "gh", ok: true, text: "GitHub connected" } }));
+    act(() => store.setState({ connectionsResult: { user: "u", server: "gh", ok: true, text: "GitHub connected" } }));
     await waitFor(() => expect(screen.getAllByRole("dialog").map((d) => d.getAttribute("data-lq-part"))).toEqual(["connections-panel"]));
     await waitFor(() => expect(status()).toBe("GitHub connected"));
   });

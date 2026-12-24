@@ -12,7 +12,7 @@ import { part } from "./parts";
 import { createLq, createPluginRegistry, PluginContext, readTokens, type Lq, type PluginRegistry } from "./plugins/api";
 import { loadPluginCss, loadPlugins, type Importer } from "./plugins/loader";
 import { Slot } from "./plugins/Slot";
-import { appStore, type AppStore } from "./state/store";
+import { appStore, isFor, noticeOf, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
 import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
 import { allowedThemes, previewTheme, useSystemDark } from "./theme";
@@ -56,7 +56,7 @@ function useMediaQuery(query: string): boolean {
 
 function Notice() {
   const store = useAppStore();
-  const notice = useApp((s) => s.notice);
+  const notice = useApp(noticeOf);
   useEffect(() => {
     if (!notice) return;
     const t = setTimeout(() => store.setState({ notice: null }), 8000);
@@ -356,7 +356,7 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
   const closeConnections = useCallback(() => setConnections(false), []);
 
   // Back from a sign-in that started in the Connections panel: it says how that went.
-  const signedIn = useApp((s) => s.connectionsResult !== null);
+  const signedIn = useApp((s) => s.connectionsResult !== null && isFor(s.connectionsResult.user, s));
   useEffect(() => {
     if (signedIn && canConnections) openConnections();
   }, [signedIn, canConnections, openConnections]);

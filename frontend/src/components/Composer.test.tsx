@@ -253,6 +253,12 @@ describe("a draft and leaving to sign in", () => {
   const detail = (id: string) => ({ thread: { id, title: "", updated_at: "" }, events: [], last_run: null });
   const connectable = { mcpConnect: vi.fn(async () => ({ authorize_url: "https://auth.example.com/a" })), thread: vi.fn(async (id: string) => detail(id)) };
   const assign = vi.fn();
+  /** Starting a run that the server doesn't answer, until `hold`'s function refuses it. */
+  const unanswered = (hold: (reject: (e: unknown) => void) => void) =>
+    // eslint-disable-next-line require-yield
+    vi.fn(async function* () {
+      await new Promise((_r, reject) => hold(reject));
+    });
   /** A page load at `hash`, signed in as `user`. */
   async function load(hash: string, user = "ann", over: Record<string, unknown> = {}) {
     cleanup();
@@ -289,14 +295,155 @@ describe("a draft and leaving to sign in", () => {
     ["it worked", "#t=t1&mcp=connected:gh"],
     ["it failed", "#t=t1&mcp=failed:gh"],
     ["the user went back", "#t=t1"],
-  ])("comes back once after %s", async (_n, hash) => {
+  ])("comes back after %s, until it is sent", async (_n, hash) => {
     const a = await load("#t=t1");
     type(a.box, "Unsent, 100 % <b>mine</b>");
     await leave(a.store);
     expect(assign).toHaveBeenCalledOnce();
     expect((await load(hash)).box.value).toBe("Unsent, 100 % <b>mine</b>");
+    const { box } = await load(hash, "ann", { startRun: unanswered(() => {}) }); // nothing was sent yet
+    expect(box.value).toBe("Unsent, 100 % <b>mine</b>");
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await act(async () => {});
+    expect(box.value).toBe("");
     expect(sessionStorage).toHaveLength(0);
     expect((await load(hash)).box.value).toBe("");
+  });
+
+  it("comes back as it was last edited, to a composer made anew and after a reload", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "first");
+    await leave(a.store);
+    const b = await load("#t=t1");
+    cleanup();
+    const again = renderComposer(b.store); // as when a plugin wraps the composer
+    expect(again.value).toBe("first");
+    type(again, "second");
+    cleanup();
+    expect(renderComposer(b.store).value).toBe("second");
+    const c = await load("#t=t1");
+    expect(c.box.value).toBe("second");
+    type(c.box, "");
+    type(c.box, "third");
+    expect((await load("#t=t1")).box.value).toBe("third");
+  });
+
+  it("that came back stays in its thread", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "for one");
+    await leave(a.store);
+    const { box, store } = await load("#t=t1");
+    type(box, "for one!");
+    await act(() => store.getState().openThread("t2"));
+    expect(box.value).toBe("");
+    type(box, "for two");
+    act(() => store.getState().newThread());
+    await act(() => store.getState().openThread("t1"));
+    expect(box.value).toBe("for two"); // what is being written is never replaced
+    type(box, "");
+    act(() => store.getState().newThread());
+    await act(() => store.getState().openThread("t1"));
+    expect(box.value).toBe("for one!");
+  });
+
+  it("changes with the thread when both have one", async () => {
+    for (const id of ["t1", "t2"]) {
+      const a = await load(`#t=${id}`);
+      type(a.box, `for ${id}`);
+      await leave(a.store);
+    }
+    const { box, store } = await load("#t=t1");
+    for (const id of ["t2", "t1", "t2"]) {
+      await act(() => store.getState().openThread(id));
+      expect(box.value).toBe(`for ${id}`);
+    }
+  });
+
+  it("is not taken for cleared by a composer that has yet to show it", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "mine");
+    await leave(a.store);
+    cleanup();
+    const store = createAppStore(a.api);
+    await store.getState().init();
+    store.getState().noteDraft("", 0); // rendered before the draft came, committed after
+    expect(renderComposer(store).value).toBe("mine");
+    expect((await load("#t=t1")).box.value).toBe("mine");
+  });
+
+  it("is there again when sending it failed, also to a composer made meanwhile", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "mine");
+    await leave(a.store);
+    let fail!: (e: unknown) => void;
+    const { box, store } = await load("#t=t1", "ann", { startRun: unanswered((reject) => (fail = reject)) });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await act(async () => {});
+    expect(box.value).toBe("");
+    expect(sessionStorage).toHaveLength(0);
+    cleanup();
+    const again = renderComposer(store);
+    expect(again.value).toBe("");
+    await act(async () => fail(new ApiError(429, "rate_limited")));
+    expect(again.value).toBe("mine");
+    expect((await load("#t=t1")).box.value).toBe("mine");
+  });
+
+  it("whose sending fails after the user went to another thread waits in its own", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "for one");
+    await leave(a.store);
+    let fail!: (e: unknown) => void;
+    const { box, store } = await load("#t=t1", "ann", { startRun: unanswered((reject) => (fail = reject)) });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await act(async () => {});
+    await act(() => store.getState().openThread("t2"));
+    await act(async () => fail(new ApiError(429, "rate_limited")));
+    expect(box.value).toBe("");
+    await act(() => store.getState().openThread("t1"));
+    expect(box.value).toBe("for one");
+  });
+
+  it("is kept for Back, Forward and then finishing the sign-in", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "mine");
+    await leave(a.store);
+    act(() => void window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
+    expect(a.box.value).toBe("mine");
+    type(a.box, "mine, longer");
+    expect((await load("#t=t1&mcp=connected:gh")).box.value).toBe("mine, longer");
+  });
+
+  it("that was sent meanwhile is not there when Back brings an older page", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "mine");
+    await leave(a.store);
+    sessionStorage.clear(); // as the page after the sign-in does when it sends the text
+    act(() => void window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
+    expect(a.box.value).toBe("");
+  });
+
+  it("of another thread is left alone by connecting, clearing the box and sending", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "for one");
+    await leave(a.store);
+    const b = await load("#t=t2");
+    type(b.box, "for two");
+    await leave(b.store);
+    type(b.box, "");
+    expect((await load("#t=t2")).box.value).toBe("");
+    expect((await load("#t=t1")).box.value).toBe("for one");
+  });
+
+  it("never reaches somebody who takes the session over", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "ann's secret");
+    await leave(a.store);
+    const { api, box, store } = await load("#t=t1");
+    api.me.mockImplementation(async () => ({ user: { id: "bob" }, csrf: "" }));
+    await act(() => store.getState().init());
+    expect(box.value).toBe("");
+    expect(JSON.stringify({ ...sessionStorage })).not.toContain("secret");
   });
 
   it("of a new chat comes back to a new chat", async () => {
@@ -380,18 +527,11 @@ describe("a draft and leaving to sign in", () => {
     expect(sessionStorage).toHaveLength(0);
   });
 
-  it("leaves nothing behind when the page did not leave, or Back brought it back", async () => {
+  it("leaves nothing behind when the page did not leave", async () => {
     const a = await load("#t=t1", "ann", { mcpConnect: vi.fn(async () => Promise.reject(new ApiError(502, "mcp_unavailable"))) });
     type(a.box, "mine");
     expect(await leave(a.store)).toMatch(/can’t be reached/);
     expect(sessionStorage).toHaveLength(0);
-    const b = await load("#t=t1");
-    type(b.box, "mine");
-    await leave(b.store);
-    expect(sessionStorage).toHaveLength(1);
-    act(() => void window.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true })));
-    expect(sessionStorage).toHaveLength(0);
-    expect(b.box.value).toBe("mine");
   });
 
   it("asks when files are attached, also ones added while the server was asked", async () => {

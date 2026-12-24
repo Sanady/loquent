@@ -26,7 +26,7 @@ export function Composer() {
   const allowedTypes = useApp((s) => s.config?.allowed_upload_types);
   const threadId = useApp((s) => s.currentThreadId);
 
-  const [text, setText] = useState("");
+  const [text, setText] = useState(() => store.getState().heldDraft());
   const [files, setFiles] = useState<File[]>([]);
   const [fileError, setFileError] = useState<string | null>(null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
@@ -45,7 +45,7 @@ export function Composer() {
   const kept = useApp((s) => s.restoredDraft);
   useEffect(() => {
     if (kept === null) return;
-    setText((t) => (t === "" ? kept : t));
+    setText((t) => (t === kept.over ? kept.text : t));
     store.setState({ restoredDraft: null });
   }, [kept, store]);
 
@@ -117,8 +117,10 @@ export function Composer() {
       .then((sent) => {
         // Accepted, then not sent after all (an upload or the start failed, or Stop): give the
         // draft back unless the user has started a new one meanwhile.
-        if (sent || !cleared || !mounted.current) return;
-        setText((t) => (t === "" ? draftText : t));
+        if (sent || !cleared) return;
+        const back = store.getState().giveBackDraft(draftText);
+        if (!mounted.current) return;
+        if (!back) setText((t) => (t === "" ? draftText : t));
         setFiles((f) => (f.length === 0 ? draftFiles : f));
       })
       .finally(unsub);
