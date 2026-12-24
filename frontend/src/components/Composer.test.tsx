@@ -1,4 +1,5 @@
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { flushSync } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError } from "../api/client";
 import { StoreProvider } from "../storeContext";
@@ -686,5 +687,77 @@ describe("a draft and leaving to sign in", () => {
     void b.store.getState().connect("gh", { loseDraft: true });
     await act(async () => {});
     expect(assign).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe("Stop and Send share a place: one press on Stop never sends", () => {
+  /** A reply is running, and `text` is written meanwhile. */
+  function running(text = "next") {
+    const send = vi.fn(async () => false);
+    const stop = vi.fn(async () => store.setState({ view: view([], "idle") }));
+    const store: AppStore = readyStore({ view: view([userMsg("u1", "x")], "running"), send, stop });
+    const box = renderComposer(store);
+    fireEvent.change(box, { target: { value: text } });
+    return { store, send, stop, box, end: () => act(() => store.setState({ view: view([], "idle") })) };
+  }
+  const button = (name: "Stop response" | "Send message") => screen.getByRole("button", { name }) as HTMLButtonElement;
+
+  it("a click that ends the reply at once does not go on to send", () => {
+    const { store, send, stop } = running();
+    // The browser renders before it carries out what a click does by itself: so does this.
+    store.subscribe(() => flushSync(() => {}));
+    fireEvent.click(button("Stop response"));
+    expect(stop).toHaveBeenCalledTimes(1);
+    expect(button("Send message").disabled).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["pointer", (b: HTMLElement) => fireEvent.pointerDown(b)],
+    ["Space", (b: HTMLElement) => fireEvent.keyDown(b, { key: " " })],
+  ])("a press that began on Stop (%s) and ends on Send does nothing; the next one sends", (_name, down) => {
+    const { send, stop, end } = running();
+    down(button("Stop response"));
+    end();
+    fireEvent.click(button("Send message"));
+    expect(send).not.toHaveBeenCalled();
+    expect(stop).not.toHaveBeenCalled();
+    down(button("Send message"));
+    fireEvent.click(button("Send message"));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it("Enter held down is one press, on the button and in the box", () => {
+    const { send, box, end } = running();
+    // Not prevented: the browser clicks the button.
+    expect(fireEvent.keyDown(button("Stop response"), { key: "Enter" })).toBe(true);
+    end();
+    expect(fireEvent.keyDown(button("Send message"), { key: "Enter", repeat: true })).toBe(false);
+    expect(fireEvent.keyDown(box, { key: "Enter", repeat: true })).toBe(false);
+    expect(send).not.toHaveBeenCalled();
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["next", ""])("the focus on Stop moves to the box when the reply ends (written meanwhile: %j)", (text) => {
+    const { box, end } = running(text);
+    act(() => button("Stop response").focus());
+    end();
+    expect(document.activeElement).toBe(box);
+  });
+
+  it("the focus on Send stays on the button when it turns into Stop", () => {
+    const { store, end } = running();
+    end();
+    act(() => button("Send message").focus());
+    act(() => store.setState({ starting: true }));
+    expect(document.activeElement).toBe(button("Stop response"));
+  });
+
+  it("focus elsewhere stays where it is when the reply ends", () => {
+    const { end } = running();
+    act(() => (document.activeElement as HTMLElement).blur());
+    end();
+    expect(document.activeElement).toBe(document.body);
   });
 });
