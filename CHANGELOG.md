@@ -1,5 +1,20 @@
 # Changelog
 
+## [0.3.0](https://github.com/Sanady/loquent/compare/v0.2.0...v0.3.0) (2026-12-24)
+
+
+### Features
+
+* MCP servers with approvals, OAuth sign-in, elicitation and `loquent mcp check` ([c898aaa](https://github.com/Sanady/loquent/commit/c898aaa17ad535cff03c581d92bb3aa5904e804b))
+
+
+### Bug Fixes
+
+* accept agents with type-checking-only hints on Python 3.14 ([c898aaa](https://github.com/Sanady/loquent/commit/c898aaa17ad535cff03c581d92bb3aa5904e804b))
+* **ui:** clear the chat when another user signs in ([c898aaa](https://github.com/Sanady/loquent/commit/c898aaa17ad535cff03c581d92bb3aa5904e804b))
+* **ui:** deleting a chat needs a second key press ([c898aaa](https://github.com/Sanady/loquent/commit/c898aaa17ad535cff03c581d92bb3aa5904e804b))
+* **ui:** stop never sends the message again ([c898aaa](https://github.com/Sanady/loquent/commit/c898aaa17ad535cff03c581d92bb3aa5904e804b))
+
 ## [0.2.0](https://github.com/Sanady/loquent/compare/v0.1.0...v0.2.0) (2026-12-06)
 
 
