@@ -112,6 +112,7 @@ not affiliated with Chainlit.
 | Other auth callbacks (header auth, custom logic) | A custom `authenticator=` object (see [Extending Loquent](#extending-loquent)). |
 | Files attached to a message | `ctx.files`, each with `name`, `content_type`, `size` and an async `read()`. |
 | Theme and branding in the config file, `custom_css`, `public/theme.json` | Four built-in [themes](#themes), plus `app_name`, `logo_path`, `theme`, `custom_css_path` and `hide` (see [Moving a Chainlit theme](#moving-a-chainlit-theme)). |
+| `@cl.on_mcp_connect` and `config.toml`'s `[features.mcp]`: users add servers in the chat, and your handler lists and calls the tools through the session | A [config file](#mcp-servers) of servers that you choose. Loquent offers their tools to the model, runs the calls and asks the user before a tool changes something. A Python function calls them with `ctx.mcp`. |
 | Custom elements (JSX in `public/elements`) | [Plugins](#plugins): React components or Web Components in `plugins_dir`, with no build step. |
 
 A step, as a plain function:
@@ -340,8 +341,357 @@ The optional second parameter, `ctx`, also carries:
   hash). With `auth=none` it is the single local user.
 - `ctx.files`: attachments on the latest message, each with `name`, `content_type`, `size`
   and an async `read()`
+- `ctx.mcp`: the [MCP servers](#mcp-tools-from-a-python-function), or `None`
 - `ctx.forwarded_props`: `{"user": ..., "headers": ..., "query": ...}`. `query` is the page's
   URL query string, and `headers` holds the request headers listed in `forward_headers`.
+
+## MCP servers
+
+Give your agent the tools of [MCP](https://modelcontextprotocol.io) servers. Loquent connects to
+the servers, offers their tools to the model, asks the user before a tool changes something, and
+runs the calls on the server. Models behind a URL (OpenAI-compatible or AG-UI) and custom
+adapters are offered the tools as `<server>__<tool>`. A plain Python function calls them itself,
+with [`ctx.mcp`](#mcp-tools-from-a-python-function).
+
+```bash
+pip install "loquent[mcp]"
+```
+
+A small server to try it with:
+
+```python
+# bookshop.py
+from mcp.server import MCPServer
+from mcp.types import ToolAnnotations
+
+mcp = MCPServer("Bookshop", log_level="WARNING")
+
+
+@mcp.tool(annotations=ToolAnnotations(read_only_hint=True))
+def search_books(query: str) -> str:
+    """Search the catalog by title."""
+    return "\n".join(t for t in ("Dune", "Neuromancer") if query.lower() in t.lower())
+
+
+@mcp.tool()
+def order_book(title: str) -> str:
+    """Order a book."""
+    return f"Ordered {title}."
+
+
+if __name__ == "__main__":
+    mcp.run()
+```
+
+List it in a config file, `mcp.json`:
+
+```json
+{
+  "mcpServers": {
+    "shop": { "command": "python", "args": ["bookshop.py"] }
+  }
+}
+```
+
+Check it, then serve it:
+
+```bash
+loquent mcp check --mcp mcp.json
+loquent serve https://api.openai.com/v1 --model gpt-4o --api-key-env OPENAI_API_KEY --mcp mcp.json
+```
+
+`loquent mcp check` connects to every server and lists its tools, each with its
+[rule](#which-calls-need-approval):
+
+```text
+shop  ok, 2 tools
+  auto  search_books  marked read-only by the server
+  ask   order_book    not marked read-only by the server
+```
+
+It reads the same `LOQUENT_*` variables as the app, so run it with the app's environment. Its
+exit code is 0 when all is well, 1 when a server failed, and 2 when the configuration is wrong.
+For servers that take each user's own account it only looks up the sign-in service.
+
+### The config file
+
+Pass the file with `--mcp PATH`, `mcp_config=` or `LOQUENT_MCP_CONFIG`. It is read at startup.
+A server name is a lowercase letter followed by up to 31 lowercase letters, digits, `-` or `_`.
+Keys that Loquent doesn't know are refused.
+
+| Key | Default | What it does |
+|---|---|---|
+| `command` | | Program to start; Loquent talks to it over stdin and stdout. Set this or `url`. |
+| `args` | `[]` | Its arguments. |
+| `env` | `{}` | Its environment variables. It gets these and `PATH`, but nothing else of Loquent's own environment (on Windows, also a few system variables). |
+| `url` | | Address of a Streamable HTTP server. `https` only, except on loopback. |
+| `headers` | `{}` | Headers for every request. Not together with `auth`. |
+| `auth` | none | How to sign in to a `url` server; see [below](#signing-in-to-a-server). |
+| `approval` | unset | `auto`, `ask` or `deny`, for the tools no other rule decides on. |
+| `tools` | `{}` | Lists of tool names under `deny`, `ask` and `allow`, with `*` and `?` as wildcards. Case counts. |
+| `timeout_s` | `60` | Longest wait for connecting, and for a call, in seconds. |
+| `max_result_kb` | `100` | Largest tool result given to the model; the rest is cut off. |
+
+`${VAR}` takes a value from the environment, so that secrets stay out of the file. It works in
+`env`, `url`, `headers`, `auth.headers`, `auth.client_id` and `auth.client_secret`, not in
+`command` or `args`. A variable that isn't set stops the app from starting. For a literal
+`${VAR}`, write `$${VAR}`.
+
+In Python, pass the servers to `App`. Servers from the file and from `mcp_servers=` are used
+together:
+
+```python
+import os
+from collections import Counter
+
+from loquent import App, HeaderAuth, MCPServer
+
+calls: Counter[str] = Counter()
+
+
+async def fifty_a_day(user, server, tool) -> bool:
+    """At most 50 tool calls per user (in this process, until it restarts)."""
+    who = user.id if user else ""
+    calls[who] += 1
+    return calls[who] <= 50
+
+
+search = MCPServer(
+    name="search",
+    url="https://search.example.com/mcp",
+    auth=HeaderAuth(headers={"Authorization": f"Bearer {os.environ['SEARCH_TOKEN']}"}),
+    tools={"deny": ["delete_*"]},
+)
+
+app = App(agent, mcp_servers=[search], tool_limiter=fifty_a_day)
+```
+
+### Signing in to a server
+
+**Fixed headers**, the same for every chat user:
+
+```json
+{
+  "mcpServers": {
+    "search": {
+      "url": "https://search.example.com/mcp",
+      "auth": {
+        "type": "headers",
+        "headers": { "Authorization": "Bearer ${SEARCH_TOKEN}" }
+      }
+    }
+  }
+}
+```
+
+**OAuth for the app:** one service account that all chat users share (client credentials).
+
+```json
+{
+  "mcpServers": {
+    "crm": {
+      "url": "https://crm.example.com/mcp",
+      "auth": {
+        "type": "oauth",
+        "for": "app",
+        "client_id": "${CRM_CLIENT_ID}",
+        "client_secret": "${CRM_CLIENT_SECRET}",
+        "issuer": "https://login.example.com"
+      }
+    }
+  }
+}
+```
+
+`issuer` is optional here, but set it: the client secret then goes only to that sign-in service.
+`scope` and `token_endpoint_auth_method` (`client_secret_basic`, the default, or
+`client_secret_post`) are optional.
+
+**OAuth for each user:** everyone connects their own account.
+
+```json
+{
+  "mcpServers": {
+    "tracker": {
+      "url": "https://tracker.example.com/mcp",
+      "auth": { "type": "oauth", "for": "user", "scope": "issues:read issues:write" }
+    }
+  }
+}
+```
+
+This needs:
+
+- `LOQUENT_PUBLIC_URL`, the address users open, such as `https://chat.example.com`. Sign-ins come
+  back to `<public_url>/api/mcp/oauth/callback`; that is the redirect URL to give the provider if
+  it asks for one.
+- `LOQUENT_SECRET_KEY`, which encrypts the tokens (see [below](#mcp-and-secret_key)).
+- no `insecure_no_auth`: every visitor would share one account.
+
+Without a `client_id`, Loquent introduces itself to the provider, by a client metadata document
+(when `public_url` is `https`) or by dynamic registration. If the provider supports neither,
+register Loquent there and set `auth.client_id`, plus `auth.client_secret` if you get one.
+
+**`auth.issuer`** names the sign-in service you trust, so that a server can't quietly send your
+users or your client secret elsewhere. For servers with an account per user it is required:
+
+- together with `auth.client_secret`
+- when the provider doesn't advertise support for the `iss` parameter (RFC 9207), or when the
+  sign-in service has a private IP address
+
+You don't have to look it up: `loquent mcp check` prints the line to add, and so does the server
+log when a user tries to connect. Make sure that it names the service you expect before you add
+it.
+
+**Anything else:** in Python, `auth=` also takes your own `httpx2.Auth` object (from `httpx2`, the
+HTTP client of the MCP SDK, not from `httpx`).
+
+### Which calls need approval
+
+The first rule that fits decides:
+
+1. The tool matches `tools.deny`: it is never offered.
+2. It matches `tools.ask`: the user is asked.
+3. There is a `tools.allow` list and the tool isn't on it: never offered.
+4. The server has an `approval`: that applies.
+5. The server marks the tool as read-only: it runs by itself.
+6. Otherwise the user is asked.
+
+**An allow list doesn't approve anything.** It only limits which tools are offered. To let tools
+run by themselves, set `approval`:
+
+```json
+{
+  "mcpServers": {
+    "tracker": {
+      "url": "https://tracker.example.com/mcp",
+      "approval": "auto",
+      "tools": {
+        "allow": ["search_*", "get_*", "create_issue"],
+        "ask": ["create_issue"]
+      }
+    }
+  }
+}
+```
+
+Here searching runs by itself, `create_issue` asks, and everything else is out of reach.
+
+- The approval card shows the exact arguments. One approval covers that one call, on that server
+  and with the account that was connected when the card was shown. There is no "always allow".
+- Retry and Regenerate ask again.
+- Arguments of more than 100,000 characters can't be approved, so the call fails.
+- Rule 5 trusts what the server says about its own tools. Loquent keeps the list of tools for up
+  to 5 minutes, so it can act on an old mark for that long. `ask` and `deny` in your
+  configuration always apply.
+- With [widgets](#interactive-widgets) off, nobody can be asked, so tools that need approval
+  aren't offered.
+
+### Connections
+
+While a user hasn't connected their account, the model is offered a `loquent_connect` tool instead
+of that server's tools. When it calls that, the chat shows a Connect card. The user signs in at the provider, comes back to the chat, and the reply goes on. The **Connections**
+button in the header lists these servers, to connect or disconnect them at any time.
+Disconnecting deletes the user's tokens from the store and asks the provider to revoke them.
+
+### Questions from a server
+
+A tool can ask the user for more (elicitation): a flat form, or an `https` page to open. The chat
+shows the question as a card, and the call goes on with the answer. Loquent supports the way of
+the MCP 2026-07-28 specification, where the question is the result of the call, and at most 5
+questions per call. Sampling and roots are not supported.
+
+### MCP tools from a Python function
+
+A function gets the servers in `ctx.mcp` (`None` when there are none). It is for `async`
+functions only.
+
+```python
+from loquent import NotConnected, ToolDeclined
+
+
+async def agent(messages, ctx):
+    try:
+        found = await ctx.mcp.call("shop", "search_books", {"query": messages[-1].content})
+        if found.is_error or not found.text:
+            yield "I found nothing."
+            return
+        title = found.text.splitlines()[0]
+        order = await ctx.mcp.call("shop", "order_book", {"title": title}, approve=True)
+    except ToolDeclined:
+        yield "Okay, I won't order it."
+    except NotConnected as e:
+        yield e.connect()  # shows the Connect card and ends the reply
+    else:
+        yield order.text
+```
+
+- `approve=True` shows the approval card when the call needs one. Without it, the call raises
+  `ApprovalRequired`; `yield e.request` shows the card.
+- **The function runs again from the top** after each card. Calls that were completed return their
+  stored result and don't run twice. Text you yield before a call that pauses is shown again, so
+  yield it after the call.
+- A call is recognised by its server, tool and arguments. If the arguments differ on every run
+  (a time, a random id), give the call a name with `key="log"`. In a loop, use a key per item,
+  such as `key=f"mail-{address}"`. Under the same key, changed arguments are ignored until the
+  user's next message.
+- Calls run one at a time, also inside `asyncio.gather`.
+- `await ctx.mcp.tools()` lists the tools. `resources(server)`, `read(server, uri)`,
+  `prompts(server)` and `prompt(server, name, arguments)` give the rest; they are fetched anew
+  every time the function runs.
+
+### Limits and logs
+
+- `max_tool_steps` limits the tool calls in one run (10 by default).
+- `tool_limiter=` is your own limit: `async (user, server, tool) -> bool`, called before each
+  call. After `False` the model is told that it is rate limited. If your function raises, the
+  call is refused.
+- Neither counts the resources and prompts a function reads through `ctx.mcp`.
+- Each call is logged on the `loquent.mcp` logger with its server, tool, user, duration and
+  outcome, but not its arguments. The level is `INFO`, so turn that on, for example with
+  `logging.basicConfig(level=logging.INFO)`. What a `command` server writes to stderr is logged
+  at `DEBUG`.
+
+**A call can run twice in one case.** If Loquent crashes, or stalls for more than 30 seconds,
+during a call, it can't know whether the call went through. The reply is marked as interrupted,
+and Retry may make the same call again, after asking again if it needs approval.
+
+### What is masked
+
+Loquent replaces secrets with `***` in tool results, errors and logs:
+
+- every value that came from `${VAR}`
+- `client_secret`, OAuth tokens and a password in `url`
+- other headers, `env` values and `url` query values, but only if their name is `cookie` or
+  contains `token`, `key`, `secret`, `password` or `auth`
+
+Not masked: values shorter than 4 characters, and other values you write into the file or into
+Python code. With your own `httpx2.Auth`, only what it puts in the `Authorization` header is
+masked. A secret it sends in another header or in the address is not.
+
+### MCP and `secret_key`
+
+`secret_key` encrypts the users' tokens in the store, and signs open approvals and questions. Use
+a long random value, and the same one on every replica.
+
+- **Without one**, servers with an account per user are refused at startup. For the others,
+  approvals that are open when the app restarts ask again, and open questions expire.
+- **When you change it**, everyone is disconnected and has to connect again. Open approvals ask
+  again, and open questions expire.
+
+### MCP security notes
+
+- **Only add servers you trust.** A hostile server can send users to a sign-in page of its own,
+  make Loquent look up internal host names, and put misleading text in its answers.
+- **Tool output is untrusted input for the model.** A web page or an issue that a tool reads can
+  contain instructions, and the model may follow them (prompt injection). Keep `ask` on tools
+  that send, change or delete something, and be careful with `approval: "auto"`.
+- **A `command` server is a program with the rights of Loquent.** It can read the same files.
+- **Tokens stay on the server.** They are encrypted in the store (AES-256-GCM) and never sent to
+  the browser.
+- **CSS can cover the approval cards**, whether it is yours, a plugin's or a user's own, so it
+  must come from a source you trust. The Approve, Connect and question cards take their style from
+  tokens only; other CSS doesn't reach inside them.
 
 ## Mounting in FastAPI
 
@@ -961,7 +1311,7 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `files_dir` | `LOQUENT_FILES_DIR` |  | `./loquent-files` | Directory for uploaded files. |
 | `auth` | `LOQUENT_AUTH` | `--auth` | `none` | `none` or `password`. |
 | `insecure_no_auth` | `LOQUENT_INSECURE_NO_AUTH` | `--insecure-no-auth` | `false` | Allow `auth=none` on a non-localhost bind, and serve non-loopback clients. |
-| `secret_key` | `LOQUENT_SECRET_KEY` |  | unset | Signs sessions and file URLs. Required for `auth=password` (also by `App`) and for multiple workers or replicas. Unset: a random key per process. |
+| `secret_key` | `LOQUENT_SECRET_KEY` |  | unset | Signs sessions and file URLs. Required for `auth=password` (also by `App`) and for multiple workers or replicas, and for MCP servers with an account per user, whose tokens it encrypts (see [MCP and `secret_key`](#mcp-and-secret_key)). Unset: a random key per process. |
 | `cors_origins` | `LOQUENT_CORS_ORIGINS` |  | `[]` | Origins allowed to call the API cross-origin (with credentials). |
 | `frame_ancestors` | `LOQUENT_FRAME_ANCESTORS` |  | `[]` | CSP `frame-ancestors` sources allowed to embed the UI in an iframe. Empty: `'none'`. |
 | `max_upload_mb` | `LOQUENT_MAX_UPLOAD_MB` |  | `20` | Largest accepted upload, in MB. |
@@ -978,7 +1328,7 @@ environment variables are JSON, for example `LOQUENT_CORS_ORIGINS='["https://app
 | `lock_tokens` | `LOQUENT_LOCK_TOKENS` |  | `[]` | Color tokens users may not change, such as `["accent"]` (see [Locking brand tokens](#locking-brand-tokens)). |
 | `max_user_css_kb` | `LOQUENT_MAX_USER_CSS_KB` |  | `64` | Largest user stylesheet, in KB (at most 512). |
 | `plugins_dir` | `LOQUENT_PLUGINS_DIR` | `--plugins-dir` | unset | Folder of UI plugins (`.js`/`.mjs`, with optional `<name>.css` and `<name>.tools.json`), read at startup and served publicly at `/plugins/<file>`. Never put secrets in it. Widget tool names and descriptions in `.tools.json` are sent to the model as written, so treat plugin files as trusted code. See [Plugins](#plugins). |
-| `mcp_config` | `LOQUENT_MCP_CONFIG` | `--mcp PATH` | unset | JSON file of MCP servers (the `mcpServers` shape). Needs the `loquent[mcp]` extra (`pip install "loquent[mcp]"`). |
+| `mcp_config` | `LOQUENT_MCP_CONFIG` | `--mcp PATH` | unset | JSON file of MCP servers (the `mcpServers` shape). Needs the `loquent[mcp]` extra (`pip install "loquent[mcp]"`). See [MCP servers](#mcp-servers). |
 | `public_url` | `LOQUENT_PUBLIC_URL` |  | unset | Public base URL without a trailing slash, such as `https://chat.example.com`; `https` only (`http` for loopback). Required for per-user MCP OAuth servers. |
 | `max_tool_steps` | `LOQUENT_MAX_TOOL_STEPS` |  | `10` | Most MCP tool calls in one run, from 1 to 50. |
 | `forward_headers` | `LOQUENT_FORWARD_HEADERS` |  | `[]` | Request headers passed to the agent in `ctx.forwarded_props["headers"]`. `Cookie`, `Authorization` and `X-Loquent-CSRF` are never forwarded. |
@@ -1091,6 +1441,19 @@ app = App(
 - **`rate_limiter=`**: `async (request, user) -> bool`, called before every run start,
   upload and appearance save (`PUT /api/prefs`); `False` is answered
   `429 {"error": "rate_limited"}`.
+- **`mcp_servers=`** and **`tool_limiter=`**: MCP servers and your own limit on tool calls (see
+  [MCP servers](#the-config-file)).
+
+A store of your own needs a few things for [MCP servers](#mcp-servers):
+
+- `finish_run` takes a `heartbeat_at=` keyword: when it is given, end the run only if its
+  heartbeat is still that one, checked in the same atomic step. A store written for 0.2 works
+  without it, and Loquent logs a warning once. What remains is a rare race: a run that stalled
+  and wakes up just as it is marked interrupted can go on, so that after Retry a tool call runs
+  twice.
+- For servers with an account per user: `get_mcp_secret`, `set_mcp_secret`, `delete_mcp_secret`,
+  `pop_mcp_secret` (read and delete in one atomic step) and `list_mcp_secret_servers`. Their
+  signatures are in `loquent.store.Store`; the values they get are already encrypted.
 
 ## FAQ
 
@@ -1153,6 +1516,12 @@ Users can also pick their own theme, accent and CSS ([Let users personalise](#le
 Yes, as [plugins](#plugins): JavaScript modules in `plugins_dir` that wrap or replace parts of
 the UI, add header buttons and draw widgets for your agent's tools. They use the app's own
 React, or register a custom element, and need no build step.
+
+### Can my agent use MCP servers?
+
+Yes. List them in a JSON file and pass it with `--mcp`. Loquent offers their tools to the model,
+asks the user before a tool changes something, and lets users connect their own accounts. See
+[MCP servers](#mcp-servers).
 
 ### Do I need Node.js or React?
 

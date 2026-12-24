@@ -2,13 +2,22 @@
 
 import ast
 import importlib
+import json
+import os
 import re
+import sys
 from pathlib import Path
 
 import pytest
 
+from loquent import App, runner
 from loquent.cli import main
+from loquent.mcp.config import MCPServer, OAuthUser, load_mcp_config, validate_mcp
 from loquent.settings import Settings
+from loquent.store.sqlite import SqliteStore
+
+sys.path.insert(0, str(Path(__file__).parent / "server"))
+from srv import new_client, run_message, sse_events, started
 
 README = (Path(__file__).resolve().parent.parent / "README.md").read_text(encoding="utf-8")
 # `--lq-*` and `--lqi-*` are CSS variables, not flags.
@@ -41,6 +50,14 @@ def _help(capsys, *argv: str) -> str:
     return capsys.readouterr().out
 
 
+def _mcp_guide() -> str:
+    return README[README.index("\n## MCP servers\n") : README.index("\n## Mounting in FastAPI\n")]
+
+
+def _mcp_blocks(language: str) -> list[str]:
+    return re.findall(rf"^```{language}\n(.*?)^```", _mcp_guide(), re.DOTALL | re.MULTILINE)
+
+
 def _python_blocks() -> list[str]:
     return re.findall(r"^```python\n(.*?)^```", README, flags=re.DOTALL | re.MULTILINE)
 
@@ -49,6 +66,7 @@ def test_every_documented_cli_flag_exists(capsys):
     helps = {
         "loquent serve": _help(capsys, "serve"),
         "loquent user add": _help(capsys, "user", "add"),
+        "loquent mcp check": _help(capsys, "mcp", "check"),
     }
     checked = 0
     for line in README.splitlines():
@@ -129,6 +147,7 @@ def test_python_imports_resolve():
         "## Coming from Chainlit?",
         "## Use with OpenAI, Ollama, vLLM and AG-UI agents",
         "## Loquent vs Chainlit, Gradio and Open WebUI",
+        "## MCP servers",
         "## FAQ",
         "## Themes",
         "## Let users personalise",
@@ -201,3 +220,84 @@ def test_plugin_guide_states_the_rules():
     for text in ("Never put secrets in plugins", "16 KB", "`loquent_`", "ignoring case"):
         assert text in plugins, text
     assert "ui.ask(PluginWidget(" in plugins
+
+
+# --- the MCP guide ---------------------------------------------------------------------
+
+
+@pytest.fixture
+def bookshop(tmp_path, monkeypatch) -> Path:
+    """The guide's first example, as the reader would have it: bookshop.py and mcp.json."""
+    (tmp_path / "bookshop.py").write_text(_mcp_blocks("python")[0], encoding="utf-8")
+    (tmp_path / "mcp.json").write_text(_mcp_blocks("json")[0], encoding="utf-8")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}{os.pathsep}{os.environ['PATH']}")
+    return tmp_path / "mcp.json"
+
+
+def test_every_mcp_config_example_is_valid(tmp_path):
+    blocks = _mcp_blocks("json")
+    assert len(blocks) >= 4
+    path = tmp_path / "mcp.json"
+    settings = Settings(public_url="https://chat.example.com", secret_key="k" * 40)
+    for block in blocks:
+        variables = {name: f"value of {name}" for name in re.findall(r"\$\{(\w+)\}", block)}
+        path.write_text(block, encoding="utf-8")
+        servers = load_mcp_config(path, variables)
+        assert servers
+        validate_mcp(servers, settings, auth_kind="password", insecure_no_auth=False)
+    kinds = {json.dumps(s["auth"].get("for", s["auth"]["type"])) for b in blocks
+             for s in json.loads(b)["mcpServers"].values() if "auth" in s}  # fmt: skip
+    assert kinds == {'"headers"', '"app"', '"user"'}
+
+
+def test_the_first_mcp_example_and_its_check(bookshop, capsys):
+    assert main(["mcp", "check", "--mcp", "mcp.json"]) == 0
+    out = capsys.readouterr().out
+    shown = re.search(r"^```text\n(.*?)^```", _mcp_guide(), re.DOTALL | re.MULTILINE)
+    assert shown is not None and out == shown.group(1)
+
+
+async def test_the_ctx_mcp_example_runs(bookshop, monkeypatch):
+    monkeypatch.setattr(runner, "CANCEL_POLL_S", 0.01)
+    source = next(b for b in _mcp_blocks("python") if "ctx.mcp" in b)
+    scope: dict = {}
+    exec(compile(source, "README", "exec"), scope)  # noqa: S102  (our own README)
+    app = App(scope["agent"], mcp_config=bookshop, store=SqliteStore(":memory:"))
+    async with app.lifespan(), new_client(app) as c:
+        c.headers["X-Loquent-CSRF"] = ""
+
+        def said(events):
+            return "".join(e["delta"] for e in events if e["type"] == "TEXT_MESSAGE_CONTENT")
+
+        for approved, reply in ((True, "Ordered"), (False, "Okay, I won't order it.")):
+            events = sse_events(await run_message(c, "dune"))
+            (card,) = events[-1]["outcome"]["pendingToolCallIds"]
+            assert said(events) == "dune"
+            answer = {"type": "tool_result", "tool_call_id": card, "answer": {"approved": approved}}
+            body = {"thread_id": started(events)["threadId"], "input": answer}
+            events = sse_events(await c.post("/api/runs", json=body))
+            assert reply in said(events), events
+
+
+async def test_the_python_setup_example_runs(monkeypatch):
+    monkeypatch.setenv("SEARCH_TOKEN", "a-token")
+    source = next(b for b in _mcp_blocks("python") if "tool_limiter=" in b)
+    scope: dict = {"agent": lambda messages: "hi"}
+    exec(compile(source, "README", "exec"), scope)  # noqa: S102  (our own README)
+    assert [s.name for s in scope["app"].mcp_servers] == ["search"]
+    allowed = [await scope["fifty_a_day"](None, "search", "web_search") for _ in range(51)]
+    assert allowed == [True] * 50 + [False]
+
+
+def test_the_mcp_guide_names_real_things():
+    guide = _mcp_guide()
+    keys = set(re.findall(r"^\| `(\w+)` \|", guide, re.MULTILINE))
+    assert keys == set(MCPServer.model_fields) - {"name"}
+    for name in ("issuer", "client_secret"):
+        assert name in OAuthUser.model_fields and f"`auth.{name}`" in guide
+    from loquent.store import Store
+
+    for method in set(re.findall(r"`(\w*mcp_secret\w*)`", README)) | {"finish_run"}:
+        assert hasattr(Store, method), method
+        assert f"`{method}`" in README
