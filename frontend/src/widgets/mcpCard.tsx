@@ -7,9 +7,26 @@ import widgetCss from "../styles/components/widget.css?inline";
 import { AnswerIssueNote, Shell, useAnswer } from "./common";
 import type { CardProps } from "./registry";
 
-// Constructed, because a Content-Security-Policy never blocks that, unlike a <style> element.
-const sheet = new CSSStyleSheet();
-sheet.replaceSync(controlsCss + widgetCss + mcpCss);
+const css = controlsCss + widgetCss + mcpCss;
+/** What every card adopts, made with the first one; null where the browser can't. */
+let sheet: CSSStyleSheet | null | undefined;
+
+/**
+ * Give a card's shadow root its styles: a constructed stylesheet, because a
+ * Content-Security-Policy never blocks that, else (older browsers) a <style> element.
+ */
+function addStyles(root: ShadowRoot) {
+  if (sheet === undefined) {
+    try {
+      sheet = new CSSStyleSheet();
+      sheet.replaceSync(css);
+    } catch {
+      sheet = null;
+    }
+  }
+  if (sheet && "adoptedStyleSheets" in root) root.adoptedStyleSheets = [sheet];
+  else if (!root.querySelector("style")) root.appendChild(document.createElement("style")).textContent = css;
+}
 
 /**
  * A card's place on the page, with everything it shows in a shadow root: no CSS from outside
@@ -25,7 +42,7 @@ function Isolated({ widget, children }: { widget: string; children: ReactNode })
     (el: HTMLElement | null) => {
       if (!el) return;
       const root = el.shadowRoot ?? el.attachShadow({ mode: "open" });
-      root.adoptedStyleSheets = [sheet];
+      addStyles(root);
       root.append(inside);
     },
     [inside],

@@ -146,6 +146,20 @@ function viewFromDetail(detail: ThreadDetail): ThreadView {
   return view;
 }
 
+/**
+ * What a stored thread says about the answer to call `id`: whether it is there, and the run that
+ * took it if that one is still going. A pending Stop may cancel that run and no other: the
+ * thread may have a newer one that the user wants, from another tab too.
+ */
+function answerIn({ events, last_run: run }: ThreadDetail, id: string): { stored: boolean; run: string | null } {
+  const started = events.map((e) => e.type).lastIndexOf("RUN_STARTED");
+  const answered = events.map((e) => e.type === "TOOL_CALL_RESULT" && e.toolCallId === id).lastIndexOf(true);
+  // The last run may not have written anything yet: then the last RUN_STARTED is an older one's.
+  const last = events[started];
+  const its = run?.status === "running" && answered > started && last?.type === "RUN_STARTED" && last.runId === run.id;
+  return { stored: answered >= 0, run: its ? run.id : null };
+}
+
 const MAX_QUERY_KEYS = 20;
 const MAX_QUERY_BYTES = 1024;
 
@@ -275,19 +289,17 @@ export function createAppStore(
     }
 
     /**
-     * The user pressed Stop and then left (or went on with something else) before the run of
-     * their answer was known: find it and cancel it, without touching the view. Only the run
-     * that holds this very answer: the thread may have a newer one that the user wants.
+     * The user pressed Stop before the run of their answer was known, and it still isn't (they
+     * may have left, or gone on with something else): find it and cancel it, without touching
+     * the view.
      */
     async function stopLeft(threadId: string, id: string, mine = attempts.get(id)) {
       for (const until = Date.now() + READ_WAIT_MS; attempts.get(id) === mine; await sleep(POLL_MS)) {
         try {
-          const { events, last_run: run } = await readAgain(threadId);
+          const { stored, run } = answerIn(await readAgain(threadId), id);
           if (attempts.get(id) !== mine) return;
-          const started = events.map((e) => e.type).lastIndexOf("RUN_STARTED");
-          const answered = events.map((e) => e.type === "TOOL_CALL_RESULT" && e.toolCallId === id).lastIndexOf(true);
-          if (run?.status === "running" && answered > started) await api.cancel(run.id);
-          if (answered >= 0) return;
+          if (run) await api.cancel(run);
+          if (stored) return;
           // Not stored yet: it may still be on its way.
         } catch (e) {
           if (e instanceof ApiError && e.status < 500) return;
@@ -436,9 +448,10 @@ export function createAppStore(
     }
 
     /**
-     * Show the thread as the server has it, and follow its run to the end, cancelling it first
-     * if the user pressed Stop, also while the thread was being read. Resolves false when the
-     * thread can't be read, null when something newer was started or opened meanwhile.
+     * Show the thread as the server has it, and follow its run to the end. If the user pressed
+     * Stop, also while the thread was being read, the run of their answer is cancelled first.
+     * Resolves false when the thread can't be read, null when something newer was started or
+     * opened meanwhile.
      */
     async function showStored(threadId: string, myGen: number, mine: Unsettled): Promise<boolean | null> {
       const token = busyToken;
@@ -455,7 +468,11 @@ export function createAppStore(
       settled(mine); // from here on Stop finds the run in the view
       set({ view: viewFromDetail(detail), starting: false });
       if (detail.last_run?.status === "running") {
-        if (mine.stop) void get().stop();
+        if (mine.stop) {
+          const { stored, run } = answerIn(detail, mine.id);
+          if (run) void get().stop();
+          else if (!stored) void stopLeft(threadId, mine.id, mine); // this run may be about to say it has it
+        }
         await poll(detail.last_run.id, myGen);
       }
       if (stale()) return null;

@@ -597,6 +597,41 @@ describe("what became of an answer", () => {
       expect(api.cancel).not.toHaveBeenCalled();
     });
 
+    it.each([
+      ["that has started", [started("r3"), ...user("u3")]],
+      ["that has not written anything yet", []],
+    ])("Check again never cancels another run %s", async (_n, more) => {
+      const { api, thread, store } = await unsure();
+      thread.mockImplementation(async () => stored([...approved, ...more], "running", "r3"));
+      api.runEvents.mockImplementation(async () => ({ status: "running", events: [] }));
+      fireEvent.click(button("Check again"));
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(c().getByText("Approved")).toBeTruthy();
+      expect(store.getState().view).toMatchObject({ runId: "r3", run: "running" });
+      expect(api.cancel).not.toHaveBeenCalled();
+    });
+
+    it("never cancels a run that another tab started, when this answer was refused for it", async () => {
+      const { replies, thread } = slowThread();
+      const { api, store } = live({ startRun: throwing(new ApiError(409, "run_in_progress")), thread, runEvents: vi.fn(async () => ({ status: "running", events: [] })) });
+      fireEvent.click(button("Approve"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(() => store.getState().stop());
+      thread.mockImplementation(async () => stored([...events, started("r3"), ...user("u3")], "running", "r3"));
+      await act(async () => replies[0](stored([...events, started("r3"), ...user("u3")], "running", "r3")));
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(api.cancel).not.toHaveBeenCalled();
+    });
+
+    it("Check again cancels the answer's run also when the server has not stored the answer yet", async () => {
+      const { api, thread } = await unsure();
+      thread.mockImplementationOnce(async () => stored(events, "running", "r2")).mockImplementation(async () => running);
+      api.runEvents.mockImplementation(async () => ({ status: "running", events: [] }));
+      fireEvent.click(button("Check again"));
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+    });
+
     it("is over when the user comes back and approves again", async () => {
       const { api, thread, store } = await unsure();
       thread.mockImplementation(async () => stored());

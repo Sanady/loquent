@@ -109,7 +109,7 @@ describe("component css", () => {
     expect(mainSrc).not.toContain("mcp.css");
     const css = stripComments(COMPONENT_CSS["./styles/components/mcp.css"]);
     const hosts = [...css.matchAll(/(:host[^{]*)\{([^}]*)\}/g)];
-    expect(hosts.map((m) => m[1].replace(/\s+/g, " ").trim())).toEqual([":host", ":host::before, :host::after", ":host::selection"]);
+    expect(hosts.map((m) => m[1].replace(/\s+/g, " ").trim())).toEqual([":host", ":host::before, :host::after", ":host::scroll-button(*)", ":host::scroll-marker", ":host::selection"]);
     for (const [, selector, body] of hosts) {
       const all = body.split(";").map((d) => d.trim()).filter(Boolean);
       expect(all[0], selector).toBe("all: initial !important");

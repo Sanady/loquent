@@ -23,6 +23,18 @@
   content: none !important;
   display: none !important;
 }
+/* A rule each, because a browser that doesn't know one of them drops its whole rule. Scroll
+ * buttons are drawn even though the host never scrolls; a marker needs a scrolling ancestor. */
+:host::scroll-button(*) {
+  all: initial !important;
+  content: none !important;
+  display: none !important;
+}
+:host::scroll-marker {
+  all: initial !important;
+  content: none !important;
+  display: none !important;
+}
 /* Selected text takes its look from the elements around it, across the boundary. */
 :host::selection {
   all: initial !important;

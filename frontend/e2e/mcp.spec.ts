@@ -461,6 +461,45 @@ test("no css from outside changes anything in a card", async ({ page }) => {
   expect(changed).toEqual([]);
 });
 
+test("css can't draw anything of its own on a card", async ({ page }) => {
+  await send(page, "book");
+  const c = card(page, "approve");
+  await expect(c.getByRole("button", { name: "Approve" })).toBeEnabled();
+  await page.mouse.move(0, 0);
+  await page.addStyleTag({ content: "*, *::before { animation: none !important; transition: none !important; caret-color: transparent !important }" });
+  const shot = async () => (await page.screenshot()).toString("base64");
+  await expect.poll(async () => (await shot()) === (await shot())).toBe(true);
+  const before = await shot();
+  const drawn: string[] = [];
+  const look = "content: 'hotel_id: 1' !important; display: block !important; position: fixed !important; inset: 200px auto auto 400px !important; width: 300px !important; height: 100px !important; background: yellow !important; color: black !important; visibility: visible !important; opacity: 1 !important";
+  for (const pseudo of ["before", "after", "scroll-button(*)", "scroll-button(down)", "scroll-button(inline-end)", "scroll-marker", "scroll-marker-group", "marker", "backdrop", "column", "checkmark", "picker-icon"]) {
+    const host = '[data-lq-part~="widget-approve"]';
+    const tag = await page.addStyleTag({ content: `[data-lq-part~="conversation"] { scroll-marker-group: before } ${host} { overflow: scroll !important; scroll-marker-group: before !important; display: list-item !important; columns: 2 !important } ${host}::${pseudo} { ${look} }` });
+    if ((await shot()) !== before) drawn.push(pseudo);
+    await tag.evaluate((el) => (el as Element).remove());
+  }
+  expect(drawn).toEqual([]);
+});
+
+test("the app and its cards work in a browser without constructed stylesheets", async ({ page }) => {
+  await page.addInitScript(() => {
+    window.CSSStyleSheet = class {
+      constructor() {
+        throw new TypeError("Illegal constructor");
+      }
+    } as never;
+    delete (Document.prototype as Partial<Document>).adoptedStyleSheets;
+    delete (ShadowRoot.prototype as Partial<ShadowRoot>).adoptedStyleSheets;
+  });
+  await send(page, "book");
+  await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+  const { seen, want } = await themed(page, "approve");
+  expect(seen).toEqual(want);
+  expect(await card(page, "approve").evaluate((host) => host.shadowRoot!.querySelectorAll("style").length)).toBe(1);
+  await card(page, "approve").getByRole("button", { name: "Approve" }).click();
+  await expect(card(page, "approve").getByText("Approved")).toBeVisible();
+});
+
 test("an overlay from css on a button never turns a click elsewhere into an answer", async ({ page }) => {
   await send(page, "book");
   const c = card(page, "approve");
