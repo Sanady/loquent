@@ -8,6 +8,7 @@ import json
 import logging
 import random
 import sys
+import threading
 import time
 
 import pytest
@@ -30,9 +31,11 @@ from loquent.mcp import check as check_mod
 from loquent.mcp import manager as manager_mod
 from loquent.mcp import spelling
 from loquent.mcp.config import MCPServer
+from loquent.mcp.elicit import Round, read_result
 from loquent.mcp.manager import Identity, MCPManager
 from loquent.mcp.redact import Redactor, redact_all
-from loquent.mcp.results import to_outcome
+from loquent.mcp.results import cap, to_outcome
+from loquent.mcp.spelling import in_slices
 from loquent.settings import Settings
 
 APP = Identity.app()
@@ -163,6 +166,94 @@ async def test_a_small_result_overtakes_a_large_one():
         await m.aclose()
 
 
+def busy_steps(ran: list, name: str, steps: int):
+    """Work that takes ``steps`` steps of 1 ms, and notes in ``ran`` when it does one."""
+    for _ in range(steps):
+        until = time.perf_counter() + 0.001
+        while time.perf_counter() < until:
+            pass
+        ran.append(name)
+        yield
+    return name
+
+
+async def test_only_one_result_is_masked_in_a_pass_of_the_event_loop():
+    ran: list[str] = []
+    jobs = asyncio.gather(*(in_slices(busy_steps(ran, str(i), 20)) for i in range(20)))
+    passes = []
+    while not jobs.done():
+        before = len(ran)
+        await asyncio.sleep(0)
+        passes.append(len(set(ran[before:])))
+    assert await jobs == [str(i) for i in range(20)]
+    assert max(passes) == 1
+    # They take turns: everyone has worked before anyone does so again.
+    first = [name for i, name in enumerate(ran) if not i or ran[i - 1] != name][:20]
+    assert len(set(first)) == 20
+
+
+async def test_many_large_results_at_once_do_not_hold_up_the_event_loop():
+    m = hostile()
+    text = "\\" * 110_000
+    result = CallToolResult(content=[], structured_content={"text": text})
+    try:
+        stalls = []
+        for _ in range(3):  # it was more than 0.3 s
+            work = [m._outcome(m._servers["x"], APP, result) for _ in range(60)]
+            stalls.append(await longest_stall(asyncio.gather(*work)))
+            if stalls[-1] < 0.15:
+                break
+        assert min(stalls) < 0.15
+    finally:
+        await m.aclose()
+
+
+async def test_cancelled_masking_does_not_stop_the_rest():
+    ran: list[str] = []
+    for passes in range(8):  # while it works, while it waits and when its turn has just come
+        jobs = [asyncio.create_task(in_slices(busy_steps(ran, str(i), 12))) for i in range(4)]
+        for _ in range(passes):
+            await asyncio.sleep(0)
+        jobs[0].cancel()
+        jobs[1].cancel()
+        done = await asyncio.wait_for(asyncio.gather(*jobs, return_exceptions=True), 10)
+        assert done[2:] == ["2", "3"]
+        assert all(isinstance(r, asyncio.CancelledError) for r in done[:2])
+
+    def fails():
+        yield
+        raise ValueError("no")
+
+    with pytest.raises(ValueError, match="no"):
+        await in_slices(fails())
+    assert await asyncio.wait_for(in_slices(busy_steps(ran, "after", 1)), 10) == "after"
+
+
+def test_event_loops_do_not_wait_for_each_other():
+    both = threading.Barrier(2, timeout=20)
+    done = []
+
+    def meet():
+        both.wait()  # only passes when the two loops are at work at the same time
+        yield
+        return "met"
+
+    def run():
+        done.append(asyncio.run(in_slices(meet())))
+
+    async def left_behind():
+        asyncio.ensure_future(in_slices(endless()))
+        await asyncio.sleep(0)
+
+    asyncio.run(left_behind())
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(30)
+    assert done == ["met", "met"]
+
+
 def shows_none_of_it(text: str, written: str = TOKEN) -> bool:
     return not any(written[i : i + 4] in text for i in range(len(written) - 3) if i % 6 == 0)
 
@@ -257,10 +348,54 @@ async def test_a_secret_at_the_cut_of_a_question_is_not_shown():
             )
             out = await m._outcome(m._servers["x"], APP, result)
             (request,) = out.input_required
-            assert len(request["params"]["message"]) <= 5000 + 3
+            assert len(request["params"]["message"]) <= 5000 + 3 + 1
             assert shows_none_of_it(json.dumps(request).replace("\\\\", "\\"), ESCAPED)
     finally:
         await m.aclose()
+
+
+async def test_a_question_that_was_cut_says_so():
+    """Masks make it shorter than what a card can show, so the card wouldn't cut it again."""
+    m = hostile()
+    schema = {"type": "object", "properties": {"a": {"type": "string", "title": "x"}}}
+    try:
+        for text, cut in (
+            (TOKEN * 200 + " This also DELETES the production database.", True),
+            (TOKEN * 20 + " Fine.", False),
+        ):
+            schema["properties"]["a"]["description"] = text
+            params = {"mode": "form", "message": text, "requestedSchema": schema}
+            result = InputRequiredResult(
+                input_requests={"q": ElicitRequest(params=params)}, request_state="s"
+            )
+            out = await m._outcome(m._servers["x"], APP, result)
+            shown, questions = read_result(out.input_required, "s", Round())
+            assert questions.declined == []
+            described = shown["q"]["schema"]["properties"]["a"]["description"]
+            for part in (shown["q"]["message"], described):
+                assert part.startswith("***") and len(part) < 500
+                assert part.endswith("…" if cut else " Fine.")
+    finally:
+        await m.aclose()
+
+
+@pytest.mark.parametrize("structured", [False, True])
+def test_the_note_on_a_cut_result_says_how_much_is_shown(structured):
+    redactor = Redactor([TOKEN], logs=False)
+    text = TOKEN * 2000
+    content = [] if structured else [TextContent(type="text", text=text)]
+    result = CallToolResult(content=content, structured_content={"a": text} if structured else None)
+    out = to_outcome(result, max_bytes=20 * 1024, redactor=redactor)
+    body, note = out.text.split("\n[truncated: ")
+    kb = round(len(body.encode()) / 1024)
+    assert 1 <= kb < 5
+    of = "only the first {} KB shown]" if structured else "{} KB of 81 KB shown]"
+    assert note == of.format(kb)
+
+
+def test_the_note_on_a_cut_result_never_says_that_all_is_shown():
+    assert cap("x" * 1700, 1600)[0].endswith("\n[truncated: 1 KB of 2 KB shown]")
+    assert cap("x" * 700, 600)[0].endswith("\n[truncated: 600 B of 1 KB shown]")
 
 
 async def test_a_huge_question_is_declined_without_being_masked():

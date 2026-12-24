@@ -326,7 +326,7 @@ def test_to_outcome_edge_cases():
     out = to_outcome(res, max_bytes=1024)
     body, note = out.text.split("\n[truncated: ")
     assert set(body) == {"☃"} and len(body) == 341
-    assert note == "1 KB of 2 KB shown]" and out.bytes == 1800
+    assert note == "1023 B of 2 KB shown]" and out.bytes == 1800
 
     odd = CallToolResult(
         content=[
@@ -510,7 +510,7 @@ async def test_secret_across_the_cap_is_redacted():
     async with serve_mcp() as url, manager(http(url, headers=headers, max_result_kb=1)) as m:
         text = "x" * (1024 - 8) + TOKEN + "y" * 2000
         out = await m.call(APP, "web__echo", {"text": text})
-        assert not out.is_error and "[truncated: 1 KB of 3 KB shown]" in out.text
+        assert not out.is_error and "[truncated: 1019 B of 3 KB shown]" in out.text
         assert "hdr-" not in out.text
 
 
@@ -543,7 +543,7 @@ def test_large_text_blob_decoded_in_part_and_redacted(monkeypatch):
         out = to_outcome(blob_result(data), max_bytes=1024, redactor=redactor)
         body, note = out.text.split("\n[truncated: ")
         assert set(body) <= {"-", "*"}, body[-30:]
-        assert note == f"1 KB of {-(-out.bytes // 1024)} KB shown]"
+        assert note == f"{len(body)} B of {-(-out.bytes // 1024)} KB shown]"
         assert len(data) <= out.bytes <= len(data) + 10
         assert "after" not in out.text  # nothing jumps the gap
     assert max(decoded) < 4096

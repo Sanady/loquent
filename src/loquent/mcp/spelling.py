@@ -26,10 +26,12 @@ import asyncio
 import re
 import time
 from bisect import bisect_left, bisect_right
+from collections import deque
 from collections.abc import Generator, Iterable, Iterator
 from functools import cached_property
 from itertools import accumulate
 from typing import TypeVar
+from weakref import WeakKeyDictionary
 
 Span = tuple[int, int]
 T = TypeVar("T")
@@ -52,17 +54,57 @@ def at_once(steps: Steps[T]) -> T:
             return done.value
 
 
-async def in_slices(steps: Steps[T]) -> T:
-    """Run ``steps`` on the event loop without holding it up. It can be cancelled."""
-    until = time.perf_counter() + SLICE_S
-    while True:
+class _Turns:
+    """Who may work on an event loop: one at a time, in the order in which they asked."""
+
+    def __init__(self) -> None:
+        self._taken = False
+        self._waiting: deque[asyncio.Future[None]] = deque()
+
+    async def take(self) -> None:
+        if not self._taken:
+            self._taken = True
+            return
+        turn = asyncio.get_running_loop().create_future()
+        self._waiting.append(turn)
         try:
-            next(steps)
+            await turn
+        except asyncio.CancelledError:
+            if not turn.cancelled():  # it came at the same moment
+                self.give()
+            raise
+
+    def give(self) -> None:
+        """Pass the turn on to the next one who still waits."""
+        while self._waiting:
+            turn = self._waiting.popleft()
+            if not turn.done():
+                turn.set_result(None)
+                return
+        self._taken = False
+
+
+# Not one for all: a process can have several event loops, also at the same time.
+_turns: WeakKeyDictionary[asyncio.AbstractEventLoop, _Turns] = WeakKeyDictionary()
+
+
+async def in_slices(steps: Steps[T]) -> T:
+    """Run ``steps`` on the event loop without holding it up. It can be cancelled.
+
+    However many run at once, only one of them works in each pass of the loop, and they take turns.
+    """
+    loop = asyncio.get_running_loop()
+    turns = _turns.setdefault(loop, _Turns())
+    while True:
+        await turns.take()
+        until = time.perf_counter() + SLICE_S
+        try:
+            while time.perf_counter() < until:
+                next(steps)
         except StopIteration as done:
             return done.value
-        if time.perf_counter() > until:
-            await asyncio.sleep(0)
-            until = time.perf_counter() + SLICE_S
+        finally:
+            loop.call_soon(turns.give)  # in the next pass, so that nobody else works in this one
 
 
 # How a character can be written, as something to go through from left to right: a string is one

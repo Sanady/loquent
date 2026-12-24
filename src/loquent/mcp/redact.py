@@ -192,7 +192,7 @@ class Redactor:
         """``value``, which is JSON-like, with each string masked, but not the dicts' keys.
 
         Raises ``TooLarge`` if it has more than ``room`` characters. Longer strings than
-        ``each`` count as that long, and are cut there.
+        ``each`` count as that long, and are cut there, with a "…".
         """
         yield from check_size(value, room, each)
         return (yield from self._redacting_value(value, each))
@@ -200,7 +200,8 @@ class Redactor:
     def _redacting_value(self, value: Any, each: int | None) -> Steps[Any]:
         yield
         if isinstance(value, str):
-            return (yield from self.redacting(value, each))
+            masked = yield from self.redacting(value, each)
+            return masked if each is None or len(value) <= each else masked + "…"
         if isinstance(value, dict):
             out = {}
             for k, v in value.items():

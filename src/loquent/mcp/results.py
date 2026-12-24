@@ -136,11 +136,14 @@ def cap(text: str, max_bytes: int, *, omitted: int | None = 0) -> tuple[str, int
     if total <= max_bytes and omitted == 0:
         return raw.decode("utf-8"), total
     shown = raw[:max_bytes].decode("utf-8", errors="ignore")  # drop a split last character
-    size = f"{max_bytes // 1024} KB"
+    # Masks and split characters can make this much less than ``max_bytes``.
+    size, whole = len(shown.encode()), math.ceil(total / 1024)
     if omitted is None:
-        note = f"\n[truncated: only the first {size} shown]"
+        note = f"\n[truncated: only the first {size_label(size)} shown]"
     else:
-        note = f"\n[truncated: {size} of {math.ceil(total / 1024)} KB shown]"
+        if size >= 1024:  # rounded up, it could seem to be all
+            size = min(size, (whole - 1) * 1024)
+        note = f"\n[truncated: {size_label(size)} of {whole} KB shown]"
     return shown + note, total
 
 
