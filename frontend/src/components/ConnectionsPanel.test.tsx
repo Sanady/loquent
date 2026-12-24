@@ -709,7 +709,9 @@ describe("ConnectionsPanel", () => {
     it("never claims a connection the server doesn't have", async () => {
       await mount({}, { address: "/#panel=connections&mcp=connected:wiki" });
       expect((await screen.findByRole("alert")).textContent).toMatch(/Couldn’t connect Wiki/);
-      expect(status()).toBe("");
+      expect(status()).not.toMatch(/connected/i);
+      await waitFor(() => expect(status()).toBe("")); // the panel's own list can still be loading
+      expect(screen.getByRole("alert").textContent).toMatch(/Couldn’t connect Wiki/);
     });
 
     it("that started on a card: says it in a toast, as before", async () => {

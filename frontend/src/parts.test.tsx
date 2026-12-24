@@ -95,7 +95,7 @@ describe("named parts", () => {
     withConnections.unmount();
 
     expect([...seen].sort()).toEqual([...PARTS].sort());
-  });
+  }, 30_000); // renders the whole app many times
 
   it("exposes state attributes", async () => {
     const { store } = await mount();
