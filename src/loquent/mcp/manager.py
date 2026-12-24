@@ -14,7 +14,8 @@ install.
   ``client_credentials`` provider, the signed-in user's own token (``loquent.mcp.oauth``), or
   the developer's ``httpx2.Auth``. App OAuth tokens are cached in memory per replica and never
   stored; per-user tokens are only ever read from the store.
-- **Tool lists** are cached per session for five minutes and dropped on ``list_changed``.
+- **Tool lists** are cached per session for five minutes, and outdated by ``list_changed`` and by
+  every gap in hearing about changes. A session has at most one listing under way.
 - **Errors** never raise out of ``tools_for`` or ``call``: an unreachable server is skipped
   with one warning per server per minute, and a failed call is an error ``ToolOutcome``.
 - **Secrets** are masked in every outcome (the calling server's and user's own) and in every log
@@ -52,7 +53,7 @@ from mcp.client.stdio import StdioServerParameters, stdio_client
 from mcp.client.streamable_http import streamable_http_client
 from mcp.client.subscriptions import ListenNotSupportedError
 from mcp.shared.exceptions import MCPError
-from pydantic import ValidationError
+from pydantic import TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_json
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
@@ -168,6 +169,26 @@ def _declare_elicitation(client: Client) -> bool:
     session._elicitation_callback = _no_open_call
     session.adopt(session.discover_result)
     return True
+
+
+_CALL_RESULT: TypeAdapter[Any] = TypeAdapter(mt.CallToolResult | mt.InputRequiredResult)
+
+
+async def _call_tool(
+    client: Client, tool: str, args: dict, input_responses: Any, request_state: str | None
+) -> Any:
+    """Send a ``tools/call``, and return whatever the tool gave back.
+
+    Not ``ClientSession.call_tool``: that raises, once the tool has run, if the result doesn't fit
+    the output schema of the latest listing. The schema may have changed since, before or after
+    the tool ran, and an agent that is told of a failure may run the tool again. It may also list
+    the tools by itself, at the same time as ``MCPManager._fetch_tools``. Results only become
+    text for the agent, so nothing here depends on the schema.
+    """
+    params = mt.CallToolRequestParams(
+        name=tool, arguments=args, input_responses=input_responses, request_state=request_state
+    )
+    return await client.session.send_request(mt.CallToolRequest(params=params), _CALL_RESULT)
 
 
 def _read_only(annotations: Any) -> bool:
@@ -323,6 +344,14 @@ class _MemoryTokens:
 _moments = itertools.count(1)
 
 
+@dataclass(frozen=True)
+class _Use:
+    """When a use of a session's tools began. See ``MCPManager._current``."""
+
+    since: int  # the moment of the last thing that may have changed them
+    at: float  # by the manager's clock
+
+
 class _Listing:
     """One listing of a session's tools, from its start on."""
 
@@ -346,9 +375,11 @@ class _Conn:
         self.dead = False
         self.task: asyncio.Task[None] | None = None
         self.listed: _Listing | None = None  # the latest one that worked
-        self.listing: _Listing | None = None  # the latest one; shared by those who wait for it
+        # The latest one; until its task is done, no other starts. The SDK keeps what the last
+        # reply says about the tools, so replies must not come in another order than requests.
+        self.listing: _Listing | None = None
         # When the server last said that its tools changed, and when it last did or may have done
-        # so unheard, since the stream had ended. See ``MCPManager._current``.
+        # so unheard. See ``MCPManager._current``.
         self.last_change = self.last_event = next(_moments)
         self.users = 0  # listings and calls using the session right now
         self.last_used = 0.0
@@ -369,7 +400,7 @@ class _Conn:
         self.last_change = self.last_event = next(_moments)
 
     def missed(self) -> None:
-        """The server can't say for a while whether its tools change."""
+        """The tools may change, or have changed, without Loquent hearing of it."""
         self.last_event = next(_moments)
 
 
@@ -498,8 +529,9 @@ class MCPManager:
         user has not connected has no tools to list; ``connected_only=False`` only skips the
         check up front.
         """
-        since = {s.name: self._heard(self._session_key(s, identity))
-                 for s in self._servers.values()}  # fmt: skip
+        now = self._clock()
+        uses = {s.name: _Use(self._heard(self._session_key(s, identity)), now)
+                for s in self._servers.values()}  # fmt: skip
         servers = [
             s
             for s in self._servers.values()
@@ -538,7 +570,7 @@ class MCPManager:
             elif (
                 job.done()
                 and not job.cancelled()
-                and self._current(found := job.result(), since[s.name])
+                and self._current(found := job.result(), uses[s.name])
             ):
                 listed.append((s, found.tools))
             else:
@@ -865,20 +897,21 @@ class MCPManager:
                         self._retire(conn)  # listing is safe to retry on a fresh session
         raise AssertionError("unreachable")  # pragma: no cover
 
-    def _current(self, listing: _Listing | None, since: int) -> bool:
-        """Whether a use that needs everything up to ``since`` may use this list.
+    def _current(self, listing: _Listing, use: _Use) -> bool:
+        """Whether ``use`` may take this list.
 
-        The invariant, for every reader of a list: neither a change nor the end of the stream that
-        announces changes was recorded between the start of the listing and the beginning of the
-        use. Otherwise the use needs a listing that started after it began. So ``since`` is
-        ``_heard`` at the beginning of the use, and the list must be from a listing that started
-        later than that. A list may still be on its way; once in, it is good for ``TOOL_TTL_S``.
+        The invariant, for every reader of a list: neither a change nor the end or reopening of
+        the stream that announces changes was recorded between the start of the listing and the
+        beginning of the use. Otherwise the use needs a listing that started after it began. So
+        ``use.since`` is ``_heard`` at the beginning of the use, and the list must be from a
+        listing that started later than that. A list may still be on its way; once in, it is good
+        for uses that begin within ``TOOL_TTL_S``.
 
         Nothing else may decide this. What happens during the use is up to ``_tools_of``.
         """
-        if listing is None or listing.started <= since:
+        if listing.started <= use.since:
             return False
-        return listing.at is None or self._clock() - listing.at < TOOL_TTL_S
+        return listing.at is None or use.at - listing.at < TOOL_TTL_S
 
     def _heard(self, key: tuple[str, str]) -> int:
         """When something was last recorded that may have changed the tools of a session."""
@@ -888,29 +921,38 @@ class MCPManager:
     async def _tools_of(self, conn: _Conn) -> _Listing:
         """The list of the session's tools for a use that begins now.
 
-        Everyone who may use the same listing waits for it together, and it goes on when they
-        give up. If a change is announced during it, the tools are listed once more, and that
-        list will do even if they change again; the next use won't take it. The end of the stream
-        voids nothing for the uses that have begun.
+        If a change is announced while the use waits for it, the tools are listed once more, and
+        that list will do even if they change again; the next use won't take it. The end or the
+        reopening of the stream voids nothing for the uses that have begun.
         """
-        since = conn.last_event
-        if conn.listed is not None and self._current(conn.listed, since):
-            return conn.listed
-        for _ in range(2):
+        use = _Use(conn.last_event, self._clock())
+        listing = await self._listing_for(conn, use)
+        changed = replace(use, since=conn.last_change)
+        if not self._current(listing, changed):
+            listing = await self._listing_for(conn, changed)
+        return listing
+
+    async def _listing_for(self, conn: _Conn, use: _Use) -> _Listing:
+        """The latest list if ``use`` may take it, else that of a listing to come.
+
+        The listings of a session run one after another. Those who can't take the one under way
+        wait for it to end, and then for the next one together: it starts after all of them
+        began, so it will do for each. A listing goes on when they give up.
+        """
+        while True:
+            if conn.listed is not None and self._current(conn.listed, use):
+                return conn.listed
             listing = conn.listing
-            if listing is None or listing.task.done() or not self._current(listing, since):
+            if listing is None or listing.task.done():
                 listing = conn.listing = _Listing(next(_moments))
                 listing.task = self._job(self._fetch_tools(conn, listing))
             await asyncio.wait({listing.task})  # cancelling this leaves the listing alone
             if listing.task.cancelled():
                 raise _NoListing("the connection was closed")
-            if (exc := listing.task.exception()) is not None:
+            exc = listing.task.exception()
+            if exc is not None and self._current(listing, use):
                 pass_on_refusal(listing.note)
                 raise exc
-            since = conn.last_change
-            if self._current(listing, since):
-                break
-        return listing
 
     async def _fetch_tools(self, conn: _Conn, listing: _Listing) -> None:
         """List the tools of ``conn``. Unless that works, it keeps the list it has."""
@@ -934,8 +976,7 @@ class MCPManager:
             conn.users -= 1
             conn.last_used = self._clock()
         listing.at = self._clock()
-        if conn.listed is None or conn.listed.started < listing.started:
-            conn.listed = listing
+        conn.listed = listing
 
     async def _tools_for_call(self, conn: _Conn, phase: _Phase) -> dict[str, mt.Tool] | None:
         """The tools by name; None when only an outdated list is to be had."""
@@ -1055,12 +1096,8 @@ class MCPManager:
                     return error_outcome(UNAVAILABLE)
                 assert conn.client is not None
                 try:
-                    result = await conn.client.session.call_tool(
-                        tool,
-                        args,
-                        input_responses=input_responses,  # type: ignore[arg-type]
-                        request_state=request_state,
-                        allow_input_required=True,
+                    result = await _call_tool(
+                        conn.client, tool, args, input_responses, request_state
                     )
                     break
                 except MCPError as exc:
@@ -1305,13 +1342,19 @@ class MCPManager:
                 return
 
     async def _listen(self, conn: _Conn) -> None:
-        """Drop the tool cache on ``list_changed``; notice a transport that went away."""
+        """Hear about changes of the tools; notice a transport that went away.
+
+        Changes made between two streams are never announced. So both the end of one and the
+        opening of the next are recorded: lists read before the next was open are outdated.
+        """
         assert conn.client is not None
-        backoff = 1.0
+        backoff, again = 1.0, False
         while not conn.closing.is_set():
             try:
                 async with conn.client.listen(tools_list_changed=True) as sub:
                     backoff = 1.0
+                    if again:
+                        conn.missed()
                     async for _event in sub:
                         conn.invalidate()
             except ListenNotSupportedError:
@@ -1323,6 +1366,7 @@ class MCPManager:
                 log.debug("mcp server %r: listen ended: %s", conn.server.name,
                           self._describe(exc))  # fmt: skip
             conn.missed()
+            again = True
             if not conn.alive:
                 self._retire(conn)  # the child exited or the server went away
                 return

@@ -1,4 +1,5 @@
 """When a session's list of tools may be used: never one that was outdated before the use began.
+And how it is fetched: one listing at a time.
 
 The servers here are fakes behind the SDK's client, so that each step of a listing happens when a
 test says so.
@@ -15,6 +16,7 @@ from types import SimpleNamespace
 import anyio
 import mcp.types as mt
 import pytest
+from mcp.shared.exceptions import MCPError
 from test_approvals import cards
 from test_loop import client, say
 
@@ -22,6 +24,7 @@ from loquent.mcp import manager as manager_mod
 from loquent.mcp.config import MCPServer
 from loquent.mcp.manager import Identity, MCPManager
 from loquent.mcp.paused import UNAVAILABLE
+from loquent.mcp.results import ServerFailed
 from loquent.settings import Settings
 
 APP = Identity.app()
@@ -32,7 +35,8 @@ class Listing:
         self.start = start
         self.reading, self.replying = asyncio.Event(), asyncio.Event()
         self.rule = None  # what the server read
-        self.done = False
+        self.error = None  # what to raise instead of replying
+        self.ended = self.done = False  # ``done``: with a list
 
 
 class Fake:
@@ -46,24 +50,35 @@ class Fake:
         self.ran = []  # the ``what`` of each call that got through
         self.stream = None
         self.reopen = asyncio.Event()
-        self.last_event = 0  # when Loquent last heard of a change, or lost the stream
+        self.last_event = 0  # when Loquent last heard of a change, or lost or reopened the stream
+        self.streams = 0  # opened so far
+        self.at_once = 0  # the most listings there were under way
         self.held = True  # listings wait for ``read`` and ``reply``
 
     async def list_tools(self, cursor=None):
         listing = Listing(next(self.clock))
         self.listings.append(listing)
-        if self.held:
-            await listing.reading.wait()
-        listing.rule = self.rule
-        if self.held:
-            await listing.replying.wait()
-        listing.done = True
+        self.at_once = max(self.at_once, len(self.waiting()))
+        try:
+            if self.held:
+                await listing.reading.wait()
+            listing.rule = self.rule
+            if self.held:
+                await listing.replying.wait()
+            if listing.error is not None:
+                raise listing.error
+            listing.done = True
+        finally:
+            listing.ended = True
         hints = mt.ToolAnnotations(read_only_hint=listing.rule == "auto")
         tool = mt.Tool(name="look", input_schema={"type": "object"}, annotations=hints)
         return SimpleNamespace(tools=[tool], next_cursor=None)
 
-    async def call_tool(self, tool, args, **kw):
-        self.ran.append(args["what"])
+    def waiting(self):
+        return [x for x in self.listings if not x.ended]
+
+    async def send_request(self, request, result_type):
+        self.ran.append(request.params.arguments["what"])
         return mt.CallToolResult(content=[mt.TextContent(type="text", text="ok")])
 
     @asynccontextmanager
@@ -75,6 +90,9 @@ class Fake:
                 yield event
             self.ended.append(self)
 
+        if self.streams:
+            self.last_event = next(self.clock)
+        self.streams += 1
         yield events()
 
     @property
@@ -151,8 +169,8 @@ def servers(*names):
 
 
 @asynccontextmanager
-async def manager(*names):
-    m = MCPManager(servers(*names), None, Settings())
+async def manager(*names, **kw):
+    m = MCPManager(servers(*names), None, Settings(), **kw)
     try:
         yield m
     finally:
@@ -224,6 +242,132 @@ async def test_offers_do_not_reuse_an_outdated_listing(fakes):
         assert found["web__look"] == "ask"
 
 
+async def begun(web, n):
+    """Wait until the server has got ``n`` listings."""
+    async with asyncio.timeout(5):
+        while len(web.listings) < n:
+            await asyncio.sleep(0.001)
+    await settle()
+
+
+async def test_a_change_between_two_streams_is_noticed_once_the_next_is_open(fakes):
+    web = fakes["web"]
+    web.held = False
+    async with manager("web") as m:
+        await m.tools_on(APP, "web")
+        await settle()
+        await web.end_stream()
+        assert [t.approval for t in await m.tools_on(APP, "web")] == ["auto"]
+        await web.change(announce=False)
+        await web.open_stream()
+        assert web.stream is not None
+        out = await m.call(APP, "web__look", {"what": "x"}, allow_ask=False)
+        assert out.text == UNAVAILABLE and web.ran == []
+
+
+async def test_a_stream_that_keeps_closing_costs_each_use_one_listing(fakes):
+    web = fakes["web"]
+    async with manager("web") as m:
+        for n in range(1, 6):
+            use = m.tools_for(APP) if n % 2 else m.call(APP, "web__look", {"what": str(n)})
+            use = asyncio.create_task(use)
+            await begun(web, n)
+            for _ in range(3):
+                await web.end_stream()
+                await web.open_stream()
+            web.listings[-1].reading.set()
+            web.listings[-1].replying.set()
+            assert await asyncio.wait_for(use, 5)
+            assert len(web.listings) == n
+        assert web.ran == ["2", "4"]
+
+
+async def test_those_who_cannot_join_a_listing_share_the_next(fakes):
+    web = fakes["web"]
+    async with manager("web") as m:
+        first = await outdated_listing(web, lambda: m.tools_on(APP, "web"))
+        uses = [asyncio.create_task(m.tools_on(APP, "web")) for _ in range(10)]
+        await settle()
+        assert len(web.listings) == 1  # they wait
+        uses.pop(0).cancel()
+        first.cancel()
+        await settle()
+        assert web.waiting() == web.listings  # it goes on for the others
+        web.listings[0].replying.set()
+        await begun(web, 2)
+        uses.pop(0).cancel()  # the one that started it, too
+        await settle()
+        web.release()
+        assert [t.approval for (t,) in await asyncio.gather(*uses)] == ["ask"] * 8
+        assert len(web.listings) == 2 and web.at_once == 1
+
+
+async def test_a_failure_of_an_outdated_listing_is_not_that_of_the_next_use(fakes):
+    web = fakes["web"]
+    async with manager("web") as m:
+        first = await outdated_listing(web, lambda: m.tools_on(APP, "web"))
+        second = asyncio.create_task(m.tools_on(APP, "web"))
+        await settle()
+        web.listings[0].error = MCPError(-32603, "no list")
+        web.release()
+        assert [t.approval for t in await second] == ["ask"]
+        with pytest.raises(ServerFailed):
+            await first
+
+
+async def test_an_older_list_never_replaces_a_newer_one(fakes):
+    web = fakes["web"]
+    async with manager("web") as m:
+        first = await outdated_listing(web, lambda: m.tools_on(APP, "web"))
+        await web.open_stream()
+        second = asyncio.create_task(m.tools_on(APP, "web"))
+        await settle()
+        for listing in reversed(web.listings):  # replies in the wrong order, if there are two
+            listing.reading.set()
+            listing.replying.set()
+            await settle()
+        web.release()
+        assert [t.approval for t in await second] == ["ask"]
+        await first
+        n = len(web.listings)
+        out = await m.call(APP, "web__look", {"what": "x"}, allow_ask=False)
+        assert out.text == UNAVAILABLE and web.ran == [] and len(web.listings) == n
+
+
+async def test_a_list_is_good_for_five_minutes(fakes):
+    web, now = fakes["web"], [1000.0]
+    web.held = False
+    async with manager("web", clock=lambda: now[0]) as m:
+        await m.tools_on(APP, "web")
+        n = len(web.listings)
+        await web.change(announce=False)
+        now[0] += 299
+        assert (await m.call(APP, "web__look", {"what": "a"}, allow_ask=False)).text == "ok"
+        assert [t.approval for t in await m.tools_for(APP)] == ["auto"]
+        assert len(web.listings) == n
+        now[0] += 1
+        out = await m.call(APP, "web__look", {"what": "b"}, allow_ask=False)
+        assert out.text == UNAVAILABLE and web.ran == ["a"] and len(web.listings) == n + 1
+        assert [t.approval for t in await m.tools_for(APP)] == ["ask"]
+
+
+async def test_a_list_that_expires_during_an_offer_is_still_offered(fakes, caplog):
+    web, other, now = fakes["web"], fakes["other"], [1000.0]
+    web.held = other.held = False
+    async with manager("web", "other", clock=lambda: now[0]) as m:
+        await m.tools_for(APP)
+        await settle()
+        now[0] += 299
+        await other.end_stream()
+        other.held, n = True, len(other.listings)
+        offer = asyncio.create_task(m.tools_for(APP))
+        await begun(other, n + 1)
+        now[0] += 2
+        other.release()
+        assert {t.server for t in await offer} == {"web", "other"}
+    assert "did not answer" not in caplog.text
+
+
 @pytest.mark.parametrize("seed", range(60))
 async def test_no_use_ever_runs_on_a_rule_from_before_it(fakes, seed):
     """Random interleavings. A tool runs, or is offered, without approval only if some listing
@@ -259,9 +403,9 @@ async def test_no_use_ever_runs_on_a_rule_from_before_it(fakes, seed):
 
         for _ in range(60):
             fake = fakes[rng.choice(["web", "web", "other"])]
-            waiting = [x for x in fake.listings if not x.done]
+            waiting = fake.waiting()
             step = rng.choice(["call", "offer", "give up", "read", "read", "reply", "reply",
-                               "end", "open", "announce", "silent"])  # fmt: skip
+                               "fail", "cancel", "end", "open", "announce", "silent"])  # fmt: skip
             if step == "call":
                 await begin(call)
             elif step == "offer":
@@ -272,6 +416,19 @@ async def test_no_use_ever_runs_on_a_rule_from_before_it(fakes, seed):
                 rng.choice(waiting).reading.set()
             elif step == "reply" and waiting:
                 rng.choice(waiting).replying.set()
+            elif step == "fail" and waiting:
+                listing = rng.choice(waiting)
+                # A timeout; the server's error; the task itself is cancelled.
+                listing.error = rng.choice(
+                    [TimeoutError(), MCPError(-32603, "no list"), asyncio.CancelledError()]
+                )
+                listing.reading.set()
+                listing.replying.set()
+            elif step == "cancel" and uses:
+                before = [f.waiting() for f in fakes.values()]
+                rng.choice(uses).cancel()
+                await settle()
+                assert [f.waiting() for f in fakes.values()] == before
             elif step == "end":
                 await fake.end_stream()
             elif step == "open" and fake.listings and fake.stream is None:
@@ -281,7 +438,9 @@ async def test_no_use_ever_runs_on_a_rule_from_before_it(fakes, seed):
             await settle()
         for fake in fakes.values():
             fake.release()
-        await asyncio.wait_for(asyncio.gather(*uses), 5)
+        ends = await asyncio.wait_for(asyncio.gather(*uses, return_exceptions=True), 5)
+        assert {type(e) for e in ends} <= {type(None), asyncio.CancelledError}
+        assert max(f.at_once for f in fakes.values()) <= 1
         # And once the rule is ``auto`` again, it does run.
         if fakes["web"].stream is None and fakes["web"].listings:
             await fakes["web"].open_stream()

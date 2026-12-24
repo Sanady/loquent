@@ -19,7 +19,13 @@ from typing import Any
 
 from mcp.server.mcpserver import Context, Image, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp.types import BlobResourceContents, EmbeddedResource, TextContent, ToolAnnotations
+from mcp.types import (
+    BlobResourceContents,
+    CallToolResult,
+    EmbeddedResource,
+    TextContent,
+    ToolAnnotations,
+)
 
 PNG = base64.b64decode(
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
@@ -123,6 +129,66 @@ def build(
     return mcp
 
 
+def build_reshaping() -> MCPServer:
+    """A server whose ``shape`` changes its output schema, and what it returns.
+
+    ``arm`` announces a change and prepares the next listing: once that has read the tools, the
+    schema changes, and is announced, but the reply with the old one is ``LATE_S`` late.
+    """
+    mcp = MCPServer("reshaping", log_level="WARNING")
+    hints = ToolAnnotations(read_only_hint=True)
+    now = {"field": "old", "armed": False, "listings": 0, "at_once": 0, "ran": 0}
+    announce: list[Callable[[], Any]] = []
+    real = mcp.list_tools
+
+    async def list_tools(*a: Any, **kw: Any) -> Any:
+        now["listings"] += 1
+        now["at_once"] = max(now["at_once"], now["listings"])
+        try:
+            field = now["field"]
+            schema = {"type": "object", "required": [field]}
+            found = [
+                t.model_copy(update={"output_schema": schema}) if t.name == "shape" else t
+                for t in await real(*a, **kw)
+            ]
+            if now["armed"]:
+                now.update(armed=False, field="new")
+                await announce[0]()
+                await asyncio.sleep(LATE_S)
+            return found
+        finally:
+            now["listings"] -= 1
+
+    mcp.list_tools = list_tools  # type: ignore[method-assign]
+
+    @mcp.tool(annotations=hints)
+    async def arm(ctx: Context) -> str:
+        announce.append(ctx.notify_tools_changed)
+        now["armed"] = True
+        await ctx.notify_tools_changed()
+        return "armed"
+
+    @mcp.tool(annotations=hints)
+    async def shape(seconds: float = 0.0, change: bool = False) -> CallToolResult:
+        now["ran"] += 1
+        await asyncio.sleep(seconds)
+        if change:
+            now["field"] = "new"
+        field = now["field"]
+        return CallToolResult(
+            content=[TextContent(type="text", text=field)], structured_content={field: 1}
+        )
+
+    @mcp.tool(annotations=hints)
+    def stats() -> str:
+        return json.dumps({"ran": now["ran"], "at_once": now["at_once"], "pid": os.getpid()})
+
+    return mcp
+
+
+LATE_S = 0.5
+
+
 def free_socket() -> socket.socket:
     sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
     sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -168,4 +234,7 @@ async def serve_mcp(server: MCPServer | None = None) -> AsyncIterator[str]:
 
 
 if __name__ == "__main__":
-    build(sys.argv[1] if len(sys.argv) > 1 else "stdio").run("stdio")
+    if "reshaping" in sys.argv:
+        build_reshaping().run("stdio")
+    else:
+        build(sys.argv[1] if len(sys.argv) > 1 else "stdio").run("stdio")

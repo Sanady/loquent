@@ -8,6 +8,7 @@ import hashlib
 import json
 import subprocess
 import sys
+import time
 from contextlib import asynccontextmanager
 from pathlib import Path
 
@@ -1198,17 +1199,23 @@ class Changing(Recorder):
     def __init__(self):
         super().__init__()
         self.lists, self.listings = [], 0
+        self.open, self.at_once = 0, 0  # listings under way, and the most there were
         self.always = None  # run during every listing
         real = self.server.list_tools
 
         async def listing(*a, **kw):
             self.listings += 1
-            found = await real(*a, **kw)  # first: a change during the listing isn't in it
-            if self.lists:
-                await self.lists.pop(0)()
-            if self.always is not None:
-                await self.always()
-            return found
+            self.open += 1
+            self.at_once = max(self.at_once, self.open)
+            try:
+                found = await real(*a, **kw)  # first: a change during the listing isn't in it
+                if self.lists:
+                    await self.lists.pop(0)()
+                if self.always is not None:
+                    await self.always()
+                return found
+            finally:
+                self.open -= 1
 
         self.server.list_tools = listing
 
@@ -1363,6 +1370,39 @@ async def test_a_server_whose_tools_always_change_stays_usable():
         assert "look" in {t.name for t in got[0]}
         assert [r.text for r in got[1:]] == ["look 1", "look 2"]
         assert c.ran == ["before", "1", "2"] and took == [2, 2, 4]
+
+
+async def test_many_uses_at_once_share_the_listings_of_a_server_that_always_changes():
+    took_s, uses = 0.05, 60
+
+    async def agent(messages, ctx):
+        yield "ok"
+
+    async def change():
+        await c.rec.notify()
+        await asyncio.sleep(took_s)
+
+    async def use(i):
+        await asyncio.sleep(i % 20 * 0.01)  # they begin at any point of a listing
+        if i % 3 == 0:
+            return bool(await m.tools_for(Identity.app()))
+        if i % 3 == 1:
+            return bool(await m.tools_on(Identity.app(), "web"))
+        return not (await m.call(Identity.app(), "web__look", {"what": str(i)})).is_error
+
+    async with changing(agent, timeout_s=5) as c:
+        m = c.app.mcp
+        await m.call(Identity.app(), "web__flip", {})
+        c.rec.swap(read_only=True)
+        c.rec.always = change
+        before, started = c.rec.listings, time.monotonic()
+        assert all(await asyncio.gather(*(use(i) for i in range(uses))))
+        took = time.monotonic() - started
+        # One after another, however many wait: each takes at least ``took_s``.
+        listings = c.rec.listings - before
+        assert c.rec.at_once == 1 and listings <= took / took_s + 1
+        assert listings <= 12 and took < 5
+        assert len(c.ran) == uses // 3
 
 
 async def test_a_rule_that_changes_during_the_listing_opens_a_card():

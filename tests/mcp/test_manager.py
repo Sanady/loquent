@@ -29,7 +29,7 @@ from mcp.types import (
     TextResourceContents,
     ToolAnnotations,
 )
-from servers import build, free_socket, serve_asgi, serve_mcp
+from servers import LATE_S, build, free_socket, serve_asgi, serve_mcp
 from starlette.applications import Starlette
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
@@ -48,7 +48,7 @@ APP = Identity.app()
 
 
 def stdio(name: str = "files", **kw) -> MCPServer:
-    return MCPServer(name=name, command=sys.executable, args=[SERVERS_PY], **kw)
+    return MCPServer(name=name, command=sys.executable, **{"args": [SERVERS_PY], **kw})
 
 
 def http(url: str, name: str = "web", **kw) -> MCPServer:
@@ -427,6 +427,43 @@ async def test_list_changed_refreshes_cache():
             await asyncio.sleep(0.02)
         assert {"web__loud", "web__quiet"} <= set(tools)
         assert (await m.call(APP, "web__loud", {})).text == "loud"
+
+
+async def test_an_outdated_listing_that_ends_last_does_not_spoil_a_call():
+    async with manager(stdio(args=[SERVERS_PY, "reshaping"])) as m:
+        await m.tools_for(APP)
+        (conn,) = m._conns.values()
+
+        async def announced(before):
+            async with asyncio.timeout(5):
+                while conn.last_change == before:
+                    await asyncio.sleep(0.005)
+
+        await asyncio.sleep(0.2)  # the stream for changes is open
+        before = conn.last_change
+        assert (await m.call(APP, "files__arm", {})).text == "armed"
+        await announced(before)
+        before = conn.last_change
+        slow = asyncio.create_task(m.tools_on(APP, "files"))
+        await announced(before)  # the server has read its old list for ``slow``
+        slow.cancel()  # which gives up, but the listing goes on
+        out = await m.call(APP, "files__shape", {"seconds": 2 * LATE_S})
+        assert (out.text, out.is_error) == ("new", False)
+        assert list(m._conns.values()) == [conn] and conn.alive
+        stats = json.loads((await m.call(APP, "files__stats", {})).text)
+        assert (stats["ran"], stats["at_once"]) == (1, 1)
+
+
+async def test_a_result_that_no_longer_fits_the_listed_schema_is_still_a_result():
+    async with manager(stdio(args=[SERVERS_PY, "reshaping"])) as m:
+        assert (await m.call(APP, "files__shape", {})).text == "old"
+        (conn,) = m._conns.values()
+        other = asyncio.create_task(m.call(APP, "files__shape", {"seconds": 0.5}))
+        out = await m.call(APP, "files__shape", {"change": True})  # and nobody is told
+        assert (out.text, out.is_error) == ("new", False)
+        assert not (await other).is_error
+        assert list(m._conns.values()) == [conn] and conn.alive
+        assert json.loads((await m.call(APP, "files__stats", {})).text)["ran"] == 3
 
 
 async def test_aclose_kills_stdio():
@@ -841,10 +878,14 @@ async def test_a_failed_call_logs_type_and_code_only(caplog):
         await m.tools_for(APP)
         (conn,) = m._conns.values()
 
-        async def refuse(*a, **kw):
-            raise MCPError(-32602, "bad value 'private-argument'")
+        real = conn.client.session.send_request
 
-        conn.client.session.call_tool = refuse
+        async def refuse(request, *a, **kw):
+            if request.method == "tools/call":
+                raise MCPError(-32602, "bad value 'private-argument'")
+            return await real(request, *a, **kw)
+
+        conn.client.session.send_request = refuse
         out = await m.call(APP, "web__echo", {"text": "private-argument"})
     assert out.is_error
     assert "private-argument" not in caplog.text
