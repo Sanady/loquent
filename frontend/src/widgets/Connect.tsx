@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { lossText, type DraftLoss } from "../state/draft";
 import { useApp, useAppStore } from "../storeContext";
 import type { CardProps } from "./registry";
@@ -11,6 +11,7 @@ export function Connect(props: CardProps) {
   const card = useCard(props);
   const [leaving, setLeaving] = useState(false);
   const [loss, setLoss] = useState<DraftLoss | null>(null);
+  const askedAt = useRef(0);
   // The Back button can bring this page back as it was left.
   useEffect(() => {
     const back = (e: PageTransitionEvent) => e.persisted && setLeaving(false);
@@ -31,9 +32,12 @@ export function Connect(props: CardProps) {
       const why = await store.getState().connect(server!, { loseDraft });
       setLeaving(false);
       if (typeof why !== "object") return why;
+      askedAt.current = performance.now();
       setLoss(why);
       return null;
     });
+  // This button comes up where Connect was: a double click on that one must not get here.
+  const leave = () => performance.now() - askedAt.current >= 500 && connect(true);
   const stay = () => {
     card.ref.current?.focus({ preventScroll: true });
     setLoss(null);
@@ -54,7 +58,7 @@ export function Connect(props: CardProps) {
           <button type="button" className="lq-btn" disabled={disabled} onClick={stay}>
             Stay here
           </button>
-          <button type="button" className="lq-btn lq-btn-primary" disabled={disabled || waiting} onClick={() => connect(true)}>
+          <button type="button" className="lq-btn lq-btn-primary" disabled={disabled || waiting} onClick={leave}>
             Leave and connect
           </button>
         </div>

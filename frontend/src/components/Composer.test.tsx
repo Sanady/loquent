@@ -727,6 +727,18 @@ describe("Stop and Send share a place: one press on Stop never sends", () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  it.each([
+    ["let go outside", () => fireEvent.pointerUp(document.body)],
+    ["cancelled", (b: HTMLElement) => fireEvent.pointerCancel(b)],
+  ])("a press that is %s is over: a later click without a press counts", (_name, over) => {
+    const { send, end } = running();
+    fireEvent.pointerDown(button("Stop response"));
+    over(button("Stop response"));
+    end();
+    fireEvent.click(button("Send message"));
+    expect(send).toHaveBeenCalledTimes(1);
+  });
+
   it("Enter held down is one press, on the button and in the box", () => {
     const { send, box, end } = running();
     // Not prevented: the browser clicks the button.

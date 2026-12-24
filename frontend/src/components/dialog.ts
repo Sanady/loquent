@@ -6,10 +6,19 @@ function focusables(root: HTMLElement): HTMLElement[] {
   );
 }
 
-/** A modal dialog's onKeyDown: Tab stays inside it. */
+/**
+ * An onKeyDown for where a button puts the focus on another one: Enter held down is one press.
+ * The browser would click again with every repeat, and so say yes to what the first one asked.
+ */
+export function ignoreHeldEnter(e: KeyboardEvent) {
+  if (e.repeat && e.key === "Enter" && (e.target as Element).closest("button")) e.preventDefault();
+}
+
+/** A modal dialog's onKeyDown: Tab stays inside it, and Enter held down is one press. */
 export function useTabTrap(dialog: RefObject<HTMLElement | null>) {
   return useCallback(
     (e: KeyboardEvent) => {
+      ignoreHeldEnter(e);
       if (e.key !== "Tab" || !dialog.current) return;
       const items = focusables(dialog.current);
       const active = document.activeElement;

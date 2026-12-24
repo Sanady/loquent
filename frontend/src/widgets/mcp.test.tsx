@@ -829,6 +829,9 @@ describe("connect", () => {
       expect(card("connect").textContent).not.toMatch(/attached/);
       fireEvent.click(button("Connect GitHub"));
       await act(() => vi.advanceTimersByTimeAsync(0));
+      fireEvent.click(button("Leave and connect")); // the rest of a double click on Connect
+      await act(() => vi.advanceTimersByTimeAsync(500));
+      expect(mcpConnect).not.toHaveBeenCalled();
       fireEvent.click(button("Leave and connect"));
       await act(() => vi.advanceTimersByTimeAsync(0));
       expect(assign).toHaveBeenCalledOnce();

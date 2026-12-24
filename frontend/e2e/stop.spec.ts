@@ -128,3 +128,31 @@ test("from the keyboard, the focus goes with the button, and on to the box when 
   await expect(log(page).getByText("Stopped")).toBeVisible();
   await expect(box(page)).toBeFocused();
 });
+
+for (const name of ["the mouse button", "a finger"])
+  test.describe(() => {
+    test.use({ hasTouch: TOUCH.includes(name) });
+    test(`${name} let go outside Stop is no press: a later click without one sends`, async ({ page }) => {
+      const runs = await countRuns(page);
+      await box(page).fill("slow drag");
+      await box(page).press("Enter");
+      await expect(log(page).getByText(/part1 /)).toBeVisible();
+      const { x, y } = await middle(page);
+      if (name === "a finger") {
+        const cdp = await page.context().newCDPSession(page);
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [{ x, y }] });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: x - 100, y }] });
+        await cdp.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+      } else {
+        await page.mouse.move(x, y);
+        await page.mouse.down();
+        await page.mouse.move(x - 100, y);
+        await page.mouse.up();
+      }
+      await box(page).fill("a follow-up");
+      await expect(send(page)).toBeEnabled({ timeout: 15_000 });
+      await send(page).evaluate((b: HTMLElement) => b.click()); // as assistive technology does
+      await expect(log(page).getByText("Hello from Loquent")).toBeVisible();
+      expect(runs.n).toBe(2);
+    });
+  });

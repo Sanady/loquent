@@ -105,6 +105,23 @@ export function Composer() {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const role = busy ? "stop" : "send";
   const pressed = useRef<typeof role | null>(null);
+  // Let go elsewhere, it is over without a click. A finger's events go to the button wherever it
+  // is, and it may slip a little and still tap.
+  useEffect(() => {
+    const onEnd = (e: PointerEvent) => {
+      const at = buttonRef.current?.getBoundingClientRect();
+      const slip = e.pointerType === "touch" ? 16 : 0;
+      const over =
+        at && e.clientX >= at.left - slip && e.clientX <= at.right + slip && e.clientY >= at.top - slip && e.clientY <= at.bottom + slip;
+      if (e.type === "pointercancel" || !over || !e.composedPath().includes(buttonRef.current!)) pressed.current = null;
+    };
+    window.addEventListener("pointerup", onEnd, true);
+    window.addEventListener("pointercancel", onEnd, true);
+    return () => {
+      window.removeEventListener("pointerup", onEnd, true);
+      window.removeEventListener("pointercancel", onEnd, true);
+    };
+  }, []);
   const onButtonClick = () => {
     const on = pressed.current ?? role; // null: a click without a press (assistive technology)
     pressed.current = null;

@@ -446,6 +446,35 @@ describe("App", () => {
     expect(document.activeElement).toBe(screen.getByRole("button", { name: /new chat/i }));
   });
 
+  it("Enter held down in the chats is one press", async () => {
+    const { store } = await renderApp();
+    await screen.findByText("First chat");
+    const [deleteThread, newThread] = [vi.fn(async () => {}), vi.fn()];
+    act(() => store.setState({ deleteThread, newThread }));
+    // Not prevented, the browser clicks the button that has the focus.
+    const enter = (repeat = false) => {
+      const el = document.activeElement!;
+      if (fireEvent.keyDown(el, { key: "Enter", repeat }) && el instanceof HTMLButtonElement) fireEvent.click(el);
+    };
+
+    act(() => screen.getByRole("button", { name: "Rename First chat" }).focus());
+    enter();
+    const title = () => screen.getByRole("textbox", { name: "Chat title" });
+    fireEvent.keyDown(title(), { key: "Enter", repeat: true });
+    fireEvent.keyDown(title(), { key: "Enter" });
+
+    act(() => screen.getByRole("button", { name: "Delete First chat" }).focus());
+    enter();
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /confirm delete/i }));
+    enter(true);
+    expect(deleteThread).not.toHaveBeenCalled();
+    enter();
+    expect(deleteThread).toHaveBeenCalledTimes(1);
+    expect(document.activeElement).toBe(screen.getByRole("button", { name: /new chat/i }));
+    enter(true);
+    expect(newThread).not.toHaveBeenCalled();
+  });
+
   describe("narrow screens", () => {
     beforeEach(() => {
       vi.stubGlobal(
