@@ -16,6 +16,7 @@ from pydantic import ValidationError
 
 from loquent.app import prepare, run
 from loquent.auth import InsecureConfigError, hash_password
+from loquent.mcp.config import load_mcp_config, require_mcp_extra, validate_mcp
 from loquent.settings import Settings
 from loquent.store.factory import open_store
 
@@ -66,6 +67,13 @@ def _load_target(target: str) -> Any:
     return obj
 
 
+def _invalid_settings(e: ValidationError) -> CliError:
+    details = "; ".join(
+        f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()
+    )
+    return CliError(f"invalid settings: {details}")
+
+
 def _cmd_serve(args: argparse.Namespace) -> int:
     agent = _load_target(args.target)
     overrides: dict[str, Any] = {}
@@ -101,10 +109,7 @@ def _cmd_serve(args: argparse.Namespace) -> int:
         hint = " Pass --insecure-no-auth to override." if "insecure_no_auth" in str(e) else ""
         raise CliError(f"{e}{hint}") from e
     except ValidationError as e:
-        details = "; ".join(
-            f"{'.'.join(str(x) for x in err['loc'])}: {err['msg']}" for err in e.errors()
-        )
-        raise CliError(f"invalid settings: {details}") from e
+        raise _invalid_settings(e) from e
     except (TypeError, ValueError) as e:
         raise CliError(str(e)) from e
     run(app, settings)  # outside the try: runtime errors keep their traceback
@@ -133,6 +138,29 @@ def _cmd_user_add(args: argparse.Namespace) -> int:
         raise CliError(str(e)) from e
     print(f"created user {args.username}")
     return 0
+
+
+def _cmd_mcp_check(args: argparse.Namespace) -> int:
+    try:
+        settings = Settings(**({} if args.mcp is None else {"mcp_config": args.mcp}))
+        if settings.mcp_config is None:
+            raise CliError("no MCP config file: pass --mcp PATH or set LOQUENT_MCP_CONFIG")
+        servers = load_mcp_config(settings.mcp_config, os.environ)
+        if servers:
+            require_mcp_extra()
+        validate_mcp(
+            servers, settings, auth_kind=settings.auth, insecure_no_auth=settings.insecure_no_auth
+        )
+    except ValidationError as e:
+        raise _invalid_settings(e) from e
+    except ValueError as e:
+        raise CliError(str(e)) from e
+    if not servers:
+        print("no MCP servers are configured")
+        return 0
+    from loquent.mcp.check import run_check  # imports the SDK
+
+    return run_check(servers, settings)
 
 
 def _parser() -> argparse.ArgumentParser:
@@ -176,6 +204,24 @@ def _parser() -> argparse.ArgumentParser:
     add.add_argument("username")
     add.add_argument("--store", metavar="URL")
     add.set_defaults(func=_cmd_user_add)
+
+    m = sub.add_parser("mcp", help="work with MCP servers")
+    msub = m.add_subparsers(dest="mcp_command", required=True)
+    check = msub.add_parser(
+        "check",
+        help="connect to every MCP server and list its tools",
+        description="Connect to every server in the MCP config file and list its tools, each with "
+        "its rule: auto (runs by itself), ask (needs the user's approval) or deny (not available). "
+        "Reads the same LOQUENT_* settings as the app. Exit code 0: all fine; 1: a server failed; "
+        "2: wrong usage or configuration.",
+    )
+    check.add_argument(
+        "--mcp",
+        metavar="PATH",
+        type=Path,
+        help="JSON file of MCP servers (default: LOQUENT_MCP_CONFIG)",
+    )
+    check.set_defaults(func=_cmd_mcp_check)
     return p
 
 

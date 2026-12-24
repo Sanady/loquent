@@ -343,6 +343,16 @@ class UserOAuth:
                 params["prompt"] = "consent"  # OpenID Connect Core §11
         return _with_query(str(meta.authorization_endpoint), params)
 
+    async def check(self, server: MCPServer) -> None:
+        """Raise what ``start_connect`` would, as far as that shows without registering a client
+        or touching the store."""
+        try:
+            async with asyncio.timeout(CONNECT_TIMEOUT_S):
+                found = await self._discover(server)
+        except TimeoutError:
+            raise OAuthUnavailable("OAuth discovery timed out") from None
+        self._known_client(server, found)
+
     async def finish_connect(
         self, state: str, code: str | None, user_id: str, *, iss: str | None = None
     ) -> Finished:
@@ -761,6 +771,10 @@ class UserOAuth:
 
     async def _client(self, server: MCPServer, found: _Discovered) -> Record:
         """Pre-registered, then a Client ID Metadata Document, then dynamic registration."""
+        return self._known_client(server, found) or await self._register(server, found)
+
+    def _known_client(self, server: MCPServer, found: _Discovered) -> Record | None:
+        """The client to use without registering one; None when that is the way to go."""
         assert isinstance(server.auth, OAuthUser)
         auth, meta = server.auth, found.meta
         if auth.client_id:
@@ -774,7 +788,7 @@ class UserOAuth:
             return {"kind": "cimd", "client_id": document, "method": "none"}
         if meta.registration_endpoint is None:
             raise OAuthSetupError("this server needs a client ID; set auth.client_id")
-        return await self._register(server, found)
+        return None
 
     async def _register(self, server: MCPServer, found: _Discovered) -> Record:
         """The dynamic registration every user of this issuer shares, made when missing."""

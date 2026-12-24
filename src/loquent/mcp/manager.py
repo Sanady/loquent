@@ -42,7 +42,7 @@ import threading
 import time
 import weakref
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Literal, TextIO
 
 import anyio
@@ -132,16 +132,24 @@ class MCPTool:
     description: str
     input_schema: dict
     approval: Approval
+    reason: str = field(default="", repr=False, compare=False)  # for ``approval``, if not obvious
+
+
+def can_be_called(exposed: str) -> bool:
+    """Whether model APIs accept ``exposed`` as a tool name."""
+    return _EXPOSED_RE.fullmatch(exposed) is not None
 
 
 def _as_tool(server: MCPServer, t: mt.Tool) -> MCPTool:
+    approval, reason = explain_approval(server, t.name, t.annotations)
     return MCPTool(
         server=server.name,
         name=t.name,
         exposed=f"{server.name}__{t.name}",
         description=t.description or "",
         input_schema=dict(t.input_schema or {}),
-        approval=resolve_approval(server, t.name, t.annotations),
+        approval=approval,
+        reason=reason,
     )
 
 
@@ -215,16 +223,24 @@ def resolve_approval(server: MCPServer, tool_name: str, annotations: Any) -> App
 
     Globs are case-sensitive ``fnmatch`` patterns.
     """
+    return explain_approval(server, tool_name, annotations)[0]
+
+
+def explain_approval(server: MCPServer, tool_name: str, annotations: Any) -> tuple[Approval, str]:
+    """``resolve_approval``, and why; no reason where it is just the server's ``approval``."""
     rules = server.tools
     if _matches(tool_name, rules.deny):
-        return "deny"
+        return "deny", "matches tools.deny"
     if _matches(tool_name, rules.ask):
-        return "ask"
+        return "ask", "matches tools.ask"
     if rules.allow and not _matches(tool_name, rules.allow):
-        return "deny"
+        return "deny", "not in tools.allow"
     if server.approval is not None:
-        return server.approval
-    return "auto" if _read_only(annotations) else "ask"
+        return server.approval, ""
+    if _read_only(annotations):
+        return "auto", "marked read-only by the server"
+    also = "; tools.allow approves nothing" if rules.allow else ""
+    return "ask", f"not marked read-only by the server{also}"
 
 
 class _Moved(Exception):
@@ -293,6 +309,10 @@ def _guard_stdio_env() -> None:
     sdk_stdio.get_default_environment = guarded  # type: ignore[assignment]
 
 
+def stderr_thread_name(server: str) -> str:
+    return f"mcp-stderr-{server}"
+
+
 def _stderr_to_log(server: str, redactor: Redactor) -> TextIO:
     """A pipe for a child's stderr; a daemon thread logs its lines at debug level."""
     read_fd, write_fd = os.pipe()
@@ -302,9 +322,10 @@ def _stderr_to_log(server: str, redactor: Redactor) -> TextIO:
             for line in f:
                 text = line.decode("utf-8", errors="replace").rstrip()
                 if text:
-                    log.debug("mcp server %r stderr: %s", server, redactor.redact(text))
+                    log.debug("mcp server %r stderr: %s", server, redactor.redact(text),
+                              extra={"mcp_stderr_of": server})  # fmt: skip
 
-    threading.Thread(target=pump, name=f"mcp-stderr-{server}", daemon=True).start()
+    threading.Thread(target=pump, name=stderr_thread_name(server), daemon=True).start()
     return os.fdopen(write_fd, "w")
 
 
@@ -1008,7 +1029,7 @@ class MCPManager:
         for server, tools in listed:
             for t in tools:
                 exposed = f"{server.name}__{t.name}"
-                if not _EXPOSED_RE.fullmatch(exposed):
+                if not can_be_called(exposed):
                     self._warn(
                         f"name:{exposed}",
                         f"mcp server {server.name!r}: tool {t.name!r} gives the name "
