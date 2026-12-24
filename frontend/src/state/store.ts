@@ -129,7 +129,8 @@ export interface AppState {
   /**
    * send/answer/regenerate return a promise that settles when the run ENDS (stream finished,
    * polling reached a terminal status, or the user switched threads). It resolves true if the
-   * server accepted the run, false otherwise. A refused call (another run starting or running)
+   * server accepted the run (or may have, when the user left before it replied to a message),
+   * false otherwise. A refused call (another run starting or running)
    * resolves false immediately without touching `starting`; an accepted one flips `starting`
    * true synchronously, which is how the composer knows the send was taken.
    */
@@ -322,7 +323,9 @@ export function createAppStore(
   /** Tell the composer to show `text`, if it still holds `over`. */
   function showDraft(text: string, over: string, files = draft.files) {
     draft = { text, files };
-    store.setState({ restoredDraft: { text, over, files } });
+    // The composer may not have come to the last one yet, and still hold what that was to replace.
+    const last = store.getState().restoredDraft;
+    store.setState({ restoredDraft: { text, over: last?.text === over ? last.over : over, files } });
   }
 
   /** Hand the open thread's copy to its own user, unless something is being written. */
@@ -338,14 +341,24 @@ export function createAppStore(
   /** Another thread is open: a kept text stays behind in its own. */
   function threadChanged() {
     const old = kept;
+    if (old && old.thread === store.getState().currentThreadId) return; // it has moved (moveDraft)
     kept = null;
     // Without a copy it stays in the composer, as any text does.
-    if (old?.saved && old.text.trim() !== "") {
-      showDraft("", old.text);
-      const over = old.text;
-      offerDraft();
-      if (kept) showDraft((kept as { text: string }).text, over);
-    } else offerDraft();
+    if (old?.saved && old.text.trim() !== "") showDraft("", old.text);
+    offerDraft();
+  }
+
+  /**
+   * The open thread is about to be another without the user leaving it: a new chat gets its id,
+   * or the thread is deleted. What is in the composer stays there, and its copy goes along.
+   */
+  function moveDraft(to: string | null) {
+    if (!kept) return;
+    const { user, thread, text } = kept;
+    forgetDraft(user, thread);
+    // Never in place of another one that waits there.
+    if (readDraft(user, to) !== null) kept = null;
+    else kept = { user, thread: to, text, saved: text.trim() !== "" && saveDraft(user, to, text) };
   }
 
   // Back can bring an old page back, after a later one has sent, changed or cleared the text.
@@ -534,11 +547,11 @@ export function createAppStore(
       const answer = threadId && input.type === "tool_result" ? { threadId, id: input.tool_call_id, value: input.answer } : null;
       const mine: Unsettled = { id: answer?.id ?? "", stop: false, sending: true };
       if (answer) unsettle(mine);
-      /** The user left before the server replied. */
-      const left = () => {
+      /** The user left before the server replied: a message counts as sent, unless it was refused. */
+      const left = (why?: unknown) => {
         clearTimeout(mine.giveUp);
         if (first && answer && mine.stop) void stopLeft(answer.threadId, answer.id, mine);
-        return !first;
+        return !first || (input.type === "message" && !(why instanceof ApiError));
       };
       try {
         for await (const { seq, event } of api.startRun(body, ac.signal)) {
@@ -566,10 +579,13 @@ export function createAppStore(
           setView((v) => applyEvent(v, event, seq));
           if (event.type === "RUN_FINISHED" || event.type === "RUN_ERROR") terminal = true;
           const tid = (event as { threadId?: string }).threadId;
-          if (event.type === "RUN_STARTED" && tid && get().currentThreadId === null) set({ currentThreadId: tid });
+          if (event.type === "RUN_STARTED" && tid && get().currentThreadId === null) {
+            moveDraft(tid);
+            set({ currentThreadId: tid });
+          }
         }
       } catch (e) {
-        if (myGen !== gen) return left();
+        if (myGen !== gen) return left(e);
         if (first && answer) return await settleAnswer(answer, myGen, e, mine);
         if (ac.signal.aborted) return false;
         if (e instanceof ApiError) {
@@ -942,7 +958,11 @@ export function createAppStore(
           return;
         }
         if (mine !== session) return;
-        if (get().currentThreadId === id) get().newThread();
+        if (get().currentThreadId === id) {
+          moveDraft(null);
+          get().newThread();
+        }
+        forgetDraft(userId(), id);
         await get().refreshThreads();
       },
 

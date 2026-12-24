@@ -144,6 +144,33 @@ for (const ms of [50, 300])
     await expect(box).toHaveValue("not sent yet");
   });
 
+test("a follow-up typed before a new chat has its id stays in the box", async ({ page }) => {
+  await disconnect(page);
+  const box = page.getByRole("textbox", { name: "Message" });
+  await page.goto("/");
+  await box.fill("hello");
+  await page.getByRole("button", { name: "Connections" }).click();
+  await page.getByRole("button", { name: "Connect gh" }).click();
+  await expect(page.getByRole("dialog").getByRole("status")).toHaveText("gh connected");
+  await page.keyboard.press("Escape");
+  await expect(box).toHaveValue("hello");
+
+  await page.route("**/api/runs", async (route) => {
+    await new Promise((r) => setTimeout(r, 1000));
+    await route.continue();
+  });
+  await page.getByRole("button", { name: "Send message" }).click();
+  await box.fill("and then");
+  expect(new URL(page.url()).hash).toBe("");
+  await expect(page).toHaveURL(/#t=/);
+  await expect(box).toHaveValue("and then");
+  await expect(page.getByRole("button", { name: "Send message" })).toBeEnabled(); // the reply is over
+  await page.reload();
+  await expect(box).toHaveValue("and then");
+  await page.getByRole("button", { name: "New chat" }).first().click();
+  await expect(box).toHaveValue("");
+});
+
 /** Hold back the reply to every POST api/runs for `ms`, after the server has taken it. */
 const slowReplies = (page: Page, ms: number) =>
   page.addInitScript((wait) => {

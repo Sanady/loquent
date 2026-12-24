@@ -43,7 +43,7 @@ export function Composer() {
   // session ended and the same user signs in again), and leaving the page keeps the text.
   useLayoutEffect(() => store.getState().noteDraft(text, files), [store, text, files]);
   const kept = useApp((s) => s.restoredDraft);
-  useEffect(() => {
+  useLayoutEffect(() => {
     if (kept === null) return;
     setText((t) => (t === kept.over ? kept.text : t));
     setFiles((f) => (f.length === 0 ? kept.files : f));

@@ -404,6 +404,123 @@ describe("a draft and leaving to sign in", () => {
     expect(box.value).toBe("for one");
   });
 
+  /** A run that is answered with `events` when `go` is called, and ends when it is aborted. */
+  const answered = (threadId: string) => {
+    let go!: () => void;
+    const startRun = vi.fn(async function* (_b: unknown, signal: AbortSignal) {
+      await new Promise<void>((resolve, reject) => {
+        go = resolve;
+        signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+      yield { seq: 1, event: { type: "RUN_STARTED", threadId, runId: "r1" } };
+      yield { seq: 2, event: { type: "RUN_FINISHED" } };
+    });
+    return { startRun, go: () => act(async () => go()) };
+  };
+  const send = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await act(async () => {});
+  };
+
+  it("a follow-up stays when a new chat gets its id, and belongs to that chat", async () => {
+    const a = await load("");
+    type(a.box, "first words");
+    await leave(a.store);
+    const run = answered("t9");
+    const { box, store } = await load("", "ann", { startRun: run.startRun });
+    expect(box.value).toBe("first words");
+    await send();
+    type(box, "and then");
+    await run.go();
+    expect(store.getState().currentThreadId).toBe("t9");
+    expect(box.value).toBe("and then");
+    expect((await load("")).box.value).toBe("");
+    const b = await load("#t=t9");
+    expect(b.box.value).toBe("and then");
+    type(b.box, "and then some");
+    expect((await load("#t=t9")).box.value).toBe("and then some");
+  });
+
+  it.each(["that was kept", "that was not kept"])("a text %s is not back when another thread is opened before the first event", async (kind) => {
+    if (kind === "that was kept") {
+      const a = await load("#t=t1");
+      type(a.box, "sent");
+      await leave(a.store);
+    }
+    const run = answered("t1");
+    const { box, store } = await load("#t=t1", "ann", { startRun: run.startRun });
+    type(box, "sent");
+    await send();
+    await act(() => store.getState().openThread("t2"));
+    expect(box.value).toBe("");
+    await act(() => store.getState().openThread("t1"));
+    expect(box.value).toBe("");
+    expect((await load("#t=t1")).box.value).toBe("");
+  });
+
+  it("is still not back when the first event comes just after another thread was opened", async () => {
+    let go!: () => void;
+    const startRun = vi.fn(async function* () {
+      await new Promise<void>((r) => (go = r));
+      yield { seq: 1, event: { type: "RUN_STARTED", threadId: "t1", runId: "r1" } };
+    });
+    const { box, store } = await load("#t=t1", "ann", { startRun });
+    type(box, "sent");
+    await send();
+    await act(() => store.getState().openThread("t2"));
+    await act(async () => go());
+    expect(box.value).toBe("");
+  });
+
+  it("stays in the box when its thread is deleted, as the text of a new chat", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "mine");
+    await leave(a.store);
+    const { box, store } = await load("#t=t1");
+    await act(() => store.getState().deleteThread("t1"));
+    expect(box.value).toBe("mine");
+    expect((await load("#t=t1")).box.value).toBe("");
+    expect((await load("")).box.value).toBe("mine");
+  });
+
+  it("of a deleted thread does not take the place of the new chat's", async () => {
+    for (const [hash, text] of [["", "for a new chat"], ["#t=t1", "mine"]]) {
+      const a = await load(hash);
+      type(a.box, text);
+      await leave(a.store);
+    }
+    const { box, store } = await load("#t=t1");
+    await act(() => store.getState().deleteThread("t1"));
+    expect(box.value).toBe("mine");
+    expect((await load("")).box.value).toBe("for a new chat");
+  });
+
+  it("goes with a thread that is deleted while another is open", async () => {
+    const a = await load("#t=t1");
+    type(a.box, "mine");
+    await leave(a.store);
+    const { store } = await load("#t=t2");
+    await act(() => store.getState().deleteThread("t1"));
+    expect(sessionStorage).toHaveLength(0);
+  });
+
+  it.each([["t2", "t3"], ["t2", "t1"], ["t3", "t2"], ["t3", "t1"]])("two changes at once, to %s and %s, mix nothing up", async (first, second) => {
+    for (const id of ["t1", "t2"]) {
+      const a = await load(`#t=${id}`);
+      type(a.box, `for ${id}`);
+      await leave(a.store);
+    }
+    const own = (id: string) => (id === "t3" ? "" : `for ${id}`);
+    const { box, store } = await load("#t=t1");
+    await act(async () => {
+      void store.getState().openThread(first);
+      void store.getState().openThread(second);
+    });
+    expect(box.value).toBe(own(second));
+    if (box.value) type(box, `${box.value}!`);
+    for (const id of ["t1", "t2", "t3"]) expect((await load(`#t=${id}`)).box.value).toBe(own(id) + (own(id) && id === second ? "!" : ""));
+  });
+
   it("is kept for Back, Forward and then finishing the sign-in", async () => {
     const a = await load("#t=t1");
     type(a.box, "mine");

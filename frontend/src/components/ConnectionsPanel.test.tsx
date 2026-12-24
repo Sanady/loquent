@@ -419,6 +419,18 @@ describe("ConnectionsPanel", () => {
       expect(store.getState()).toMatchObject({ notice: null, noticeFor: null, connectionsResult: null });
     });
 
+    it("told in the panel: gone for somebody who takes the session over", async () => {
+      const { api, store, end } = await ann();
+      await end(new ApiError(500, "http_error"));
+      await within(item("GitHub")).findByRole("alert");
+      api.me.mockImplementation(async () => user("bob"));
+      await act(() => store.getState().init()); // no login screen in between
+      expect(document.body.textContent).not.toMatch(/Couldn’t disconnect/);
+      await open();
+      expect(inPanel().queryByRole("alert")).toBeNull();
+      expect(status()).toBe("");
+    });
+
     it("told on the page: the next user does not see it", async () => {
       const { signIn, end, expire } = await ann();
       fireEvent.keyDown(document, { key: "Escape" });
