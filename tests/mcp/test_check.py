@@ -112,12 +112,12 @@ async def test_without_widgets_nothing_can_be_approved(run, monkeypatch):
 
 
 async def test_names_that_models_cannot_call_are_pointed_out(run):
-    one, two = build(extra_tools=("b__same", "has space")), build(extra_tools=("same",))
+    one, two = build(extra_tools=("_same", "has space")), build(extra_tools=("same",))
     async with serve_mcp(one) as a, serve_mcp(two) as b:
-        code, out, _ = await run({"a": {"url": a}, "a__b": {"url": b}})
+        code, out, _ = await run({"a": {"url": a}, "a_": {"url": b}})
     assert code == 0
     assert any("has space" in r and "models can't call this name" in r for r in rows(out))
-    assert "a__b__same is a tool of both a and a__b, so models get neither" in rows(out)
+    assert "a___same is a tool of both a and a_, so models get neither" in rows(out)
 
 
 async def test_server_text_cannot_touch_the_terminal_or_show_a_secret(run, monkeypatch):

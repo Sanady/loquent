@@ -16,7 +16,9 @@ import ipaddress
 import json
 import math
 import re
+import traceback
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -49,7 +51,7 @@ _FIELD_KEYS = {"type", "title", "description", "default"}
 _LIMITS = {"string": ("minLength", "maxLength"), "number": ("minimum", "maximum")}
 _LIMITS["integer"] = _LIMITS["number"]
 MAX_HOST = 253
-_NETLOC = re.compile(r"(?:([A-Za-z0-9.-]+)|\[([0-9A-Fa-f:.]+)\])(?::[0-9]+)?")
+_NETLOC = re.compile(r"(?:([A-Za-z0-9.-]+)|\[([0-9A-Fa-f:.]+)\])(?::[0-9]{1,5})?")
 _LABEL = re.compile(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?")
 _NUMERIC = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
 
@@ -117,10 +119,16 @@ def read_result(
             shown[request["key"]] = _question(request.get("params") or {})
         except Exception as exc:  # noqa: BLE001  (untrusted data: whatever it does, only decline)
             known = isinstance(exc, ValueError)
-            why = str(exc) if known else f"it could not be read ({type(exc).__name__})"
+            why = str(exc) if known else f"it could not be read ({_place(exc)})"
             out.declined.append(plain_text(why, 300))
             out.round.responses[request["key"]] = {"action": "decline"}
     return shown, out
+
+
+def _place(exc: Exception) -> str:
+    """What was raised where. Not its message, which can quote what the server sent."""
+    frame, line = list(traceback.walk_tb(exc.__traceback__))[-1]
+    return f"{type(exc).__name__} at {Path(frame.f_code.co_filename).name}:{line}"
 
 
 def _question(params: dict) -> dict:

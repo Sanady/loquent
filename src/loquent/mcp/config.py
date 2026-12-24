@@ -150,6 +150,29 @@ class CustomAuth:
         return f"CustomAuth({type(self.auth).__name__})"
 
 
+def _check_foreign_keys(data: dict[str, Any]) -> dict[str, Any]:
+    """``data`` without ``type``, which other MCP clients' files have; it says nothing new."""
+    if "disabled" in data:
+        raise ValueError(
+            "'disabled' is not supported: remove the server from the configuration to turn it "
+            "off, or only this key to keep it"
+        )
+    if "type" not in data:
+        return data
+    kind = data["type"]
+    if kind == "sse":
+        raise ValueError(
+            "type 'sse' (the old HTTP+SSE transport) is not supported: use the server's "
+            "Streamable HTTP address, with type 'http'"
+        )
+    if kind not in ("stdio", "http", "streamable-http"):
+        raise ValueError("type must be one of: stdio, http, streamable-http")
+    right, wrong = ("command", "url") if kind == "stdio" else ("url", "command")
+    if data.get(right) is None and data.get(wrong) is not None:
+        raise ValueError(f"type {kind!r} goes with {right!r}, not with {wrong!r}")
+    return {k: v for k, v in data.items() if k != "type"}
+
+
 Auth = NoneAuth | HeaderAuth | OAuthApp | OAuthUser | CustomAuth
 
 
@@ -197,6 +220,8 @@ class MCPServer(BaseModel):
     @model_validator(mode="before")
     @classmethod
     def _pick_auth(cls, data: Any) -> Any:
+        if isinstance(data, dict):
+            data = _check_foreign_keys(data)
         if isinstance(data, dict) and _is_httpx2_auth(data.get("auth")):
             data = {**data, "auth": CustomAuth(data["auth"])}
         elif isinstance(data, dict) and _is_httpx_auth(data.get("auth")):
@@ -226,6 +251,11 @@ class MCPServer(BaseModel):
     def _check(self) -> MCPServer:
         if not NAME_RE.fullmatch(self.name):
             raise ValueError(f"name {self.name!r} must match {NAME_RE.pattern}")
+        if "__" in self.name:
+            raise ValueError(
+                f"name {self.name!r} must not contain '__', which separates a server's name from "
+                "a tool's"
+            )
         if (self.command is None) == (self.url is None):
             raise ValueError("set exactly one of 'command' or 'url'")
         if self.url is not None:
@@ -375,7 +405,8 @@ def validate_mcp(
             continue
         if s.transport != "http":
             raise fail("per-user OAuth (auth.for 'user') needs an HTTP server, not stdio")
-        if insecure_no_auth:
+        # With another sign-in the flag only allows a public address: users stay apart.
+        if insecure_no_auth and auth_kind == "none":
             raise fail(
                 "per-user OAuth (auth.for 'user') is refused with insecure_no_auth=True: "
                 "every visitor would share one set of tokens"

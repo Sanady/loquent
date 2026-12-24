@@ -184,26 +184,26 @@ async def test_explicit_key():
 
 @pytest.mark.parametrize("same_run", [False, True])
 async def test_a_key_belongs_to_one_tool(same_run, caplog):
-    """Also when server and tool make up the same name: ``a`` + ``b__look``, ``a__b`` + ``look``."""
+    """Also when server and tool make up the same name: ``a`` + ``_look``, ``a_`` + ``look``."""
 
     async def agent(messages, ctx):
         if ctx.answer is None:
-            yield (await ctx.mcp.call("a", "b__look", {"what": "x"}, key="k")).text
+            yield (await ctx.mcp.call("a", "_look", {"what": "x"}, key="k")).text
         if ctx.answer is not None or same_run:
-            yield (await ctx.mcp.call("a__b", "look", {"what": "x"}, key="k")).text
+            yield (await ctx.mcp.call("a_", "look", {"what": "x"}, key="k")).text
         yield ui.ask(CONFIRM)
 
     one, two = Recorder(), Recorder()
-    one.add("b__look", read_only=True)
+    one.add("_look", read_only=True)
     async with serve_mcp(one.server) as u1, serve_mcp(two.server) as u2:
-        servers = [MCPServer(name="a", url=u1), MCPServer(name="a__b", url=u2)]
+        servers = [MCPServer(name="a", url=u1), MCPServer(name="a_", url=u2)]
         async with client(agent, *servers) as c:
             ev = await say(c)
             if not same_run:
                 ev = await answer(c, tid_of(ev), *pending(ev), CONFIRMED)
             assert failed(ev) and one.ran == ["x"] and two.ran == []
     line = next(x for x in caplog.text.splitlines() if x.startswith("ValueError"))
-    assert "a: b__look" in line and "a__b: look" in line
+    assert "a: _look" in line and "a_: look" in line
 
 
 async def test_gathered_calls_get_stable_ids():
@@ -976,16 +976,16 @@ async def test_a_slow_server_is_waited_for(monkeypatch):
 
 
 async def test_two_servers_with_colliding_names():
-    """``a`` + ``b__do`` and ``a__b`` + ``do`` look the same; each call goes where it was sent."""
+    """``a`` + ``_do`` and ``a_`` + ``do`` look the same; each call goes where it was sent."""
 
     async def agent(messages, ctx):
-        yield (await ctx.mcp.call("a", "b__look", {"what": "1"})).text
-        yield (await ctx.mcp.call("a__b", "look", {"what": "2"})).text
+        yield (await ctx.mcp.call("a", "_look", {"what": "1"})).text
+        yield (await ctx.mcp.call("a_", "look", {"what": "2"})).text
 
     one, two = Recorder(), Recorder()
-    one.add("b__look", read_only=True)
+    one.add("_look", read_only=True)
     async with serve_mcp(one.server) as u1, serve_mcp(two.server) as u2:
-        servers = [MCPServer(name="a", url=u1), MCPServer(name="a__b", url=u2)]
+        servers = [MCPServer(name="a", url=u1), MCPServer(name="a_", url=u2)]
         async with client(agent, *servers) as c:
             await say(c)
     assert (one.ran, two.ran) == (["1"], ["2"])
@@ -997,7 +997,7 @@ async def test_colliding_names_keep_their_own_rules(order):
     got = {}
 
     async def agent(messages, ctx):
-        both = [("a", "b__look"), ("a__b", "look")][::order]
+        both = [("a", "_look"), ("a_", "look")][::order]
         out = await asyncio.gather(
             *(ctx.mcp.call(s, t, {"what": "x"}) for s, t in both), return_exceptions=True
         )
@@ -1005,12 +1005,12 @@ async def test_colliding_names_keep_their_own_rules(order):
         yield "ok"
 
     one, two = Recorder(), Recorder()
-    one.add("b__look")  # needs approval; the other one doesn't
+    one.add("_look")  # needs approval; the other one doesn't
     async with serve_mcp(one.server) as u1, serve_mcp(two.server) as u2:
-        servers = [MCPServer(name="a", url=u1), MCPServer(name="a__b", url=u2)]
+        servers = [MCPServer(name="a", url=u1), MCPServer(name="a_", url=u2)]
         async with client(agent, *servers) as c:
             await say(c)
-    assert isinstance(got["a"], loquent.ApprovalRequired) and got["a__b"].text == "look x"
+    assert isinstance(got["a"], loquent.ApprovalRequired) and got["a_"].text == "look x"
     assert (one.ran, two.ran) == ([], ["x"])
 
 

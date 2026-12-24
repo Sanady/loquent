@@ -266,6 +266,7 @@ async def test_rich_schema_declined(spec, caplog):
         "https://a.0x7f/", "https://127.0.0.01/", "https://1.2.3.4.5/", "https://a..b/",
         "https://a_b.com/", "https://-a.com/", "https://a-.com/", f"https://{'a' * 64}.com/",
         f"https://{'a.' * 127}com/", "https://[::1", "https://[1::2::3]/", "http://0x7f.0.0.1/",
+        "https://example.com:000443/", "https://[::1]:000443/", "https://example.com:/",
     ],
 )  # fmt: skip
 async def test_unsafe_links_are_declined(url, caplog):
@@ -681,7 +682,9 @@ async def test_an_unexpected_error_declines_only_that_question(monkeypatch, capl
         ev = await answer(c, tid_of(ev), *pending(ev), CANCEL)
         assert asker.calls[1][2] == {"a": DECLINE, "b": CANCEL} and said(ev).endswith("done")
     (line,) = [m for m in caplog.messages if "declined" in m]
-    assert "RuntimeError" in line and "secret detail" not in line
+    line_no = fragile.__code__.co_firstlineno + 2
+    assert f"(RuntimeError at test_elicitation.py:{line_no})" in line
+    assert "secret detail" not in line
 
 
 @pytest.mark.parametrize(

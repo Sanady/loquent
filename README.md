@@ -421,11 +421,13 @@ For servers that take each user's own account it only looks up the sign-in servi
 
 Pass the file with `--mcp PATH`, `mcp_config=` or `LOQUENT_MCP_CONFIG`. It is read at startup.
 A server name is a lowercase letter followed by up to 31 lowercase letters, digits, `-` or `_`.
-Keys that Loquent doesn't know are refused.
+It can't contain `__`, which separates it from the tool's name in what the model sees. Keys that
+Loquent doesn't know are refused, and so is `disabled`: to turn a server off, remove it.
 
 | Key | Default | What it does |
 |---|---|---|
 | `command` | | Program to start; Loquent talks to it over stdin and stdout. Set this or `url`. |
+| `type` | | Not needed, but accepted because other apps' files have it: `stdio` with `command`; `http` or `streamable-http` with `url`. `sse`, the older transport, is not supported. |
 | `args` | `[]` | Its arguments. |
 | `env` | `{}` | Its environment variables. It gets these and `PATH`, but nothing else of Loquent's own environment (on Windows, also a few system variables). |
 | `url` | | Address of a Streamable HTTP server. `https` only, except on loopback. |
@@ -530,7 +532,7 @@ This needs:
   back to `<public_url>/api/mcp/oauth/callback`; that is the redirect URL to give the provider if
   it asks for one.
 - `LOQUENT_SECRET_KEY`, which encrypts the tokens (see [below](#mcp-and-secret_key)).
-- no `insecure_no_auth`: every visitor would share one account.
+- no `insecure_no_auth` without a sign-in (`auth="none"`): every visitor would share one account.
 
 Without a `client_id`, Loquent introduces itself to the provider, by a client metadata document
 (when `public_url` is `https`) or by dynamic registration. If the provider supports neither,

@@ -238,18 +238,18 @@ async def test_custom_httpx_auth_used():
 
 
 async def test_namespacing_and_collision_skipped(caplog):
-    # Server "a" has tool "b__echo" and server "a__b" has tool "echo": both expose
-    # "a__b__echo", so neither is offered. "bad.name" is not a valid tool name for models.
-    srv = build(extra_tools=("b__echo", "bad.name"))
-    async with serve_mcp(srv) as url, manager(http(url, name="a"), http(url, name="a__b")) as m:
+    # Server "a" has tool "_echo" and server "a_" has tool "echo": both expose
+    # "a___echo", so neither is offered. "bad.name" is not a valid tool name for models.
+    srv = build(extra_tools=("_echo", "bad.name"))
+    async with serve_mcp(srv) as url, manager(http(url, name="a"), http(url, name="a_")) as m:
         with caplog.at_level(logging.WARNING, logger="loquent.mcp"):
             tools = by_exposed(await m.tools_for(APP))
-        assert "a__b__echo" not in tools
-        assert {"a__echo", "a__lookup", "a__b__lookup"} <= set(tools)
-        assert tools["a__echo"].name == "echo" and tools["a__b__lookup"].server == "a__b"
+        assert "a___echo" not in tools
+        assert {"a__echo", "a__lookup", "a___lookup"} <= set(tools)
+        assert tools["a__echo"].name == "echo" and tools["a___lookup"].server == "a_"
         assert not any("bad.name" in t for t in tools)
-        assert "a__b__echo" in caplog.text and "bad.name" in caplog.text
-        out = await m.call(APP, "a__b__echo", {"text": "x"})
+        assert "a___echo" in caplog.text and "bad.name" in caplog.text
+        out = await m.call(APP, "a___echo", {"text": "x"})
         assert out.is_error and out.text == "This tool is not available."
 
 

@@ -101,10 +101,21 @@ def routes(deps: Deps) -> list[Route]:
             ) from None
         return JSONResponse({"authorize_url": url}, headers={"Cache-Control": "no-store"})
 
+    def to(location: str) -> Response:
+        return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+
     async def callback(request: Request) -> Response:
         if request.method != "GET":  # Starlette adds HEAD; it must not spend the state
             raise ApiError(405, "method_not_allowed")
-        user = await deps.user(request)
+        # Where nothing is known, or may be said, about whose flow it was: just open the app.
+        home = _with_result(f"{urlsplit(settings.public_url or '').path}/", "failed")
+        try:
+            user = await deps.user(request)
+        except ApiError as e:
+            if e.status != 401:
+                raise
+            # The session ended during the sign-in. The state stays good for its own user.
+            return to(home)
         if oauth is None:
             raise not_found()
         from loquent.mcp.oauth import OAuthCallbackError
@@ -121,10 +132,8 @@ def routes(deps: Deps) -> list[Route]:
             if e.server is not None:
                 location = _with_result(e.return_to, f"failed:{e.server}")
             else:
-                # Whose flow it was is unknown, so say nothing about it: just open the app.
-                home = f"{urlsplit(settings.public_url or '').path}/"
-                location = _with_result(home, "failed")
-        return RedirectResponse(location, status_code=303, headers={"Cache-Control": "no-store"})
+                location = home
+        return to(location)
 
     async def disconnect(request: Request) -> Response:
         user = await deps.user(request)

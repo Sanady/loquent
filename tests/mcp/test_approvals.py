@@ -251,7 +251,7 @@ async def test_the_card_shows_the_exact_arguments():
     raw = (
         '{"id":9007199254740993,"f":0.10000000000000000001,"big":[1E+2,-0,{}, []],"ok":true,'
         '"none":null,"id2":1,"id2":2,"k\u202ey":"a\\u202eb\u2066c\u200bd\ufeff\x7f\x85\u00a0\\n\\\\u",'
-        '"nice":"d\u00e9j\u00e0 \u65e5\u672c","tag":"\U000e0041\u3164"}'
+        '"nice":"d\u00e9j\u00e0 \u65e5\u672c","tag":"\U000e0041\u3164\U00016fe4\U0001d159\U00013441"}'
     )
     args = await shown_text(raw)
     assert (
@@ -270,7 +270,7 @@ async def test_the_card_shows_the_exact_arguments():
   "id2": 2,
   "k\\u202ey": "a\\u202eb\\u2066c\\u200bd\\ufeff\\u007f\\u0085\\u00a0\\n\\\\u",
   "nice": "d\u00e9j\u00e0 \u65e5\u672c",
-  "tag": "\\udb40\\udc41\\u3164"
+  "tag": "\\udb40\\udc41\\u3164\\ud81b\\udfe4\\ud834\\udd59\\ud80d\\udc41"
 }"""
     )
     assert set(args) == {"call_id", "server", "tool", "args", "args_text", "fingerprint"}

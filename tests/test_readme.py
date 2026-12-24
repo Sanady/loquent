@@ -314,7 +314,7 @@ def test_what_the_guide_says_about_masking():
 def test_the_mcp_guide_names_real_things():
     guide = _mcp_guide()
     keys = set(re.findall(r"^\| `(\w+)` \|", guide, re.MULTILINE))
-    assert keys == set(MCPServer.model_fields) - {"name"}
+    assert keys == set(MCPServer.model_fields) - {"name"} | {"type"}  # which is only checked
     for name in ("issuer", "client_secret"):
         assert name in OAuthUser.model_fields and f"`auth.{name}`" in guide
     from loquent.store import Store

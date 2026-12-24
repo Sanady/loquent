@@ -143,6 +143,46 @@ def test_unknown_key_rejected(tmp_path):
         )
 
 
+HTTP, STDIO = {"url": "https://a/m"}, {"command": "x"}
+
+
+@pytest.mark.parametrize(
+    ("kind", "entry"), [("stdio", STDIO), ("http", HTTP), ("streamable-http", HTTP)]
+)
+def test_type_is_accepted_when_it_agrees(tmp_path, kind, entry):
+    (s,) = load_mcp_config(write(tmp_path, {"a": {"type": kind, **entry}}), {})
+    assert s == MCPServer(name="a", **entry)
+
+
+@pytest.mark.parametrize(
+    ("entry", "message"),
+    [
+        ({"type": "sse", **HTTP}, "'sse'.*not supported.*Streamable HTTP"),
+        ({"type": "stdio", **HTTP}, "type 'stdio' goes with 'command', not with 'url'"),
+        ({"type": "http", **STDIO}, "type 'http' goes with 'url', not with 'command'"),
+        ({"type": "streamable-http", **STDIO}, "'streamable-http' goes with 'url'"),
+        ({"type": "http"}, "exactly one of 'command' or 'url'"),
+        ({"type": "stdio", **HTTP, **STDIO}, "exactly one of 'command' or 'url'"),
+        ({"type": "s3cret", **HTTP}, "type must be one of: stdio, http, streamable-http"),
+        ({"type": None, **HTTP}, "type must be one of"),
+        ({"type": ["http"], **HTTP}, "type must be one of"),
+        ({"disabled": True, **HTTP}, "'disabled'.*remove the server"),
+        ({"disabled": False, **HTTP}, "'disabled'.*remove the server"),
+    ],
+)
+def test_type_and_disabled_are_refused_with_a_clear_message(tmp_path, entry, message):
+    with pytest.raises(MCPConfigError, match=f"mcp server 'a'.*{message}") as e:
+        load_mcp_config(write(tmp_path, {"a": entry}), {})
+    assert "s3cret" not in str(e.value) and "Extra inputs" not in str(e.value)
+
+
+@pytest.mark.parametrize("name", ["a__b", "a__", "a___b"])
+def test_a_name_with_two_underscores_is_refused(tmp_path, name):
+    with pytest.raises(MCPConfigError, match=f"'{name}' must not contain '__'"):
+        load_mcp_config(write(tmp_path, {name: STDIO}), {})
+    assert MCPServer(name="a_b-c_d", command="x").name == "a_b-c_d"
+
+
 def user_server(**kw):
     return MCPServer(name="gh", url="https://a/mcp", auth=OAuthUser(), **kw)
 
@@ -188,6 +228,9 @@ def test_per_user_refused_with_insecure_no_auth():
     with pytest.raises(MCPConfigError, match="mcp server 'gh'.*insecure_no_auth"):
         check([user_server()], auth_kind="none", insecure=True, **GOOD)
     check([user_server()], auth_kind="none", **GOOD)  # loopback no-auth: single local user
+    # With these it only allows the public address: each user still has an account of their own.
+    check([user_server()], auth_kind="custom", insecure=True, **GOOD)
+    check([user_server()], auth_kind="password", insecure=True, **GOOD)
 
 
 def test_per_user_refused_for_stdio():

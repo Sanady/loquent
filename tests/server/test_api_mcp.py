@@ -119,11 +119,16 @@ async def test_state_single_use_and_user_bound(tmp_path):
 
 
 async def test_callback_needs_a_session_and_keeps_the_state(tmp_path):
-    async with protected() as (_fake, gh), app_client(tmp_path, gh) as c:
+    async with protected() as (fake, gh), app_client(tmp_path, gh) as c:
         await sign_in(c, "ann")
-        params = await approve(await start(c))
+        params = await approve(await start(c, "/private-path"))
         async with new_client(c.app) as anon:
-            assert (await callback(anon, params)).status_code == 401
+            for given in (params, {"state": "unknown", "code": "x"}, {}):  # nobody can tell which
+                r = await callback(anon, given)
+                assert (r.status_code, r.text) == (303, "")
+                assert r.headers["location"] == "/#mcp=failed"
+                assert r.headers["cache-control"] == "no-store"
+        assert fake.token_requests == []
         assert (await c.head("/api/mcp/oauth/callback", params=params)).status_code == 405
         assert "connected:gh" in (await callback(c, params)).headers["location"]
 
@@ -154,6 +159,9 @@ async def test_sub_path(tmp_path):
         assert r.headers["location"] == "/chat/#mcp=connected:gh"
         r = await c.get("/chat/api/mcp/oauth/callback", params=params)
         assert r.headers["location"] == "/chat/#mcp=failed"
+        c.cookies.clear()
+        r = await c.get("/chat/api/mcp/oauth/callback", params=params)
+        assert (r.status_code, r.headers["location"]) == (303, "/chat/#mcp=failed")
 
 
 async def test_as_error_is_never_echoed(tmp_path, caplog):
