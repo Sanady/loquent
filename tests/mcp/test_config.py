@@ -384,7 +384,7 @@ def test_base_install_never_imports_the_sdk(tmp_path):
     code = (
         "import sys, loquent\n"
         "from loquent import App\n"
-        "App(lambda m: 'x', store_url='sqlite:///" + str(tmp_path / "t.db") + "')\n"
+        f"App(lambda m: 'x', store_url={f'sqlite:///{tmp_path}/t.db'!r})\n"
         "bad = sorted(m for m in sys.modules if m.split('.')[0] in ('mcp', 'httpx2'))\n"
         "assert not bad, bad\n"
     )

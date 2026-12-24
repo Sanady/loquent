@@ -1398,9 +1398,10 @@ async def test_many_uses_at_once_share_the_listings_of_a_server_that_always_chan
         before, started = c.rec.listings, time.monotonic()
         assert all(await asyncio.gather(*(use(i) for i in range(uses))))
         took = time.monotonic() - started
-        # One after another, however many wait: each takes at least ``took_s``.
+        # One after another, however many wait: each takes at least ``took_s``, or up to 16 ms less
+        # where timers are that coarse.
         listings = c.rec.listings - before
-        assert c.rec.at_once == 1 and listings <= took / took_s + 1
+        assert c.rec.at_once == 1 and listings <= took / (took_s - 0.016) + 1
         assert listings <= 12 and took < 5
         assert len(c.ran) == uses // 3
 

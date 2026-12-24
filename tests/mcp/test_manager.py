@@ -29,7 +29,7 @@ from mcp.types import (
     TextResourceContents,
     ToolAnnotations,
 )
-from servers import LATE_S, build, free_socket, serve_asgi, serve_mcp
+from servers import LATE_S, build, free_socket, gone, serve_asgi, serve_mcp, wait_gone
 from starlette.applications import Starlette
 from starlette.responses import JSONResponse, PlainTextResponse
 from starlette.routing import Route
@@ -76,37 +76,6 @@ class Clock:
 
     def __call__(self) -> float:
         return self.now
-
-
-def gone(pid: int) -> bool:
-    if sys.platform == "win32":  # os.kill(pid, 0) would terminate the process there
-        import ctypes
-
-        k32 = ctypes.WinDLL("kernel32")
-        k32.OpenProcess.restype = ctypes.c_void_p
-        k32.WaitForSingleObject.argtypes = [ctypes.c_void_p, ctypes.c_uint32]
-        k32.CloseHandle.argtypes = [ctypes.c_void_p]
-        handle = k32.OpenProcess(0x00100000, False, pid)  # SYNCHRONIZE
-        if not handle:
-            return True
-        try:
-            return k32.WaitForSingleObject(handle, 0) == 0  # WAIT_OBJECT_0: it has exited
-        finally:
-            k32.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return True
-    return False
-
-
-async def wait_gone(pid: int, timeout: float = 5.0) -> bool:
-    deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
-        if gone(pid):
-            return True
-        await asyncio.sleep(0.05)
-    return gone(pid)
 
 
 async def test_stdio_list_and_call():
@@ -970,8 +939,7 @@ async def test_closing_stops_a_child_that_never_answered(tmp_path, wait):
     with pytest.raises(RuntimeError):
         await use
     assert time.monotonic() - started < 8
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid.read_text()), 0)
+    assert await wait_gone(int(pid.read_text()))
 
 
 @pytest.mark.filterwarnings("ignore:Omitting `issuer`")

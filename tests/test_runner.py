@@ -448,7 +448,7 @@ async def test_effective_status_spares_a_run_that_woke_up(store):
     thread = await store.create_thread("owner", "t")
     run = await store.create_run(thread.id)
     later = datetime.now(UTC) + timedelta(seconds=31)
-    await asyncio.sleep(0.002)
+    await asyncio.sleep(0.05)  # some clocks only move every 16 ms
     await store.heartbeat(run.id)
     assert await effective_status(store, run, now=later) == "running"
     assert (await store.get_run(run.id)).status == "running"

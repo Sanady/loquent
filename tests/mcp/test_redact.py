@@ -361,7 +361,7 @@ def test_a_child_s_endless_line_is_logged_in_parts(caplog):
     caplog.set_level(logging.DEBUG, logger="loquent.mcp")
     with _stderr_to_log("endless", masker("hunter2-✓-secret")) as err:
         text = "x" * 65_530 + "hunter2-✓-secret"  # goes over the end of what is read at once
-        err.write(text * 5)
+        err.buffer.write((text * 5).encode())  # as text it would be in the system's encoding
         err.flush()
         until = time.monotonic() + 10
         while not caplog.records and time.monotonic() < until:

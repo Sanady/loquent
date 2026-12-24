@@ -9,10 +9,11 @@ from pathlib import Path
 
 import pytest
 from fake_as import FakeAS, serve_protected_mcp
-from servers import build, serve_asgi, serve_mcp
+from servers import build, serve_asgi, serve_mcp, wait_gone
 
 from loquent import cli
 from loquent.mcp import check
+from loquent.mcp import manager as manager_mod
 from loquent.mcp.manager import MCPManager
 from loquent.mcp.secrets import MCPSecrets, SecretBox
 from loquent.server import routes_mcp
@@ -151,18 +152,27 @@ async def test_a_secret_over_several_lines_of_stderr_is_masked(run, monkeypatch)
 
 
 async def test_what_a_hung_child_wrote_last_is_shown_masked(run, monkeypatch):
-    """Its child has the pipe open still, so the line that may begin a secret stays held."""
+    """Something has the pipe open still, so the line that may begin a secret stays held."""
     monkeypatch.setenv("CHECK_PEM", "BEGIN\nabcdefgh\nEND")
     monkeypatch.setattr(check, "_STDERR_WAIT_S", 0.2)
-    script = (
-        "import subprocess, sys;"
-        "print('first\\nlast words: BEGIN', file=sys.stderr, flush=True);"
-        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'],"
-        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True);"
-        "sys.exit(1)"
-    )
+    # Not a process of the child's: on Windows those end with it.
+    real, held = manager_mod._stderr_to_log, []
+
+    def held_open(*args):
+        err = real(*args)
+        held.append(os.dup(err.fileno()))
+        return err
+
+    monkeypatch.setattr(manager_mod, "_stderr_to_log", held_open)
+    script = "import sys; sys.exit('first\\nlast words: BEGIN')"
     env = {"PEM": "${CHECK_PEM}"}
-    _, out, _ = await run({"t": {"command": sys.executable, "args": ["-c", script], "env": env}})
+    try:
+        _, out, _ = await run(
+            {"t": {"command": sys.executable, "args": ["-c", script], "env": env}}
+        )
+    finally:
+        for fd in held:
+            os.close(fd)
     assert "stderr: first" in out and "stderr: last words: ***" in out
 
 
@@ -209,7 +219,7 @@ async def test_a_missing_issuer_gives_the_line_that_the_server_logs(run, monkeyp
         assert code == 1
         assert rows(out) == [f"gh FAILED: {logged.value}"]
         assert f'"issuer": "{issuer}"' in out
-        assert "connecting failed: %s" in Path(routes_mcp.__file__).read_text()
+        assert "connecting failed: %s" in Path(routes_mcp.__file__).read_text(encoding="utf-8")
         config["auth"]["issuer"] = issuer
         assert (await run({"gh": config}))[0] == 0
 
@@ -233,11 +243,14 @@ async def test_a_provider_that_needs_a_client_id(run):
 
 async def test_everything_is_closed_afterwards(run, tmp_path_factory):
     pid = tmp_path_factory.mktemp("pid") / "pid"
-    script = f"echo $$ > {pid}; exec {sys.executable} {SERVERS}"
-    code, _, _ = await run({"s": {"command": "/bin/sh", "args": ["-c", script]}})
+    script = (
+        "import os, runpy, sys; del sys.argv[0];"
+        f"open({str(pid)!r}, 'w').write(str(os.getpid()));"
+        "runpy.run_path(sys.argv[0], run_name='__main__')"
+    )
+    code, _, _ = await run({"s": {"command": sys.executable, "args": ["-c", script, SERVERS]}})
     assert code == 0
-    with pytest.raises(ProcessLookupError):
-        os.kill(int(pid.read_text()), 0)
+    assert await wait_gone(int(pid.read_text()))
 
 
 async def test_an_empty_config_is_fine(run):
