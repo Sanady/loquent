@@ -1,0 +1,15 @@
+{
+  "mcpServers": {
+    "web": {
+      "url": "${E2E_WEB_URL}",
+      "headers": { "Authorization": "Bearer ${E2E_WEB_TOKEN}" },
+      "tools": { "allow": ["search", "create"] }
+    },
+    "tracker": {
+      "url": "${E2E_TRACKER_URL}",
+      "approval": "auto",
+      "auth": { "type": "oauth", "for": "user" },
+      "tools": { "allow": ["whoami", "secret_echo"] }
+    }
+  }
+}

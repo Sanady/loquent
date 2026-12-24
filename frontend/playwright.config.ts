@@ -2,7 +2,7 @@ import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { defineConfig, devices } from "@playwright/test";
-import { MCP_PORT, MCP_SERVERS_PORT, PLUGIN_PORT, PORT, SHOT_PORT } from "./e2e/ports";
+import { MCP_MODEL_PORT, MCP_PORT, MCP_SERVERS_PORT, PLUGIN_PORT, PORT, SHOT_PORT } from "./e2e/ports";
 
 // The server runs the built UI from src/loquent/server/static: use `npm run e2e`, which
 // builds first. Each run gets a fresh store and files dir under the OS temp dir (override
@@ -57,7 +57,7 @@ export default defineConfig({
       stderr: "pipe",
     },
     {
-      // The MCP servers for mcp.spec.ts (the last of the three to answer is a protected one).
+      // The MCP servers and the fake model for mcp.spec.ts and mcp-model.spec.ts.
       command: `uv run python e2e/fixtures/mcp_servers.py ${MCP_SERVERS_PORT}`,
       url: `http://127.0.0.1:${MCP_SERVERS_PORT + 1}/.well-known/oauth-authorization-server`,
       reuseExistingServer: false,
@@ -76,6 +76,25 @@ export default defineConfig({
         E2E_GH_URL: `http://127.0.0.1:${MCP_SERVERS_PORT + 2}/mcp`,
       },
       url: `http://127.0.0.1:${MCP_PORT}/healthz`,
+      reuseExistingServer: false,
+      timeout: 60_000,
+      stdout: "ignore",
+      stderr: "pipe",
+    },
+    {
+      // An app with sign-in and an OpenAI-compatible model that calls them.
+      command: "uv run python e2e/fixtures/mcp_model_app.py",
+      env: {
+        LOQUENT_PORT: `${MCP_MODEL_PORT}`,
+        LOQUENT_STORE_URL: `sqlite:///${join(dir, "mcp-model.db")}`,
+        LOQUENT_FILES_DIR: join(dir, "mcp-model-files"),
+        LOQUENT_PUBLIC_URL: `http://127.0.0.1:${MCP_MODEL_PORT}`,
+        LOQUENT_SECRET_KEY: "e2e-only-not-a-secret-fedcba9876543210",
+        E2E_WEB_URL: `http://127.0.0.1:${MCP_SERVERS_PORT}/mcp`,
+        E2E_TRACKER_URL: `http://127.0.0.1:${MCP_SERVERS_PORT + 4}/mcp`,
+        E2E_MODEL_URL: `http://127.0.0.1:${MCP_SERVERS_PORT + 5}/v1`,
+      },
+      url: `http://127.0.0.1:${MCP_MODEL_PORT}/healthz`,
       reuseExistingServer: false,
       timeout: 60_000,
       stdout: "ignore",
