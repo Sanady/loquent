@@ -203,6 +203,10 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   wash; accent swatches are rings in `text` colour; text size and density are segmented
   controls whose chosen segment carries an `accent` border; custom CSS is a `code-bg`
   monospace editor with a byte counter.
+- **Connections panel.** The same sheet, with one bordered list of services. A row holds the
+  service's name over a status chip, and one button on the right. The chip always says the
+  status in words with an icon of its own (check, warning triangle, empty circle); its tint is
+  `success`, `warning` or `border-strong`. The confirm and errors open inside the row.
 - **Motion.** `--lq-duration-fast` 120ms and `--lq-duration-normal` 200ms on
   `cubic-bezier(0.2, 0, 0, 1)`; both drop to 0 under `prefers-reduced-motion: reduce`.
 
@@ -255,7 +259,7 @@ token-list selector `[data-lq-part~="name"]`, never `=`:
 `PART_TARGETS` in `parts.ts` names the element each part lands on; the table below is
 generated from it, including the **conditional parts** (those present only in some situations:
 `empty-state`, `message-user`, `message-actions`, `composer-attach`, `appearance-panel`,
-`login`, `drawer`). The states a part may carry are listed with it.
+`connections-panel`, `login`, `drawer`). The states a part may carry are listed with it.
 
 - `data-lq-state` is one of `streaming` (assistant message while it arrives), `running`,
   `done`, `error`, `stopped`. It appears on `message` (assistant), `activity` (`running`,
@@ -312,6 +316,7 @@ Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 | `composer-send` | The send button, or the stop button while a run is active (then data-lq-state=running). |
 | `attachment` | An attachment chip in a message. data-lq-state=error when it could not be opened. |
 | `appearance-panel` | The appearance settings region. Conditional: only while the panel is open. |
+| `connections-panel` | The list of MCP servers that take the user's own account, with their status. Conditional: only while the panel is open. |
 | `login` | The sign-in screen. Conditional: only in password mode without a user. |
 | `drawer` | Alias on the sidebar wrapper (the element around sidebar). Conditional: only on narrow screens with the drawer open. |
 
@@ -470,6 +475,15 @@ button and the panel are not rendered.
   `invalid`, and a `429`) to plain messages, and checks size and forbidden at-rules itself
   before sending.
 
+### The Connections panel
+
+With MCP servers that take the user's own account, a **Connections** button (a plug) in
+`header-actions` opens the `connections-panel` part. It lists those servers as Connected, Needs
+reconnect or Not connected, each with Connect, Reconnect or Disconnect. Connecting leaves the page
+to sign in; the page then comes back with the panel open and says how it went. It is an ordinary
+part of the page: style it with your CSS like the Appearance panel. Like that panel, it can't be
+replaced by a plugin.
+
 ### Plugins
 
 A developer can ship JavaScript plugins in `plugins_dir` (`loquent serve --plugins-dir`). The
@@ -609,11 +623,11 @@ warning. Errors are isolated as above.
   nodes. The array keeps its identity until a button changes (not on every streamed token). They are the built-in `toggle-nav` (when the chat list is shown: its `label` is
   "Show chats" or "Hide chats" and `expanded` says whether the list is open; render it with
   `aria-expanded`, or a narrow screen has no way to open the chat list), `new-chat` (when it
-  is hidden), the plugin actions (with `icon` when it is a string), `appearance` (with
-  `expanded` while the panel is open) and `sign-out`, those that apply. Each `onClick` logs a
+  is hidden), the plugin actions (with `icon` when it is a string), `connections` and
+  `appearance` (with `expanded` while the panel is open; `connections` since 1.1.0) and `sign-out`, those that apply. Each `onClick` logs a
   failure instead of throwing into the element's code. Update the buttons in place, keyed by
   `id`, when `el.actions` changes: focus returns to the button that opened the chat drawer or
-  the Appearance panel when it closes (the composer when that button is gone). In wrap mode
+  a panel when it closes (the composer when that button is gone). In wrap mode
   the built-in part is rendered as the element's light-DOM children: show it with a `<slot>`.
 - **Theme tokens.** `--lq-*` tokens are CSS custom properties, which inherit into shadow DOM:
   `var(--lq-accent)`, `var(--lq-surface)`, `var(--lq-font-body)` and the rest work inside the

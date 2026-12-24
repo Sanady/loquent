@@ -3,7 +3,8 @@
    * over the scrim, in the surface colour with the deepest shadow. Head and foot are fixed;
    * the sections scroll between them. Theme cards hold a tiny chat window drawn with that
    * theme's own tokens (data-lq-theme on the thumbnail scopes them), so each card is a live
-   * preview whatever the page's theme. Also the safe-mode banner under the header. */
+   * preview whatever the page's theme. The Connections panel is the same sheet with its own
+   * rows (connections.css). Also the safe-mode banner under the header. */
 
   .lq-ap-scrim {
     position: fixed;
@@ -13,7 +14,7 @@
     animation: lq-enter-fade var(--lq-duration-normal) var(--lq-ease);
   }
 
-  [data-lq-part~="appearance-panel"] {
+  :is([data-lq-part~="appearance-panel"], [data-lq-part~="connections-panel"]) {
     position: fixed;
     inset: 0 0 0 auto;
     z-index: 41;
@@ -597,7 +598,7 @@
   }
 
   @media (max-width: 720px) {
-    [data-lq-part~="appearance-panel"] {
+    :is([data-lq-part~="appearance-panel"], [data-lq-part~="connections-panel"]) {
       border-left: 0;
     }
     .lq-safe-banner {
@@ -637,7 +638,7 @@
   }
 
   @media (prefers-reduced-motion: reduce) {
-    [data-lq-part~="appearance-panel"],
+    :is([data-lq-part~="appearance-panel"], [data-lq-part~="connections-panel"]),
     .lq-ap-scrim {
       animation: none;
     }

@@ -4,7 +4,7 @@ import { usePlugins, type ElementAction } from "../plugins/api";
 import { PluginAction, runAction, Slot } from "../plugins/Slot";
 import { useApp } from "../storeContext";
 import { plainTitle } from "../text";
-import { IconLogout, IconPalette, IconPlus, IconSidebar } from "./icons";
+import { IconLogout, IconPalette, IconPlug, IconPlus, IconSidebar } from "./icons";
 
 export function Header({
   toggleRef,
@@ -14,6 +14,9 @@ export function Header({
   appearanceRef,
   appearanceOpen = false,
   onAppearance,
+  connectionsRef,
+  connectionsOpen = false,
+  onConnections = null,
 }: {
   toggleRef?: Ref<HTMLButtonElement>;
   navId: string | null;
@@ -23,6 +26,10 @@ export function Header({
   appearanceOpen?: boolean;
   /** Opens the Appearance panel; null hides the button (allow_user_prefs off). */
   onAppearance: (() => void) | null;
+  connectionsRef?: Ref<HTMLButtonElement>;
+  connectionsOpen?: boolean;
+  /** Opens the Connections panel; null hides the button (no server takes the user's account). */
+  onConnections?: (() => void) | null;
 }) {
   const appName = useApp((s) => s.config?.app_name ?? "");
   // The open thread's title; the app name when no thread is open or it has no title yet.
@@ -53,7 +60,7 @@ export function Header({
     </button>
   ) : null;
 
-  // The header's buttons: built in (New chat, Appearance, Sign out) and plugin actions. A plugin
+  // The header's buttons: built in (New chat, Connections, Appearance, Sign out) and plugin actions. A plugin
   // that replaces or wraps the header gets them as props.actions and must render them.
   const actions = (
     <>
@@ -66,6 +73,20 @@ export function Header({
         // Keyed by registration: a re-registered action gets a fresh error boundary.
         <PluginAction key={`${a.id}:${plugins.actionId(a)}`} action={a} />
       ))}
+      {onConnections && (
+        <button
+          ref={connectionsRef}
+          type="button"
+          className="lq-icon-btn"
+          aria-label="Connections"
+          title="Connections"
+          aria-haspopup="dialog"
+          aria-expanded={connectionsOpen}
+          onClick={onConnections}
+        >
+          <IconPlug />
+        </button>
+      )}
       {onAppearance && (
         <button
           ref={appearanceRef}
@@ -89,8 +110,8 @@ export function Header({
   );
 
   // The same buttons as data, for a custom element header (`el.actions`), which cannot render
-  // React nodes: built in ("toggle-nav", "new-chat", "appearance", "sign-out") and plugin
-  // actions, in order. A plugin action's icon is passed on when it is a string. Each onClick
+  // React nodes: built in ("toggle-nav", "new-chat", "connections", "appearance",
+  // "sign-out") and plugin actions, in order. A plugin action's icon is passed on when it is a string. Each onClick
   // is the element's to call: a failure is logged, never thrown into its code.
   const actionList = useMemo<readonly ElementAction[]>(() => {
     const navLabel = navOpen ? "Hide chats" : "Show chats";
@@ -98,11 +119,12 @@ export function Header({
       ...(navId ? [{ id: "toggle-nav", label: navLabel, expanded: navOpen, onClick: onToggleNav }] : []),
       ...(!navId ? [{ id: "new-chat", label: "New chat", onClick: newThread }] : []),
       ...pluginActions.map((a) => ({ id: a.id, label: a.label, ...(typeof a.icon === "string" ? { icon: a.icon } : {}), onClick: a.onClick })),
+      ...(onConnections ? [{ id: "connections", label: "Connections", expanded: connectionsOpen, onClick: onConnections }] : []),
       ...(onAppearance ? [{ id: "appearance", label: "Appearance", expanded: appearanceOpen, onClick: onAppearance }] : []),
       ...(canLogout ? [{ id: "sign-out", label: "Sign out", onClick: () => void logout() }] : []),
     ];
     return Object.freeze(all.map((a) => Object.freeze({ ...a, onClick: () => runAction(a) })));
-  }, [navId, navOpen, onToggleNav, newThread, pluginActions, onAppearance, appearanceOpen, canLogout, logout]);
+  }, [navId, navOpen, onToggleNav, newThread, pluginActions, onConnections, connectionsOpen, onAppearance, appearanceOpen, canLogout, logout]);
 
   return <Slot name="header" Default={HeaderView} props={{ title, actions, navToggle }} elementProps={{ actions: actionList }} />;
 }
@@ -111,7 +133,7 @@ export function Header({
 export interface HeaderProps {
   /** The open thread's title, or the app name. */
   title: string;
-  /** The header buttons (built in and plugin): render them, or the Appearance button is gone. */
+  /** The header buttons (built in and plugin): render them, or the Connections and Appearance buttons are gone. */
   actions: ReactNode;
   /** The show/hide chats button; null when the chat list is hidden. */
   navToggle: ReactNode;

@@ -87,6 +87,13 @@ describe("named parts", () => {
     add(partsIn(document.body));
     withPanel.unmount();
 
+    // The connections panel, where the app has servers that take the user's own account.
+    const withConnections = await mount(defaultConfig({ mcp_connections: true }));
+    fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+    await screen.findByRole("dialog", { name: "Connections" });
+    add(partsIn(document.body));
+    withConnections.unmount();
+
     expect([...seen].sort()).toEqual([...PARTS].sort());
   });
 

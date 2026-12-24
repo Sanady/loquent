@@ -1,0 +1,96 @@
+@layer lq.components {
+  /* The Connections panel: the Appearance panel's sheet, head and body (appearance.css) around
+   * a list of services. A row is the name and its status on the left, one button on the right;
+   * hints, the confirm and errors take the full width below. */
+
+  .lq-cn-body {
+    gap: var(--lq-space-4);
+  }
+  /* As on the MCP cards: an edge that also shows on the dark surfaces. */
+  .lq-cn-body .lq-btn:not(.lq-btn-primary, .lq-btn-danger) {
+    border-color: color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
+  }
+  .lq-cn-failed {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--lq-space-2) var(--lq-space-3);
+  }
+
+  .lq-cn-list {
+    display: grid;
+    margin: 0;
+    padding: 0;
+    border: 1px solid var(--lq-border);
+    border-radius: var(--lq-radius-lg);
+    list-style: none;
+  }
+  .lq-cn-list > li + li {
+    border-top: 1px solid var(--lq-border);
+  }
+  .lq-cn-row {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    justify-items: start;
+    gap: var(--lq-space-2) var(--lq-space-3);
+    padding: var(--lq-space-3) var(--lq-space-4);
+    border-radius: var(--lq-radius-lg);
+  }
+  .lq-cn-row:focus {
+    outline: 2px solid transparent;
+    outline-offset: -2px;
+  }
+  .lq-cn-row:focus-visible {
+    outline-color: var(--lq-focus-ring);
+  }
+  .lq-cn-title {
+    grid-column: 1;
+    margin: 0;
+    font-weight: var(--lq-weight-semibold);
+    line-height: var(--lq-leading-tight);
+    overflow-wrap: anywhere;
+  }
+  .lq-cn-act {
+    grid-column: 2;
+    grid-row: 1 / span 2;
+  }
+  .lq-cn-wide {
+    grid-column: 1 / -1;
+    justify-self: stretch;
+    margin-top: var(--lq-space-1);
+  }
+  .lq-cn-what {
+    color: var(--lq-text-muted);
+    font-size: var(--lq-text-xs);
+    line-height: var(--lq-leading-normal);
+    overflow-wrap: anywhere;
+  }
+  .lq-ap-confirm .lq-cn-what {
+    font-weight: var(--lq-weight-normal);
+  }
+
+  /* The status: always in words, with an icon of its own beside the tint. */
+  .lq-cn-chip {
+    --lqi-chip: var(--lq-border-strong);
+    display: inline-flex;
+    grid-column: 1;
+    align-items: center;
+    gap: var(--lq-space-1);
+    padding: var(--lq-space-1) var(--lq-space-2);
+    border: 1px solid color-mix(in srgb, var(--lqi-chip) 45%, var(--lq-border));
+    border-radius: var(--lq-radius-pill);
+    background: color-mix(in srgb, var(--lqi-chip) 10%, transparent);
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-medium);
+    line-height: var(--lq-leading-tight);
+  }
+  .lq-cn-chip.is-connected {
+    --lqi-chip: var(--lq-success);
+  }
+  .lq-cn-chip.is-needs_reconnect {
+    --lqi-chip: var(--lq-warning);
+    font-weight: var(--lq-weight-semibold);
+  }
+}

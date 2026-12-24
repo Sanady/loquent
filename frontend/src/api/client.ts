@@ -40,6 +40,8 @@ export interface AppConfig {
   plugin_css: string[];
   /** The widget tools plugins declare (`<stem>.tools.json`), sorted. */
   plugin_widgets: string[];
+  /** Whether any MCP server takes the user's own account (the Connections panel). */
+  mcp_connections: boolean;
 }
 /** A user's appearance prefs (GET/PUT api/prefs). Every key is optional: unset is the default. */
 export interface Prefs {

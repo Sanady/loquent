@@ -12,7 +12,7 @@ const oldNameRe = new RegExp(`(?:${OLD_NAMES.join("|")})(?![\\w-])`);
 
 const COMPONENT_CSS = import.meta.glob<string>("./styles/components/*.css", { query: "?raw", import: "default", eager: true });
 
-const SHELL_FILES = ["shell", "controls", "sidebar", "header", "composer", "empty", "login", "drawer", "appearance"];
+const SHELL_FILES = ["shell", "controls", "sidebar", "header", "composer", "empty", "login", "drawer", "appearance", "connections"];
 const CONVERSATION_FILES = ["message", "markdown", "code", "activity", "widget", "error", "attachment"];
 
 const files = () => Object.entries(COMPONENT_CSS).map(([path, css]) => [path.replace(/^.*\//, ""), css] as const);

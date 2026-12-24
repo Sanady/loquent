@@ -26,6 +26,7 @@ import "./styles/components/widget.css";
 import "./styles/components/error.css";
 import "./styles/components/attachment.css";
 import "./styles/components/appearance.css";
+import "./styles/components/connections.css";
 import { App } from "./App";
 import { api } from "./api/client";
 import { onCaughtError } from "./plugins/Slot";

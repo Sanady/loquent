@@ -22,6 +22,7 @@ export const defaultConfig = (over: Partial<AppConfig> = {}): AppConfig => ({
   plugins: [],
   plugin_css: [],
   plugin_widgets: [],
+  mcp_connections: false,
   ...over,
 });
 

@@ -48,6 +48,7 @@ export const PARTS = [
   "composer-send",
   "attachment",
   "appearance-panel",
+  "connections-panel",
   "login",
   "drawer",
 ] as const;
@@ -170,6 +171,7 @@ export const PART_TARGETS: Record<PartName, string> = {
   "composer-send": "The send button, or the stop button while a run is active (then data-lq-state=running).",
   attachment: "An attachment chip in a message. data-lq-state=error when it could not be opened.",
   "appearance-panel": "The appearance settings region. Conditional: only while the panel is open.",
+  "connections-panel": "The list of MCP servers that take the user's own account, with their status. Conditional: only while the panel is open.",
   login: "The sign-in screen. Conditional: only in password mode without a user.",
   drawer: "Alias on the sidebar wrapper (the element around sidebar). Conditional: only on narrow screens with the drawer open.",
 };

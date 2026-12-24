@@ -4,6 +4,7 @@ import {
   ApiError,
   type Api,
   type AppConfig,
+  type McpConnection,
   type RunBody,
   type RunStatus,
   type ThreadDetail,
@@ -59,6 +60,13 @@ export interface AnswerIssue {
   stop?: boolean;
 }
 
+/** How a sign-in that started in the Connections panel went. */
+export interface ConnectionsResult {
+  server: string | null;
+  ok: boolean;
+  text: string;
+}
+
 export interface AppState {
   config: AppConfig | null;
   /**
@@ -84,6 +92,8 @@ export interface AppState {
   busy: boolean;
   /** The last answer that did not simply arrive, until something else is started. */
   answerIssue: AnswerIssue | null;
+  /** For the Connections panel, which opens to show it and takes it away. */
+  connectionsResult: ConnectionsResult | null;
 
   init(): Promise<void>;
   login(username: string, password: string): Promise<void>;
@@ -111,9 +121,14 @@ export interface AppState {
   regenerate(): Promise<boolean>;
   /**
    * Leave the page to connect the user's account on an MCP server. Resolves null once the
-   * browser is on its way, else why it is not.
+   * browser is on its way, else why it is not. From the Connections panel, `inPanel` says
+   * whether that is still open: if not, the page stays, and the sign-in comes back to it.
    */
-  connect(server: string): Promise<string | null>;
+  connect(server: string, inPanel?: () => boolean): Promise<string | null>;
+  /** The MCP servers that take the user's own account, and whether it is connected. */
+  mcpConnections(): Promise<McpConnection[]>;
+  /** Forget the user's account on an MCP server. Resolves null, or why that may have failed. */
+  disconnect(server: string): Promise<string | null>;
   /**
    * Stop the run. A message still being sent is dropped at once. An answer may already have
    * started the run, so that one is cancelled as soon as it is known.
@@ -186,20 +201,23 @@ export function threadFromHash(): string | null {
   }
 }
 
+/** In the address a sign-in comes back to: it started in the Connections panel. */
+const FROM_PANEL = "panel=connections";
+
 /**
  * Take the result of signing in to an MCP server (`mcp=connected:<server>`, `mcp=failed`, ...)
  * out of `location.hash`, wherever the page came from: anyone can write such a link.
  */
-function takeMcpReturn(): { ok: boolean; server: string | null } | null {
+function takeMcpReturn(): { ok: boolean; server: string | null; panel: boolean } | null {
   try {
     const { pathname, search, hash } = window.location;
     const parts = hash.replace(/^#/, "").split("&");
-    const kept = parts.filter((p) => !p.startsWith("mcp="));
+    const kept = parts.filter((p) => !p.startsWith("mcp=") && p !== FROM_PANEL);
     const value = parts.find((p) => p.startsWith("mcp="))?.slice(4);
     if (value === undefined) return null;
     window.history.replaceState(window.history.state, "", `${pathname}${search}${kept.length ? `#${kept.join("&")}` : ""}`);
     const m = /^(connected|failed)(?::([a-z][a-z0-9_-]{0,31}))?$/.exec(value);
-    return m && (m[2] || m[1] === "failed") ? { ok: m[1] === "connected", server: m[2] ?? null } : null;
+    return m && (m[2] || m[1] === "failed") ? { ok: m[1] === "connected", server: m[2] ?? null, panel: parts.includes(FROM_PANEL) } : null;
   } catch {
     return null;
   }
@@ -569,16 +587,18 @@ export function createAppStore(
       mcpReturn = null;
       if (!back) return;
       const threadId = get().currentThreadId; // the one it came back to, whatever is opened next
-      if (back.server === null) return set({ notice: "Couldn’t connect. Please try again." });
+      const { server } = back;
+      const say = (text: string, ok = false) => set(back.panel && get().config?.mcp_connections ? { connectionsResult: { server, ok, text } } : { notice: text });
+      if (server === null) return say("Couldn’t connect. Please try again.");
       let row;
       try {
-        row = (await api.mcpConnections()).find((c) => c.server === back.server);
+        row = (await api.mcpConnections()).find((c) => c.server === server);
       } catch {
-        return set({ notice: "Couldn’t check the connection. Please try again." });
+        return say("Couldn’t check the connection. Please try again.");
       }
       if (!row) return; // not a server of this app
       const ok = back.ok && row.status === "connected";
-      set({ notice: ok ? `${row.title} connected` : `Couldn’t connect ${row.title}` });
+      say(ok ? `${row.title} connected` : `Couldn’t connect ${row.title}`, ok);
       if (!ok) return;
       const open = () => {
         const { items, pending = [] } = get().view;
@@ -658,6 +678,7 @@ export function createAppStore(
       starting: false,
       busy: false,
       answerIssue: null,
+      connectionsResult: null,
 
       async init() {
         mcpReturn = takeMcpReturn() ?? mcpReturn;
@@ -701,7 +722,7 @@ export function createAppStore(
         attempts.clear(); // signed out, nothing can be looked up or cancelled any more
         busyToken = null;
         abort?.abort();
-        set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null });
+        set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null, connectionsResult: null });
       },
 
       async refreshThreads() {
@@ -803,18 +824,39 @@ export function createAppStore(
       },
       regenerate: () => exclusive(startRunFlow({ type: "regenerate" })),
 
-      async connect(server) {
+      async connect(server, inPanel) {
         const { pathname, search, hash } = window.location;
+        const back = `${pathname}${search}${inPanel ? `${hash ? `${hash}&` : "#"}${FROM_PANEL}` : hash}`;
         let url: URL | null;
         try {
-          url = safeUrl((await api.mcpConnect(server, `${pathname}${search}${hash}`)).authorize_url);
+          url = safeUrl((await api.mcpConnect(server, back)).authorize_url);
         } catch (e) {
           if (e instanceof ApiError && e.status === 401) set({ user: null });
           return (e instanceof ApiError && CONNECT_MESSAGES[e.code]) || errorMessage("");
         }
+        if (inPanel?.() === false) return null;
         if (!url) return CONNECT_MESSAGES.mcp_setup;
         window.location.assign(url.href);
         return null;
+      },
+
+      async mcpConnections() {
+        try {
+          return await api.mcpConnections();
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) set({ user: null });
+          throw e;
+        }
+      },
+
+      async disconnect(server) {
+        try {
+          await api.mcpDisconnect(server);
+          return null;
+        } catch (e) {
+          if (e instanceof ApiError && e.status === 401) set({ user: null });
+          return `Couldn’t disconnect. ${(e instanceof ApiError && CONNECT_MESSAGES[e.code]) || errorMessage("")}`;
+        }
       },
 
       async stop() {

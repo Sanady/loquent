@@ -71,6 +71,42 @@ const CSRF = { "X-Loquent-CSRF": "1" };
 /** Forget the sign-in of an earlier test. */
 const disconnect = async (page: Page) => expect((await page.request.delete("/api/mcp/gh/connection", { headers: CSRF })).ok()).toBe(true);
 
+test("the Connections panel: connect, come back to it, disconnect", async ({ page }) => {
+  await disconnect(page);
+  await send(page, "hello");
+  await expect(card(page, "connect").getByRole("button", { name: "Not now" })).toBeEnabled();
+  await card(page, "connect").getByRole("button", { name: "Not now" }).click();
+  await expect(card(page, "connect").getByText("Not connected")).toBeVisible();
+  const { hash } = new URL(page.url());
+  expect(hash).toMatch(/^#t=[^&]+$/);
+
+  await page.getByRole("button", { name: "Connections" }).click();
+  const panel = page.getByRole("dialog", { name: "Connections" });
+  const row = (status: string) => panel.getByRole("group", { name: `gh ${status}`, exact: true });
+  await expect(row("Not connected")).toBeVisible();
+  const signIn = page.waitForRequest((r) => r.isNavigationRequest() && r.url().includes("/authorize"));
+  await panel.getByRole("button", { name: "Connect gh" }).click();
+  await signIn;
+
+  // Back in the same thread, with the panel open.
+  await expect(row("Connected")).toBeVisible();
+  await expect(panel.getByRole("status")).toHaveText("gh connected");
+  expect(new URL(page.url()).hash).toBe(hash);
+  await expect(panel.getByRole("button", { name: "Close" })).toBeFocused();
+  await expect(page.locator(".lq-notice")).toHaveCount(0);
+
+  await panel.getByRole("button", { name: "Disconnect gh" }).click();
+  await expect(panel.getByRole("button", { name: "Keep connected" })).toBeFocused();
+  await panel.getByRole("button", { name: "Yes, disconnect" }).click();
+  await expect(row("Not connected")).toBeVisible();
+  await expect(panel.getByRole("status")).toHaveText("gh disconnected");
+  await expect(row("Not connected")).toBeFocused();
+  expect(await (await page.request.get("/api/mcp/connections")).json()).toEqual([{ server: "gh", title: "gh", status: "not_connected" }]);
+  await page.keyboard.press("Escape");
+  await expect(panel).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "Connections" })).toBeFocused();
+});
+
 /** Hold back the reply to every POST api/runs for `ms`, after the server has taken it. */
 const slowReplies = (page: Page, ms: number) =>
   page.addInitScript((wait) => {

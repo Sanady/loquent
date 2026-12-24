@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties, type KeyboardEvent as ReactKeyboardEvent } from "react";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type CSSProperties } from "react";
 import { ApiError, type AppConfig } from "../api/client";
 import { loadThemeFonts } from "../fonts";
 import { part } from "../parts";
@@ -18,6 +18,7 @@ import {
 import { forbiddenCss } from "../state/userCss";
 import { allowedThemes, parseColor, resolveThemeId, type Density, type TextSize, type ThemePref } from "../theme";
 import { THEME_LABEL, THEME_TOKENS, type ThemeId } from "../themes";
+import { useTabTrap } from "./dialog";
 import { IconShield, IconX } from "./icons";
 
 /**
@@ -146,12 +147,6 @@ function Thumb({ theme }: { theme: ThemeId }) {
         </span>
       </span>
     </span>
-  );
-}
-
-function focusables(root: HTMLElement): HTMLElement[] {
-  return [...root.querySelectorAll<HTMLElement>("button, input, textarea, select, a[href], [tabindex]:not([tabindex='-1'])")].filter(
-    (el) => !(el as HTMLButtonElement).disabled && !el.closest("[inert]") && !el.closest("fieldset:disabled"),
   );
 }
 
@@ -323,22 +318,7 @@ export function AppearancePanel({
     return () => document.removeEventListener("keydown", onKey);
   }, [confirming, discarding, requestClose]);
 
-  // Tab stays inside the dialog.
-  const onKeyDown = useCallback((e: ReactKeyboardEvent<HTMLDivElement>) => {
-    if (e.key !== "Tab" || !dialogRef.current) return;
-    const items = focusables(dialogRef.current);
-    if (!items.length) return;
-    const first = items[0];
-    const last = items[items.length - 1];
-    const active = document.activeElement;
-    if (e.shiftKey && (active === first || !dialogRef.current.contains(active))) {
-      e.preventDefault();
-      last.focus();
-    } else if (!e.shiftKey && (active === last || !dialogRef.current.contains(active))) {
-      e.preventDefault();
-      first.focus();
-    }
-  }, []);
+  const onKeyDown = useTabTrap(dialogRef);
 
   const change = (patch: Prefs, typed = false) => {
     cssTyped.current = typed;

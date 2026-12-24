@@ -71,14 +71,14 @@ export interface HeaderAction {
 
 /**
  * A header button as data, for a custom element header (`el.actions`): the built-in
- * `toggle-nav`, `new-chat`, `appearance` and `sign-out` that apply, and the plugin actions.
+ * `toggle-nav`, `new-chat`, `connections`, `appearance` and `sign-out` that apply, and the plugin actions.
  */
 export interface ElementAction {
   id: string;
   label: string;
   /** A plugin action's icon, when it is a string (a React node cannot be passed on). */
   icon?: string;
-  /** `toggle-nav` and `appearance`: whether the chat list or the panel is open (aria-expanded). */
+  /** `toggle-nav`, `connections` and `appearance`: whether the chat list or the panel is open (aria-expanded). */
   expanded?: boolean;
   onClick(): void;
 }
