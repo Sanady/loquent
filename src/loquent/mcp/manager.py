@@ -33,6 +33,7 @@ import hmac
 import itertools
 import json
 import logging
+import math
 import os
 import re
 import secrets as pysecrets
@@ -371,6 +372,9 @@ class _Conn:
         self.client: Client | None = None
         self.ready = asyncio.Event()
         self.closing = asyncio.Event()
+        # Around the whole session, and the only thing that may cut its connecting short. The SDK
+        # shields the stopping of a child from this, but not from a cancelled task.
+        self.scope = anyio.CancelScope()
         self.error: str | None = None
         self.dead = False
         self.task: asyncio.Task[None] | None = None
@@ -856,8 +860,8 @@ class MCPManager:
         self._lagging.clear()
         for conn in conns:
             conn.closing.set()
-            if not conn.ready.is_set() and conn.task is not None:
-                conn.task.cancel()  # still connecting: nothing to close gracefully
+            if not conn.ready.is_set():
+                conn.scope.cancel()  # still connecting: nothing to close gracefully
         tasks = [t for t in (*self._owners, *self._jobs) if not t.done()]
         if tasks:
             _, pending = await asyncio.wait(tasks, timeout=CLOSE_TIMEOUT_S)
@@ -1248,60 +1252,64 @@ class MCPManager:
         server = conn.server
         errlog: TextIO | None = None
         try:
-            async with contextlib.AsyncExitStack() as stack:
-                if server.transport == "stdio":
-                    errlog = _stderr_to_log(server.name, self._redactor)
-                    assert server.command is not None
-                    params = StdioServerParameters(
-                        command=server.command,
-                        args=list(server.args),
-                        env=stdio_env(server),
-                    )
-                    transport: Any = stdio_client(params, errlog=errlog)
-                else:
-                    assert server.url is not None
-                    http = httpx2.AsyncClient(
-                        headers=dict(server.headers),
-                        auth=self._http_auth(server, identity, conn.cid),
-                        timeout=httpx2.Timeout(30.0, read=300.0),
-                        event_hooks={"request": [self._credential_recorder(server)]}
-                        if isinstance(server.auth, CustomAuth)
-                        else None,
-                    )
-                    await stack.enter_async_context(http)
-                    transport = streamable_http_client(server.url, http_client=http)
+            with conn.scope:
+                async with contextlib.AsyncExitStack() as stack:
+                    if server.transport == "stdio":
+                        errlog = _stderr_to_log(server.name, self._redactor)
+                        assert server.command is not None
+                        params = StdioServerParameters(
+                            command=server.command,
+                            args=list(server.args),
+                            env=stdio_env(server),
+                        )
+                        transport: Any = stdio_client(params, errlog=errlog)
+                    else:
+                        assert server.url is not None
+                        http = httpx2.AsyncClient(
+                            headers=dict(server.headers),
+                            auth=self._http_auth(server, identity, conn.cid),
+                            timeout=httpx2.Timeout(30.0, read=300.0),
+                            event_hooks={"request": [self._credential_recorder(server)]}
+                            if isinstance(server.auth, CustomAuth)
+                            else None,
+                        )
+                        await stack.enter_async_context(http)
+                        transport = streamable_http_client(server.url, http_client=http)
 
-                async def on_message(message: Any) -> None:
-                    if isinstance(message, mt.ToolListChangedNotification):
-                        conn.invalidate()  # handshake-era servers announce changes this way
+                    async def on_message(message: Any) -> None:
+                        if isinstance(message, mt.ToolListChangedNotification):
+                            conn.invalidate()  # handshake-era servers announce changes this way
 
-                client = Client(
-                    transport,
-                    cache=None,
-                    message_handler=on_message,
-                    client_info=self._client_info,
-                )
-                try:
-                    async with asyncio.timeout(server.timeout_s):
+                    client = Client(
+                        transport,
+                        cache=None,
+                        message_handler=on_message,
+                        client_info=self._client_info,
+                    )
+                    try:
+                        conn.scope.deadline = anyio.current_time() + server.timeout_s
                         await stack.enter_async_context(client)
-                finally:
-                    if errlog is not None:
-                        errlog.close()  # the child holds its own copy now
-                if self._elicitation and not _declare_elicitation(client):
-                    self.warn_once(
-                        "elicitation",
-                        "this version of the mcp package has changed: servers are not told that "
-                        "they may ask the user questions (elicitation)",
-                    )
-                conn.client = client
-                conn.last_used = self._clock()
-                self._refused.pop(conn.key, None)
-                conn.ready.set()
-                async with anyio.create_task_group() as tg:
-                    tg.start_soon(self._listen, conn)
-                    tg.start_soon(self._close_when_idle, conn)
-                    await conn.closing.wait()
-                    tg.cancel_scope.cancel()
+                        conn.scope.deadline = math.inf
+                    finally:
+                        if errlog is not None:
+                            errlog.close()  # the child holds its own copy now
+                    if self._elicitation and not _declare_elicitation(client):
+                        self.warn_once(
+                            "elicitation",
+                            "this version of the mcp package has changed: servers are not told that "
+                            "they may ask the user questions (elicitation)",
+                        )
+                    conn.client = client
+                    conn.last_used = self._clock()
+                    self._refused.pop(conn.key, None)
+                    conn.ready.set()
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(self._listen, conn)
+                        tg.start_soon(self._close_when_idle, conn)
+                        await conn.closing.wait()
+                        tg.cancel_scope.cancel()
+            if conn.scope.cancelled_caught and not conn.closing.is_set():
+                raise TimeoutError
         except NoConnection:
             conn.error = "not connected"
         except asyncio.CancelledError:

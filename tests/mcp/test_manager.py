@@ -890,3 +890,24 @@ async def test_a_failed_call_logs_type_and_code_only(caplog):
     assert out.is_error
     assert "private-argument" not in caplog.text
     assert any("MCPError" in r.getMessage() and "-32602" in r.getMessage() for r in caplog.records)
+
+
+@pytest.mark.parametrize("wait", [0.0, 1.5])
+async def test_closing_stops_a_child_that_never_answered(tmp_path, wait):
+    # Closed while it connects, or while the SDK is already stopping it after the timeout. A
+    # second cancellation then would end that halfway, and leave the child running.
+    pid = tmp_path / "pid"
+    script = f"import os, time; open({str(pid)!r}, 'w').write(str(os.getpid())); time.sleep(60)"
+    server = MCPServer(name="s", command=sys.executable, args=["-c", script], timeout_s=1)
+    m = MCPManager([server], None, Settings())
+    use = asyncio.create_task(m.tools_on(APP, "s"))
+    while not (pid.exists() and pid.read_text()):
+        await asyncio.sleep(0.01)
+    await asyncio.sleep(wait)
+    started = time.monotonic()
+    await m.aclose()
+    with pytest.raises(RuntimeError):
+        await use
+    assert time.monotonic() - started < 8
+    with pytest.raises(ProcessLookupError):
+        os.kill(int(pid.read_text()), 0)

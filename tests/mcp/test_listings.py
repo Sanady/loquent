@@ -159,7 +159,8 @@ def fakes(monkeypatch):
     monkeypatch.setattr(
         manager_mod, "streamable_http_client", lambda url, **kw: url.split("/")[2].split(".")[0]
     )
-    fast = SimpleNamespace(create_task_group=anyio.create_task_group, sleep=sleep)
+    names = ("create_task_group", "CancelScope", "current_time")
+    fast = SimpleNamespace(sleep=sleep, **{n: getattr(anyio, n) for n in names})
     monkeypatch.setattr(manager_mod, "anyio", fast)
     return found
 
