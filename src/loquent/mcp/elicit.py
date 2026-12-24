@@ -38,6 +38,10 @@ MAX_CHOICES = 200
 MAX_URL = 4096
 MAX_STATE = 64 * 1024
 MAX_FORM = 64 * 1024
+# What the manager keeps of each string in a question, and of all questions of a result. It has
+# to be more than any of the limits above, which then say what is too long.
+MAX_STRING = 5000
+MAX_REQUESTS = 512 * 1024
 
 _SCHEMA_KEYS = {"type", "properties", "required", "title", "description", "$schema",
                 "additionalProperties"}  # fmt: skip
@@ -92,7 +96,9 @@ def read_result(
     """
     if any(r.get("method") != "elicitation/create" for r in requests):
         raise CantShow("it asked for something other than an answer from the user")
-    if len(json.dumps([state, [r["key"] for r in requests]])) > MAX_STATE:
+    keys = [r["key"] for r in requests]
+    size = len(state or "") + sum(map(len, keys))  # first, as there is no limit to them yet
+    if size > MAX_STATE or len(json.dumps([state, keys])) > MAX_STATE:
         raise CantShow("its state is too large")
     out = Questions(round=Round({}, state, before.asked + max(1, len(requests))))
     if not requests:  # only state: the server wants the same call again
@@ -106,6 +112,8 @@ def read_result(
     shown: dict[str, dict] = {}
     for request in requests:
         try:
+            if "params" not in request:
+                raise CantShow("it is too large")
             shown[request["key"]] = _question(request.get("params") or {})
         except Exception as exc:  # noqa: BLE001  (untrusted data: whatever it does, only decline)
             known = isinstance(exc, ValueError)

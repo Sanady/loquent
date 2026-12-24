@@ -33,8 +33,10 @@ from collections.abc import Iterable
 from typing import TYPE_CHECKING, Any
 from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
+from pydantic import BaseModel
+
 from loquent.mcp.config import CALLBACK_PATH
-from loquent.mcp.spelling import Beginning, Bits, Value, Values
+from loquent.mcp.spelling import Beginning, Steps, Value, Values, at_once
 
 if TYPE_CHECKING:
     from loquent.mcp.config import MCPServer
@@ -48,6 +50,9 @@ MIN_LINE_LEN = 8
 MAX_ROTATING = 1024
 # A longer line is shown before it is complete.
 MAX_STREAM_LINE = 65_536
+# What a log record keeps of a message and of a traceback: servers can make both long.
+MAX_LOG_MESSAGE = 10_000
+MAX_LOG_TRACEBACK = 50_000
 
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]+")
 _TOKEN_PAIR = re.compile(
@@ -149,8 +154,29 @@ class Redactor:
             self._known = version, known
         return known
 
-    def redact(self, text: str) -> str:
-        return self._mask_shapes(_masked(text, self._look_for().spans(text)))
+    def redact(self, text: str, limit: int | None = None) -> str:
+        """``text`` masked. With ``limit``, only its first ``limit`` characters."""
+        return at_once(self.redacting(text, limit))
+
+    def redacting(self, text: str, limit: int | None = None) -> Steps[str]:
+        """``redact`` in steps, for a text whose length somebody else decides.
+
+        What is after ``limit`` costs nothing. A secret that goes over it is still recognised.
+        """
+        known = self._look_for()
+        if limit is not None:
+            text = text[: limit + known.longest]
+        spans = yield from known.search(text)
+        end = len(text) if limit is None else min(limit, len(text))
+        out, start = [], 0
+        for i in range(0, len(spans), 10_000):
+            some = spans[i : i + 10_000]
+            stop = max(start, min(some[-1][1], end))
+            out.append(_masked(text, some, start, stop))
+            start = max(start, some[-1][1])
+            yield
+        out.append(text[start:end])
+        return self._mask_shapes("".join(out))
 
     def _mask_shapes(self, text: str) -> str:
         if not self._shapes:
@@ -162,20 +188,60 @@ class Redactor:
         """For text that arrives in pieces."""
         return RedactedStream(self)
 
-    def redact_value(self, value: Any, *, keys: bool = False) -> Any:
-        """``redact`` every string in JSON-like data; dict keys too with ``keys``."""
+    def redacting_value(self, value: Any, room: int, each: int | None = None) -> Steps[Any]:
+        """``value``, which is JSON-like, with each string masked, but not the dicts' keys.
+
+        Raises ``TooLarge`` if it has more than ``room`` characters. Longer strings than
+        ``each`` count as that long, and are cut there.
+        """
+        yield from check_size(value, room, each)
+        return (yield from self._redacting_value(value, each))
+
+    def _redacting_value(self, value: Any, each: int | None) -> Steps[Any]:
+        yield
         if isinstance(value, str):
-            return self.redact(value)
+            return (yield from self.redacting(value, each))
         if isinstance(value, dict):
-            return {
-                self.redact(k) if keys and isinstance(k, str) else k: self.redact_value(
-                    v, keys=keys
-                )
-                for k, v in value.items()
-            }
+            out = {}
+            for k, v in value.items():
+                out[k] = yield from self._redacting_value(v, each)
+            return out
         if isinstance(value, list):
-            return [self.redact_value(v, keys=keys) for v in value]
+            items = []
+            for v in value:
+                items.append((yield from self._redacting_value(v, each)))
+            return items
         return value
+
+
+class TooLarge(ValueError):
+    """More than somebody is going to look at."""
+
+
+def check_size(value: Any, room: int, each: int | None = None) -> Steps[None]:
+    """Raise ``TooLarge`` if JSON-like data or a model of it has more than ``room`` characters.
+
+    Everything counts as one at least, and a string as ``each`` at most.
+    """
+    left, waiting = room, [iter((value,))]
+    while waiting:
+        yield
+        item = next(waiting[-1], waiting)
+        if item is waiting:
+            waiting.pop()
+            continue
+        left -= 1
+        if isinstance(item, str):
+            left -= len(item) if each is None else min(each, len(item))
+        elif isinstance(item, dict):
+            waiting.append(iter(item.values()))
+            waiting.append(iter(item))
+        elif isinstance(item, (list, tuple)):
+            waiting.append(iter(item))
+        elif isinstance(item, BaseModel):
+            waiting.append(iter((item.__dict__, item.model_extra or {})))
+        if left < 0:
+            raise TooLarge
 
 
 def _masked(text: str, spans: list[tuple[int, int]], start: int = 0, end: int | None = None) -> str:
@@ -248,9 +314,9 @@ class RedactedStream:
             self._open = [Beginning(v) for v in known.multiline]
         end = self._kept.rfind("\n") + 1
         if self._open:
-            bits = Bits(self._kept[self._lines : end])
+            new = self._kept[self._lines : end]
             for beginning in self._open:
-                beginning.feed(bits, self._lines)
+                beginning.feed(new, self._lines)
         self._lines = end
         start = self._begins()
         return end if start is None else self._kept.rfind("\n", 0, start) + 1
@@ -351,10 +417,16 @@ def server_secrets(server: MCPServer) -> list[str]:
     return sorted(v for v in out if len(v) >= MIN_SECRET_LEN)
 
 
-def redact_all(text: str) -> str:
-    for r in list(_live):
-        text = r.redact(text)
-    return text
+def redact_all(text: str, limit: int) -> str:
+    """``text`` masked by every live redactor, and cut to ``limit`` characters."""
+    known = list(_live)
+    reach = limit + sum(r.longest for r in known)
+    cut, text = len(text) > reach, text[:reach]
+    for r in known:
+        # What may be the beginning of a secret that was cut isn't shown. Counted from the end,
+        # as the text gets shorter with each mask.
+        text = r.redact(text, max(0, len(text) - r.longest) if cut else None)
+    return text if len(text) <= limit and not cut else text[:limit] + "…"
 
 
 class _Filter(logging.Filter):
@@ -365,12 +437,15 @@ class _Filter(logging.Filter):
             message = record.getMessage()
         except Exception:  # noqa: BLE001  (a broken record is the handler's problem)
             return True
-        record.msg, record.args = redact_all(message), None
+        # A stdio server's stderr comes in parts of a limited size already, and all of it counts.
+        whole = hasattr(record, "mcp_stderr_of")
+        limit = len(message) if whole else MAX_LOG_MESSAGE
+        record.msg, record.args = redact_all(message, limit), None
         if record.exc_info:
             text = record.exc_text or logging.Formatter().formatException(record.exc_info)
-            record.exc_info, record.exc_text = None, redact_all(text)
+            record.exc_info, record.exc_text = None, redact_all(text, MAX_LOG_TRACEBACK)
         elif record.exc_text:
-            record.exc_text = redact_all(record.exc_text)
+            record.exc_text = redact_all(record.exc_text, MAX_LOG_TRACEBACK)
         return True
 
 

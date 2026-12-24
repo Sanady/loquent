@@ -59,6 +59,7 @@ from pydantic import TypeAdapter, ValidationError
 from pydantic_core import PydanticSerializationError, to_json
 
 from loquent.mcp.config import CustomAuth, MCPServer, OAuthApp, OAuthUser
+from loquent.mcp.elicit import MAX_REQUESTS, MAX_STRING
 from loquent.mcp.oauth import (
     OAuthUnavailable,
     RefusalNote,
@@ -70,7 +71,9 @@ from loquent.mcp.oauth import (
 from loquent.mcp.paused import UNAVAILABLE
 from loquent.mcp.redact import (
     Redactor,
+    TooLarge,
     authorization_secrets,
+    check_size,
     install_log_filter,
     server_secrets,
 )
@@ -79,10 +82,11 @@ from loquent.mcp.results import (
     ServerFailed,
     ToolOutcome,
     error_outcome,
-    prompt_messages,
-    read_outcome,
-    to_outcome,
+    outcome_steps,
+    prompt_steps,
+    read_steps,
 )
+from loquent.mcp.spelling import Steps, in_slices
 
 if TYPE_CHECKING:
     from loquent.mcp.secrets import MCPSecrets
@@ -106,6 +110,9 @@ LISTEN_BACKOFF_MAX_S = 60.0
 # What model APIs accept as a tool name (OpenAI: ^[a-zA-Z0-9_-]{1,64}$).
 _EXPOSED_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 _MAX_PAGES = 50
+_MAX_NAMED = 20  # tools with a bad name that one listing logs one by one
+_MAX_MESSAGE = 300  # of a failure that a server describes
+_MAX_WARNING = 2000
 
 
 @dataclass(frozen=True)
@@ -152,6 +159,25 @@ def _as_tool(server: MCPServer, t: mt.Tool) -> MCPTool:
         approval=approval,
         reason=reason,
     )
+
+
+def _questions(result: mt.InputRequiredResult, redactor: Redactor) -> Steps[list[dict]]:
+    """What the server asks for, masked. One that nobody could answer anyway loses its content.
+
+    The keys go back to the server, so they stay as they are.
+    """
+    out, room = [], MAX_REQUESTS
+    for key, req in (result.input_requests or {}).items():
+        yield
+        try:
+            yield from check_size(req, room, MAX_STRING)
+            body = req.model_dump(mode="json", by_alias=True, exclude_none=True)
+            body = yield from redactor.redacting_value(body, room, MAX_STRING)
+            room -= len(json.dumps(body))
+        except TooLarge:
+            body = {"method": req.method}
+        out.append({"key": key, **body})
+    return out
 
 
 def _matches(name: str, globs: list[str]) -> bool:
@@ -688,55 +714,70 @@ class MCPManager:
 
     async def read(self, identity: Identity, server: str, uri: str) -> ToolOutcome:
         """Read a resource. Failures are error outcomes, but for ``NoConnection``."""
+        s = self._servers[server]
+        redactor = self._outcome_redactor
+
+        async def fetch(client: Client) -> Any:
+            result = await client.session.read_resource(uri, allow_input_required=True)
+            if isinstance(result, mt.InputRequiredResult):
+                return result
+            return await in_slices(read_steps(result, max_bytes=s.max_result_kb * 1024,
+                                              redactor=redactor(s, identity)))  # fmt: skip
+
         try:
-            result = await self._request(
-                identity, server,
-                lambda c: c.session.read_resource(uri, allow_input_required=True),
-            )  # fmt: skip
+            return await self._request(identity, server, fetch)
         except ServerFailed as exc:
             return error_outcome(str(exc))
-        s = self._servers[server]
-        return read_outcome(result, max_bytes=s.max_result_kb * 1024,
-                            redactor=self._outcome_redactor(s, identity))  # fmt: skip
 
     async def prompt(self, identity: Identity, server: str, name: str, args: dict) -> list[dict]:
-        result = await self._request(
-            identity, server,
-            lambda c: c.session.get_prompt(name, args, allow_input_required=True),
-        )  # fmt: skip
         s = self._servers[server]
-        return prompt_messages(result, max_bytes=s.max_result_kb * 1024,
-                               redactor=self._outcome_redactor(s, identity))  # fmt: skip
+        redactor = self._outcome_redactor
+
+        async def fetch(client: Client) -> Any:
+            result = await client.session.get_prompt(name, args, allow_input_required=True)
+            if isinstance(result, mt.InputRequiredResult):
+                return result
+            return await in_slices(prompt_steps(result, max_bytes=s.max_result_kb * 1024,
+                                                redactor=redactor(s, identity)))  # fmt: skip
+
+        return await self._request(identity, server, fetch)
 
     async def _listing(
         self, identity: Identity, server: str, what: str, page: Callable[[Client, Any], Any]
     ) -> list[dict]:
         """Everything in a paged list, masked, as far as the server's result cap allows."""
         s = self._servers[server]
-        found: list[dict] = []
+        out: list[dict] = []
 
-        async def fetch(client: Client) -> None:
-            cursor = None
+        def keep(items: list[Any], left: int) -> Steps[int]:
+            """Add ``items`` to ``out``; return how many bytes are left, below 0 if they ran out."""
+            redactor = self._outcome_redactor(s, identity)
+            for item in items:
+                try:
+                    yield from check_size(item, left + 1000)  # it also counts what is not sent
+                    body = item.model_dump(mode="json", by_alias=True, exclude_none=True)
+                    body = yield from redactor.redacting_value(body, left)
+                except TooLarge:
+                    return -1
+                left -= len(json.dumps(body, ensure_ascii=False).encode(errors="replace"))
+                if left < 0:
+                    break
+                out.append(body)
+            return left
+
+        async def fetch(client: Client) -> int:
+            cursor, left = None, s.max_result_kb * 1024
             for _ in range(_MAX_PAGES):
                 result = await page(client, cursor)
-                for item in getattr(result, what):
-                    found.append(item.model_dump(mode="json", by_alias=True, exclude_none=True))
+                left = await in_slices(keep(getattr(result, what), left))
                 cursor = result.next_cursor
-                if not cursor:
-                    return
+                if not cursor or left < 0:
+                    break
+            return left
 
-        await self._request(identity, server, fetch)
-        redactor = self._outcome_redactor(s, identity)
-        out: list[dict] = []
-        left = s.max_result_kb * 1024
-        for item in found:
-            item = redactor.redact_value(item)
-            left -= len(json.dumps(item, ensure_ascii=False).encode(errors="replace"))
-            if left < 0:
-                self._warn(f"{what}:{server}", f"mcp server {server!r}: its list of {what} is over "
-                           f"{s.max_result_kb} KB; the rest is left out")  # fmt: skip
-                break
-            out.append(item)
+        if await self._request(identity, server, fetch) < 0:
+            self._warn(f"{what}:{server}", f"mcp server {server!r}: its list of {what} is over "
+                       f"{s.max_result_kb} KB; the rest is left out")  # fmt: skip
         return out
 
     async def _request(
@@ -882,7 +923,7 @@ class MCPManager:
     def warn_once(self, key: str, message: str) -> None:
         """Log a warning the first time ``key`` comes up in this app."""
         if self.first_time(key):
-            log.warning("%s", self._redactor.redact(message))
+            log.warning("%s", self._redactor.redact(message, _MAX_WARNING))
 
     async def aclose(self) -> None:
         """Close every session and stop every stdio child. The manager can be reused after."""
@@ -1040,22 +1081,32 @@ class MCPManager:
     def _expose(self, listed: list[tuple[MCPServer, list[mt.Tool]]]) -> list[MCPTool]:
         by_name: dict[str, list[MCPTool]] = {}
         for server, tools in listed:
+            skipped = 0
             for t in tools:
                 exposed = f"{server.name}__{t.name}"
                 if not can_be_called(exposed):
-                    self._warn(
-                        f"name:{exposed}",
-                        f"mcp server {server.name!r}: tool {t.name!r} gives the name "
-                        f"{exposed!r}, which models cannot call; it is skipped",
-                    )
+                    skipped += 1
+                    if skipped <= _MAX_NAMED:
+                        self._warn(
+                            f"name:{self._short(exposed)}",
+                            f"mcp server {server.name!r}: tool {self._short(t.name)!r} gives the "
+                            f"name {self._short(exposed)!r}, which models cannot call; it is skipped",
+                        )
                     continue
                 by_name.setdefault(exposed, []).append(_as_tool(server, t))
+            if skipped > _MAX_NAMED:
+                self._warn(f"names:{server.name}", f"mcp server {server.name!r}: {skipped} tools "
+                           "have names that models cannot call; they are skipped")  # fmt: skip
         out: list[MCPTool] = []
+        collisions = 0
         for exposed, tools in by_name.items():
             if len(tools) > 1:
                 self._collided.add(exposed)
                 self._listed.pop(exposed, None)
-                owners = ", ".join(repr(t.server) for t in tools)
+                collisions += 1
+                if collisions > _MAX_NAMED:
+                    continue
+                owners = ", ".join(repr(t.server) for t in tools[:_MAX_NAMED])
                 self._warn(
                     f"collision:{exposed}",
                     f"mcp tool name {exposed!r} is exposed by servers {owners}; it is skipped",
@@ -1144,7 +1195,7 @@ class MCPManager:
                         raise
                     conn.invalidate()
                     listing = await self._tools_for_call(conn, phase)
-        return self._outcome(server, identity, result)
+        return await self._outcome(server, identity, result)
 
     @contextlib.asynccontextmanager
     async def _retiring(self, conn: _Conn, identity: Identity) -> AsyncIterator[None]:
@@ -1178,23 +1229,19 @@ class MCPManager:
         if user is not None:
             user.add_rotating(value)
 
-    def _outcome(self, server: MCPServer, identity: Identity, result: Any) -> ToolOutcome:
+    async def _outcome(self, server: MCPServer, identity: Identity, result: Any) -> ToolOutcome:
         redactor = self._outcome_redactor(server, identity)
         if isinstance(result, mt.InputRequiredResult):
-            # request_state and the keys go back to the server, so they stay as they are.
-            requests = []
-            for key, req in (result.input_requests or {}).items():
-                body = req.model_dump(mode="json", by_alias=True, exclude_none=True)
-                requests.append({"key": key, **redactor.redact_value(body)})
             return ToolOutcome(
                 text="",
                 is_error=False,
                 summary="input required",
                 bytes=0,
-                input_required=requests,
+                input_required=await in_slices(_questions(result, redactor)),
                 request_state=result.request_state,
             )
-        return to_outcome(result, max_bytes=server.max_result_kb * 1024, redactor=redactor)
+        max_bytes = server.max_result_kb * 1024
+        return await in_slices(outcome_steps(result, max_bytes=max_bytes, redactor=redactor))
 
     # -- sessions -----------------------------------------------------------------------
 
@@ -1458,19 +1505,24 @@ class MCPManager:
         """One line for ``exc``, masked for the log unless given an outcome's ``redactor``."""
         redactor = redactor or self._redactor
         if isinstance(exc, _Unavailable | NoConnection):
-            return redactor.redact(str(exc))
+            return redactor.redact(str(exc), _MAX_WARNING)
         leaves = [e for e in _leaves(exc) if not isinstance(e, asyncio.CancelledError)]
         leaf = leaves[0] if leaves else exc
         message = str(leaf).strip()
         text = f"{type(leaf).__name__}: {message}" if message else type(leaf).__name__
-        text = redactor.redact(text)
-        return text if len(text) <= 300 else text[:299] + "…"
+        text = redactor.redact(text, _MAX_WARNING)
+        return text if len(text) <= _MAX_MESSAGE else text[: _MAX_MESSAGE - 1] + "…"
+
+    def _short(self, name: str) -> str:
+        """A name from a server, for a log message."""
+        text = self._redactor.redact(name, 100)
+        return text if len(name) <= 100 else text[:99] + "…"
 
     def _warn(self, key: str, message: str) -> None:
         """Log ``message`` at most once per minute per ``key`` (debug level in between)."""
         now = self._clock()
         last = self._warned.get(key)
-        text = self._redactor.redact(message)
+        text = self._redactor.redact(message, _MAX_WARNING)
         if last is not None and now - last < WARN_EVERY_S:
             log.debug("%s", text)
             return

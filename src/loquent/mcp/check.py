@@ -47,7 +47,7 @@ _SDK = ("mcp", "httpx2", "httpcore2")
 
 
 def _safe(text: str, *, lines: bool = False) -> str:
-    return plain_text(redact_all(text), _MAX_CHARS, lines=lines)
+    return plain_text(redact_all(text, _MAX_CHARS), _MAX_CHARS, lines=lines)
 
 
 def _print(text: str, file: io.TextIOBase | None = None) -> None:

@@ -568,7 +568,7 @@ async def test_input_required_messages_redacted():
     result = InputRequiredResult(input_requests={"k1": ask}, request_state=f"opaque-{TOKEN}")
     server = http("https://x.example/mcp", headers={"X-Key": TOKEN})
     async with manager(server) as m:
-        out = m._outcome(server, APP, result)
+        out = await m._outcome(server, APP, result)
     assert TOKEN not in json.dumps(out.input_required)
     assert out.input_required[0]["key"] == "k1"
     assert out.request_state == f"opaque-{TOKEN}"  # opaque: has to go back unchanged

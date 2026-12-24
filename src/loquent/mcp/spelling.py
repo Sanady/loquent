@@ -14,17 +14,56 @@ What makes this work in a time that no text can blow up:
   end of a path and ``new``. There ``Bits`` follows every reading at once. It keeps a set of
   positions as the bits of one integer, so a step takes the same time however many there are. It
   looks only at the surroundings of the value's ``core``, a part that undoing can't have changed.
+
+Searching a large text still takes a while. ``Values.search`` is therefore a generator that stops
+every few milliseconds at most, so that an event loop can do something else in between
+(``in_slices``).
 """
 
 from __future__ import annotations
 
+import asyncio
 import re
+import time
 from bisect import bisect_left, bisect_right
-from collections.abc import Iterable, Iterator
+from collections.abc import Generator, Iterable, Iterator
 from functools import cached_property
 from itertools import accumulate
+from typing import TypeVar
 
 Span = tuple[int, int]
+T = TypeVar("T")
+# Work in steps: it yields wherever it can be interrupted, and returns its result.
+Steps = Generator[None, None, T]
+
+# A text is searched in windows of this many characters, or of the longest value's length.
+WINDOW = 65_536
+# How long to work on the event loop before others get a turn.
+SLICE_S = 0.005
+# So many occurrences in a window are told apart exactly if they can overlap.
+_MAX_EXACT = 1000
+
+
+def at_once(steps: Steps[T]) -> T:
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+
+
+async def in_slices(steps: Steps[T]) -> T:
+    """Run ``steps`` on the event loop without holding it up. It can be cancelled."""
+    until = time.perf_counter() + SLICE_S
+    while True:
+        try:
+            next(steps)
+        except StopIteration as done:
+            return done.value
+        if time.perf_counter() > until:
+            await asyncio.sleep(0)
+            until = time.perf_counter() + SLICE_S
+
 
 # How a character can be written, as something to go through from left to right: a string is one
 # character out of several, ``_RUN`` is one to three backslashes, and a tuple is a choice of
@@ -50,6 +89,7 @@ _SPLIT_WIDE = re.compile(
     "|[\ud800-\udbff][\udc00-\udfff])"
 )
 _CRLF = re.compile(_CR_LF)
+_ESCAPED_LF = re.compile(r"\\(?:n|x0[aA]|u000[aA])|%0[aA]")
 _AMBIGUOUS = re.compile(r"[\\%\r]|[^\x00-\x7f]")
 # What an escape just before a value can swallow of it, and what a value can end with that the
 # text after it makes an escape.
@@ -191,15 +231,42 @@ class Value:
         return _CUT_SHORT.search(self.text) is not None
 
     @cached_property
-    def period(self) -> int:
-        """How far apart two occurrences are at least: they overlap if it ends as it begins."""
-        text, ends = self.text, [0]
+    def shifts(self) -> list[int]:
+        """How far apart two occurrences can be that overlap: the value ends as it begins."""
+        # The same plus in the text can be a plus in one occurrence and a space in the next, and
+        # one backslash can be two.
+        text = self.text.replace("+", " ") if self.both else self.text
+        if self.needs_escape:
+            text = re.sub(r"\\+", r"\\", text)
+        ends = [0]
         for char in text[1:]:
             k = ends[-1]
             while k and text[k] != char:
                 k = ends[k - 1]
             ends.append(k + (text[k] == char))
-        return len(text) - ends[-1]
+        out, k = [], ends[-1]
+        while k:
+            out.append(len(text) - k)
+            k = ends[k - 1]
+        return out
+
+    @cached_property
+    def period(self) -> int:
+        """How far apart two occurrences are at least."""
+        return self.shifts[0] if self.shifts else len(self.text)
+
+    def runs_on(self, at: int, spaced: str) -> bool:
+        """Whether one may overlap that at ``at`` that is only found by reading a plus otherwise."""
+        if not self.both or not self.shifts:
+            return False
+        text = self.text.replace("+", " ")
+        end = at + len(text)
+        return any(spaced[at + d : end + d].replace("+", " ") == text for d in self.shifts)
+
+    @cached_property
+    def simple(self) -> bool:
+        """Whether an occurrence, as it is, is all there is to find in its place."""
+        return not self.shifts and not ("%" in self.text and "2" in self.text)
 
     @cached_property
     def begins(self) -> re.Pattern[str]:
@@ -279,22 +346,49 @@ class Bits:
             out |= start
         return out
 
-    def find(self, value: Value) -> Iterator[Span]:
+    def find(self, value: Value, found: list[Span], offset: int = 0) -> Steps[None]:
+        """Add where ``value`` is to ``found``, moved by ``offset``."""
         ends = (1 << self.size) - 1
         for item in value.items:
+            yield
             ends = self.ahead(ends, item)
             if not ends:
                 return
         starts = ends
         for item in reversed(value.items):
+            yield
             starts = self.back(starts, item)
         first, last = _positions(starts), _positions(ends)
+        yield
         shortest = len(value.text)
-        # Occurrences may overlap. Each start is paired with the next end, and the other way round.
+        exact = len(first) <= _MAX_EXACT
+        # A backslash at the end of one can belong to an escape at the start of the next.
+        if value.simple and not (value.needs_escape and exact):
+            for i, start in enumerate(first):
+                if i % 1000 == 0:
+                    yield
+                # The last end before the next one starts: a character can end in several places.
+                after = first[i + 1] if i + 1 < len(first) else self.size
+                near = bisect_right(last, min(after, start + value.longest)) - 1
+                if near < 0 or last[near] < start + shortest:  # it can start in several places, too
+                    near = bisect_left(last, start + shortest)
+                found.append((offset + start, offset + last[near]))
+            return
         for start in first:
-            yield start, last[bisect_left(last, start + shortest)]
-        for end in last:
-            yield first[bisect_right(first, end - shortest) - 1], end
+            yield
+            stop = min(self.size, start + value.longest)
+            if exact:
+                stop = start + Bits(self._text[start:stop])._end(value)
+            else:  # as far as it can reach: this may mask what is between two of them
+                stop = last[bisect_right(last, stop) - 1]
+            found.append((offset + start, offset + stop))
+
+    def _end(self, value: Value) -> int:
+        """Where ``value``, which starts with this text, ends at the latest."""
+        at = 1
+        for item in value.items:
+            at = self.ahead(at, item)
+        return at.bit_length() - 1
 
 
 def _positions(bits: int) -> list[int]:
@@ -327,9 +421,8 @@ class _UndoWide(dict[str, str]):
 class _Flat:
     """``text`` with its escapes undone, and the way back."""
 
-    def __init__(self, text: str, split: re.Pattern[str] | None, undo: dict[str, str]) -> None:
-        # What stays and what is undone take turns.
-        self._parts = split.split(text) if split else [text]
+    def __init__(self, text: str, parts: list[str], undo: dict[str, str]) -> None:
+        self._parts = parts  # what stays and what is undone take turns
         self._undone = self._parts[:]
         self._undone[1::2] = map(undo.__getitem__, self._parts[1::2])
         self.changed = len(self._parts) > 1
@@ -371,12 +464,18 @@ class _Flat:
 class _Wide:
     """``flat`` with the characters put together that it has as bytes or as surrogates."""
 
-    def __init__(self, flat: _Flat) -> None:
-        undo = _UndoWide()
-        self._layers = [flat]
+    def __init__(self, layers: list[_Flat]) -> None:
+        self._layers = layers
+        self.text = layers[-1].text
+
+    @classmethod
+    def of(cls, flat: _Flat) -> Steps[_Wide]:
+        undo, layers = _UndoWide(), [flat]
         for _ in range(2):  # twice, for UTF-8 that was read as Latin-1
-            self._layers.append(_Flat(self._layers[-1].text, _SPLIT_WIDE, undo))
-        self.text = self._layers[-1].text
+            parts = yield from _split(_SPLIT_WIDE, layers[-1].text)
+            layers.append(_Flat(layers[-1].text, parts, undo))
+            yield
+        return cls(layers)
 
     @cached_property
     def spaced(self) -> str:
@@ -389,6 +488,16 @@ class _Wide:
         for layer in reversed(self._layers):
             start, end = layer.span(start, end)
         return start, end
+
+
+def _split(pattern: re.Pattern[str], text: str) -> Steps[list[str]]:
+    out: list[str] = [text]
+    while True:
+        more = pattern.split(out.pop(), maxsplit=20_000)
+        out += more
+        yield
+        if len(more) <= 40_000:
+            return out
 
 
 def _all(needle: str, text: str, step: int) -> Iterator[int]:
@@ -413,64 +522,93 @@ class Values:
 
     def spans(self, text: str) -> list[Span]:
         """Where a value is in ``text``, in order. Overlapping ones are joined."""
-        escaped = "\\" in text or "%" in text
-        split = _SPLIT if escaped or (self._crlf and "\r\n" in text) else None
-        flat = _Flat(text, split, _Undone())
-        found: list[Span] = []
-        for v in self._plain:
-            undone = flat.spaced if v.spaced and not v.both else flat.text
-            if v.text in undone:
-                found += (flat.span(at, at + len(v.text)) for at in _all(v.text, undone, v.period))
-            # The rest are those with an escape before them that swallowed a part.
-            if (v.both and "+" in text) or (escaped and (v.core[0] or not v.core[1])):
-                found += self._unclear_spans(v, flat, text)
-        wide = None
-        for v in self._unclear:
-            if not v.wide:
-                if escaped or not v.needs_escape:
-                    found += self._unclear_spans(v, flat, text)
-            elif not flat.text.isascii():
-                wide = wide or _Wide(flat)
-                found += self._unclear_spans(v, wide, text)
-        found.sort()
+        return at_once(self.search(text))
+
+    def search(self, text: str) -> Steps[list[Span]]:
+        """``spans``, in steps."""
         out: list[Span] = []
-        for start, end in found:
-            if out and start < out[-1][1]:
-                out[-1] = out[-1][0], max(end, out[-1][1])
-            else:
-                out.append((start, end))
+        size = max(WINDOW, self.longest)
+        for start in range(0, len(text), size):
+            # What starts in this part is whole in the window; the rest is the next one's.
+            here: list[Span] = []
+            whole = start == 0 and len(text) <= size
+            window = text if whole else text[start : start + size + self.longest]
+            yield from self._search(window, here)
+            yield
+            here.sort()
+            for a, b in here:
+                if a >= size:
+                    break
+                if out and start + a < out[-1][1]:
+                    out[-1] = out[-1][0], max(start + b, out[-1][1])
+                else:
+                    out.append((start + a, start + b))
+            yield
         return out
 
+    def _search(self, text: str, found: list[Span]) -> Steps[None]:
+        escaped = "\\" in text or "%" in text
+        parts = [text]
+        if escaped or (self._crlf and "\r\n" in text):
+            parts = yield from _split(_SPLIT, text)
+        flat = _Flat(text, parts, _Undone())
+        yield
+        for v in self._plain:
+            yield
+            undone = flat.spaced if v.spaced and not v.both else flat.text
+            if v.text in undone:
+                for n, at in enumerate(_all(v.text, undone, v.period)):
+                    if n % 1000 == 0:
+                        yield
+                    found.append(flat.span(at, at + len(v.text)))
+            # The rest are those with an escape before them that swallowed a part.
+            if (v.both and "+" in text) or (escaped and (v.core[0] or not v.core[1])):
+                yield from self._search_unclear(v, flat, text, found)
+        wide = None
+        for v in self._unclear:
+            yield
+            if not v.wide:
+                if escaped or not v.needs_escape:
+                    yield from self._search_unclear(v, flat, text, found)
+            elif not flat.text.isascii():
+                wide = wide or (yield from _Wide.of(flat))
+                yield from self._search_unclear(v, wide, text, found)
+
     @staticmethod
-    def _unclear_spans(v: Value, flat: _Flat | _Wide, text: str) -> Iterator[Span]:
+    def _search_unclear(v: Value, flat: _Flat | _Wide, text: str, found: list[Span]) -> Steps[None]:
         at, core = v.core
-        near: Iterable[Span]
+        near: list[Span] = []
         if core:
             undone = flat.spaced if v.spaced else flat.text
             if core not in undone:
                 return
-            near = []
             before, after = v.around_core
             last, rest = len(core) - 1, len(v.text) - at
-            for i in _all(core, undone, len(core)):
-                if v.plain and i >= at and flat.text.startswith(v.text, i - at):
-                    continue  # found already
+            for n, i in enumerate(_all(core, undone, len(core))):
+                if n % 1000 == 0:
+                    yield
                 start = flat.span(i, i + 1)[0]
-                if (
-                    start >= at
+                if v.plain and i >= at and flat.text.startswith(v.text, i - at):
+                    if not v.runs_on(i - at, undone):
+                        continue  # found already
+                elif (
+                    v.simple
+                    and start >= at
                     and text.startswith(v.text, start - at)
                     and (v.plain or v.clear_ends(text[max(0, start - at - 9) : start - at]))
                 ):
-                    yield start - at, start + rest
+                    found.append((start - at, start + rest))
                     continue
                 # The core may repeat itself: it can start anywhere in what was found.
                 near.append((start - before, flat.span(i + last, i + last + 1)[1] + after))
         else:
-            near = ((m.start() - v.longest, m.start() + v.longest)
-                    for m in v.begins.finditer(text))  # fmt: skip
+            for n, m in enumerate(v.begins.finditer(text)):
+                if n % 1000 == 0:
+                    yield
+                near.append((m.start() - v.longest, m.start() + v.longest))
         for start, end in _joined(near, len(text)):
-            for a, b in Bits(text[start:end]).find(v):
-                yield start + a, start + b
+            yield
+            yield from Bits(text[start:end]).find(v, found, start)
 
 
 def _joined(spans: Iterable[Span], size: int) -> Iterator[Span]:
@@ -491,8 +629,19 @@ class Beginning:
 
     def __init__(self, value: Value) -> None:
         self._value = value
-        self._blank = len(value.text) - len(value.text.lstrip())
-        # Number of characters of the value that the text so far can end with -> where they start.
+        # The value line by line. Lines that are the same share their number and are looked at once.
+        numbers: dict[str, int] = {}
+        self._lines: list[int] = []
+        self._items: list[list[tuple]] = []
+        at = 0
+        for line in re.findall(r"[^\n]*\n|[^\n]+", value.text):
+            if line not in numbers:
+                numbers[line] = len(self._items)
+                self._items.append(value.items[at : at + len(line)])
+            self._lines.append(numbers[line])
+            at += len(line)
+        self._blank = value.text[: len(value.text) - len(value.text.lstrip())].count("\n")
+        # How many lines of the value the text so far can end with -> where they start.
         self._open: dict[int, int] = {}
 
     def start(self) -> int | None:
@@ -501,39 +650,58 @@ class Beginning:
 
     def move(self, by: int) -> None:
         """The text now starts ``by`` characters later; what started before is given up."""
-        self._open = {k: at - by for k, at in self._open.items() if at >= by}
+        if by:
+            self._open = {n: at - by for n, at in self._open.items() if at >= by}
 
-    def feed(self, bits: Bits, offset: int) -> None:
+    def feed(self, text: str, offset: int) -> None:
         """Take in more text, which starts at ``offset`` and ends with a line's end."""
-        text, items, size = self._value.text, self._value.items, bits.size
+        for line in re.findall(r"[^\n]*\n", text):
+            self._feed(line, offset)
+            offset += len(line)
+
+    def _feed(self, text: str, offset: int) -> None:
+        bits, seen = Bits(text), {}
+        end = 1 << bits.size
+
+        def ahead(line: int, here: int) -> int:
+            """Where line number ``line`` of the value ends if it starts at one of ``here``."""
+            if (line, here) not in seen:
+                at = here
+                for item in self._items[line]:
+                    at = bits.ahead(at, item)
+                    if not at:
+                        break
+                seen[line, here] = at
+            return seen[line, here]
+
+        lines, last = self._lines, len(self._lines) - 1
+        fresh = ahead(lines[0], end - 1)
+        if not _ESCAPED_LF.search(text):
+            # This line can only be one line of the value.
+            opened = {
+                n + 1: at for n, at in self._open.items() if n < last and ahead(lines[n], 1) & end
+            }
+            if fresh & end and self._blank < 1 <= last:
+                here = end
+                for item in reversed(self._items[lines[0]]):
+                    here = bits.back(here, item)
+                opened.setdefault(1, offset + (here & -here).bit_length() - 1)
+            self._open = opened
+            return
+        # It can be several. Then where they start is only known roughly: a little too early.
         before, self._open = self._open, {}
         waiting = sorted(before, reverse=True)
-        i, here = 0, (1 << size) - 1
-        while True:
+        n, here, start = 1, fresh, offset
+        while n <= last:
             if not here:
-                while waiting and waiting[-1] < i:
+                while waiting and waiting[-1] < n:
                     waiting.pop()
                 if not waiting:
                     return
-                i = waiting[-1]
-            if i in before:
-                here |= 1
-            here = bits.ahead(here, items[i])
-            i += 1
-            if i == len(items):
-                here, i = 0, i + 1
-            elif text[i - 1] == "\n" and here >> size and i > self._blank:
-                self._open[i] = self._origin(bits, before, i - 1, offset)
-
-    def _origin(self, bits: Bits, before: dict[int, int], i: int, offset: int) -> int:
-        """Where the part that ends the text with character ``i`` starts."""
-        out, here = [], 1 << bits.size
-        for j in range(i, -1, -1):
-            here = bits.back(here, self._value.items[j])
-            if here & 1 and j in before:
-                out.append(before[j])
-            if not here:
-                break
-        else:
-            out.append(offset + (here & -here).bit_length() - 1)
-        return min(out)
+                n, start = waiting[-1], offset
+            if here & end and n > self._blank:
+                self._open[n] = max(start, offset + bits.size - self._value.longest)
+            if n in before:
+                here, start = here | 1, min(start, before[n])
+            here = ahead(lines[n], here)
+            n += 1
