@@ -150,6 +150,22 @@ async def test_a_secret_over_several_lines_of_stderr_is_masked(run, monkeypatch)
     assert "stderr: key: ***" in out and "abcdefgh" not in out
 
 
+async def test_what_a_hung_child_wrote_last_is_shown_masked(run, monkeypatch):
+    """Its child has the pipe open still, so the line that may begin a secret stays held."""
+    monkeypatch.setenv("CHECK_PEM", "BEGIN\nabcdefgh\nEND")
+    monkeypatch.setattr(check, "_STDERR_WAIT_S", 0.2)
+    script = (
+        "import subprocess, sys;"
+        "print('first\\nlast words: BEGIN', file=sys.stderr, flush=True);"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(4)'],"
+        " stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, start_new_session=True);"
+        "sys.exit(1)"
+    )
+    env = {"PEM": "${CHECK_PEM}"}
+    _, out, _ = await run({"t": {"command": sys.executable, "args": ["-c", script], "env": env}})
+    assert "stderr: first" in out and "stderr: last words: ***" in out
+
+
 async def test_a_traceback_is_masked_and_escaped(run, monkeypatch):
     async def broken(self, identity, server):
         raise LookupError("no hunter2-very-secret here \x1b[31m")
@@ -318,11 +334,48 @@ async def test_an_endpoint_on_a_private_address_gives_the_line(run):
     assert code == 1 and f'"issuer": "{issuer}"' in out and "private address" in out
 
 
+@pytest.mark.parametrize("own", [True, False])
+async def test_an_issuer_that_is_masked_is_described(run, monkeypatch, own):
+    """The line would read ``"issuer": "***"``, which nobody can use."""
+    fake = FakeAS(iss_param=False)
+    async with serve_protected_mcp(fake) as (issuer, url):
+        address = issuer if own else url.removesuffix("/mcp")
+        monkeypatch.setenv("CHECK_HOST", (address if own else issuer).partition("://")[2])
+        if own:  # no resource metadata: the server is its own sign-in service
+            gh = per_user("http://${CHECK_HOST}/mcp")
+        else:
+            gh = per_user(url, client_id="${CHECK_HOST}")
+        code, out, _ = await run({"gh": gh})
+    assert code == 1 and "auth.issuer is needed" in out
+    assert '"issuer": ' not in out and issuer.partition("://")[2] not in out
+    assert 'set "issuer" in the server\'s auth to ' in out
+    assert ("the server's url without its path" if own else "authorization_servers") in out
+
+
+def test_the_check_waits_longer_for_a_sign_in_service_than_the_app():
+    from loquent.mcp.config import MCPServer
+    from loquent.mcp.oauth import CONNECT_TIMEOUT_S
+
+    server = MCPServer(name="a", **per_user("https://a.example/mcp"), timeout_s=5)
+    assert check.time_limit(server) > CONNECT_TIMEOUT_S
+    assert check.time_limit(MCPServer(name="a", url="https://a.example/mcp", timeout_s=5)) == 20
+
+
 async def test_an_issuer_that_is_off_by_a_slash_gives_the_exact_line(run):
     fake = FakeAS(iss_param=True, dcr=True)
     async with serve_protected_mcp(fake) as (issuer, url):
         code, out, _ = await run({"gh": per_user(url, issuer=f"{issuer}/")})
     assert code == 1 and f'"issuer": "{issuer}"' in out
+
+
+async def test_an_issuer_that_is_masked_and_off_by_a_slash_says_so(run, monkeypatch):
+    fake = FakeAS(iss_param=True, dcr=True)
+    async with serve_protected_mcp(fake) as (issuer, url):
+        monkeypatch.setenv("CHECK_HOST", issuer.partition("://")[2])
+        auth = {"issuer": f"{issuer}/", "client_id": "${CHECK_HOST}"}
+        code, out, _ = await run({"gh": per_user(url, **auth)})
+    assert code == 1 and "auth.issuer has to be without the slash at its end" in out
+    assert '"issuer": ' not in out
 
 
 async def test_deeply_nested_json_is_a_config_error(tmp_path, capsys):

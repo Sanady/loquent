@@ -545,7 +545,8 @@ users or your client secret elsewhere. For servers with an account per user it i
 
 You don't have to look it up: `loquent mcp check` prints the line to add in each of these cases. It
 takes it from what the MCP server says, so make sure that it names the service you expect before you
-add it. For these servers, the check never sends the client secret anywhere.
+add it. If the address holds a value from `${VAR}`, it is a secret, so the check describes what to
+enter instead. For these servers, the check never sends the client secret anywhere.
 
 **Anything else:** in Python, `auth=` also takes your own `httpx2.Auth` object (from `httpx2`, the
 HTTP client of the MCP SDK, not from `httpx`).
@@ -669,13 +670,25 @@ Loquent replaces secrets with `***` in tool results, errors and logs:
 - other headers, `env` values and `url` query values, but only if their name is `cookie` or
   contains `token`, `key`, `secret`, `password` or `auth`
 
-That includes secrets that are escaped, as in JSON, a Python traceback or a URL. Of a secret with
-several lines, each line of 8 characters or more is also masked by itself.
+That includes secrets that are escaped, as in JSON, a Python traceback or a URL, whichever
+characters the program that wrote them escapes.
 
-Not masked: secrets in another encoding, such as base64 (only Basic credentials are), values
-shorter than 4 characters, and other values you write into the file or into Python code. With your
-own `httpx2.Auth`, only what it puts in the `Authorization` header is masked. A secret it sends in
-another header or in the address is not.
+Of a secret with several lines, each line of 8 characters or more is also masked by itself, in tool
+results too. If the secret is a whole file, that can be ordinary text: with a Kubernetes config in
+`${KUBECONFIG_DATA}`, every `apiVersion: v1` becomes `***`.
+
+A line on a `command` server's stderr that could be the start of a secret with several lines is
+held back. It appears in the log only when the next line arrives and doesn't go on with that
+secret, or when the server exits.
+
+Not masked:
+
+- secrets in another encoding, such as base64 (only Basic credentials are) or HTML (`&amp;`)
+- lines shorter than 8 characters of a secret with several lines, when they appear without the rest
+- values shorter than 4 characters
+- other values you write into the file or into Python code
+- with your own `httpx2.Auth`, a secret it sends in the address or in another header than
+  `Authorization`
 
 ### MCP and `secret_key`
 

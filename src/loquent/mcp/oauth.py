@@ -143,8 +143,14 @@ class _PrivateAddress(OAuthSetupError):
     """A URL is on a private address, which only a configured issuer allows."""
 
 
-def _add_issuer(why: str, issuer: str) -> OAuthSetupError:
-    """``why``, and the line that settles it."""
+def _add_issuer(why: str, issuer: str, described: str | None) -> OAuthSetupError:
+    """``why``, and the line that settles it, or what to enter if the line would be masked."""
+    if described:
+        return OAuthSetupError(
+            f"{why}. Its address holds a masked value and can't be shown here. If it is the "
+            f'provider you expect, set "issuer" in the server\'s auth to {described}. Write the '
+            "address out: ${VAR} doesn't work there"
+        )
     quoted = json.dumps(issuer)  # as JSON: it can't break the log line, or hide a lookalike
     return OAuthSetupError(
         f"{why}. If {quoted} is the provider you expect, add this line to the server's auth: "
@@ -700,6 +706,14 @@ class UserOAuth:
         else:
             parts = urlsplit(url)
             issuer = f"{parts.scheme}://{parts.netloc.rpartition('@')[2].lower()}"
+        described = None
+        if self._redactor.redact(issuer) != issuer:
+            described = (
+                'the server\'s url without its path, such as "https://mcp.example.com"'
+                if prm is None
+                else 'the first of the "authorization_servers" that the server lists at '
+                "/.well-known/oauth-protected-resource"
+            )
         reach = self._reach(server, configured)
         try:
             meta, issuer = await self._as_metadata(server, configured or auth_server, reach)
@@ -718,14 +732,16 @@ class UserOAuth:
                 "the authorization server that this server names is on a private address, so "
                 "auth.issuer is needed",
                 issuer,
+                described,
             ) from None
         if not configured and server.auth.client_secret:  # only ``check`` gets here
-            raise _add_issuer("auth.client_secret needs auth.issuer", issuer)
+            raise _add_issuer("auth.client_secret needs auth.issuer", issuer, described)
         if not configured and not meta.authorization_response_iss_parameter_supported:
             raise _add_issuer(
                 "cannot verify the authorization server that this server names: it does not "
                 "support the 'iss' parameter (RFC 9207), so auth.issuer is needed",
                 issuer,
+                described,
             )
         # The MCP spec: without advertised PKCE support, clients must not proceed.
         if "S256" not in (meta.code_challenge_methods_supported or []):
@@ -788,6 +804,12 @@ class UserOAuth:
             if server.auth.issuer:
                 if issuer != server.auth.issuer:
                     if issuer.removesuffix("/") == server.auth.issuer.removesuffix("/"):
+                        if self._redactor.redact(issuer) != issuer:
+                            how = "with a" if issuer.endswith("/") else "without the"
+                            raise OAuthSetupError(
+                                f"auth.issuer has to be {how} slash at its end, as the "
+                                "authorization server spells it"
+                            )
                         raise OAuthSetupError(
                             "auth.issuer has to be as the authorization server spells it, also in "
                             f'the last slash: "issuer": {json.dumps(issuer)}'

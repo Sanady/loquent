@@ -4,6 +4,7 @@ import json
 import logging
 import random
 import sys
+import threading
 import time
 from urllib.parse import quote, quote_plus
 
@@ -64,6 +65,117 @@ def test_the_lines_of_a_secret_are_masked_on_their_own():
     assert m.redact("x hunter2/abc+def== y") == "x *** y"
     assert m.redact(json.dumps(["hunter2/abc+def=="]).replace("/", "\\/")) == '["***"]'
     assert m.redact("a short word") == "a short word"  # under 8 characters: too common
+
+
+# What common encoders make of a secret, which is not always what Python makes of it.
+OTHER_WRITERS = [
+    ("Hunter2!a+b/c", "Hunter2!a%2Bb%2Fc"),  # JavaScript, encodeURIComponent
+    ("abc8Q~Hunter2.x_y", "abc8Q%7EHunter2.x_y"),  # JavaScript, URLSearchParams
+    ("hunter2*a b", "hunter2*a+b"),
+    ("hunter2&x<y", "hunter2\\u0026x\\u003cy"),  # Go, encoding/json
+    ("hunter2+x'y=z", "hunter2\\u002Bx\\u0027y=z"),  # .NET
+    ("hunter2+x'y=z", "hunter2+x\\u0027y\\u003dz"),  # Gson
+    ("hunter2 \U0001f600", "hunter2 \\uD83D\\ude00"),
+    ("C:\\new-secret", "C:\\\\new-secret"),
+]
+
+
+@pytest.mark.parametrize(("secret", "written"), OTHER_WRITERS)
+def test_what_other_languages_write_is_masked(secret, written):
+    assert masker(secret).redact(f'{{"a": "{written}"}}') == '{"a": "***"}'
+
+
+LETTER = {"\n": "n", "\t": "t", "\r": "r", "\b": "b", "\f": "f"}
+
+
+def spellings(c):
+    """Every usual way of writing one character."""
+    code, utf8 = ord(c), c.encode()
+    utf16 = c.encode("utf-16-be").hex()
+    units = [utf16[i : i + 4] for i in range(0, len(utf16), 4)]
+    for case in (str.lower, str.upper):
+        yield "".join("\\u" + case(u) for u in units)
+        yield "".join("%" + case(f"{b:02x}") for b in utf8)
+        yield "".join("\\x" + case(f"{b:02x}") for b in utf8)
+        if code < 256:
+            yield "\\x" + case(f"{code:02x}")
+    yield c
+    if c in LETTER:
+        yield "\\" + LETTER[c]
+    elif c.isascii() and not c.isalnum():
+        yield "\\" + c
+    if c == " ":
+        yield "+"
+
+
+def write(rng, secret, raw=0.5):
+    """``secret`` with a spelling picked at random for each character."""
+    return "".join(c if rng.random() < raw else rng.choice([*spellings(c)]) for c in secret)
+
+
+ALPHABETS = [
+    "abcdefnrtuxABCDEF0123456789",  # the most like escapes
+    "abcXYZ019 !\"#$&'()*+,-./:;<=>?@[]^_`{|}~",
+    "ab4%\\nux0 1",
+    "aé✓ß\U0001f600пarol-9",
+]
+
+
+def random_secret(rng, low=6, high=24):
+    return "".join(rng.choices(rng.choice(ALPHABETS), k=rng.randint(low, high)))
+
+
+# Text that ends in the middle of an escape, or would be one together with the secret.
+BEFORE = ["", " ", '"', "\\", "%", "\\u00", "%4", "C:\\", "\\\\", "100%", "\\x"]
+
+
+@pytest.mark.parametrize("seed", range(20))
+def test_a_secret_is_masked_in_any_mix_of_spellings(seed):
+    rng = random.Random(seed)
+    for _ in range(150):
+        secret = random_secret(rng)
+        written = write(rng, secret, rng.choice([0, 0.5, 0.9, 1]))
+        before = rng.choice(BEFORE)
+        out = masker(secret).redact(f"<{before}{written}>")
+        assert out.startswith("<") and out.endswith(">")
+        # Of the text before it, only backslashes may count as part of the first escape.
+        assert before.rstrip("\\") in out, (secret, before, written, out)
+        assert "***" in out and len(out) <= len(before) + 8, (secret, before, written, out)
+
+
+@pytest.mark.parametrize("seed", range(5))
+def test_what_is_not_a_spelling_is_left_alone(seed):
+    """One character of the secret is another one."""
+    rng = random.Random(seed)
+    for _ in range(300):
+        secret = random_secret(rng)
+        at = rng.randrange(len(secret))
+        text = f"<{write(rng, secret[:at])}J{write(rng, secret[at + 1 :])}>"
+        assert masker(secret).redact(text) == text, secret
+
+
+@pytest.mark.parametrize(
+    ("secret", "text"),
+    [
+        ("hunter2+x", "hunter2 x"),  # a plus stands for a space, not the other way round
+        ("hunter2 x", "hunter2%2Bx"),
+        ("hunter2+x", "hunter2%20x"),
+        ("hunter2\\nxy", "hunter2\nxy"),
+        ("hunter2%41", "hunter2A"),
+        ("hunter2A", "hunter2%2541"),
+    ],
+)
+def test_a_similar_text_is_left_alone(secret, text):
+    assert masker(secret).redact(text) == text
+
+
+def test_lines_are_masked_in_any_mix_of_spellings():
+    rng = random.Random(3)
+    for _ in range(300):
+        lines = [random_secret(rng, 8, 20).strip() + "abcdefgh" for _ in range(4)]
+        line = rng.choice(lines)
+        out = masker("\n".join(lines)).redact(f"<{write(rng, line)}>")
+        assert out == "<***>", (line, out)
 
 
 def test_forms_are_never_shorter_than_the_secret():
@@ -134,19 +246,132 @@ def test_a_stream_never_cuts_one_secret_for_the_start_of_another():
     assert "hunter2" not in stream.feed("ab\nhunter2\ncd\nxy\n") + stream.flush()
 
 
+@pytest.mark.parametrize("seed", range(10))
+def test_a_stream_masks_any_mix_of_spellings_split_anywhere(seed):
+    rng = random.Random(seed)
+    for _ in range(40):
+        lines = [random_secret(rng, 3, 7).strip() or "abc" for _ in range(4)]
+        secret = "Q" + "\n".join(lines) + "Q"
+        whole = f"one\nkey: <{write(rng, secret)}> end\nlast"
+        cuts = sorted(rng.choices(range(len(whole)), k=8))
+        stream = masker(secret).stream()
+        out = "".join(
+            stream.feed(whole[a:b]) for a, b in zip([0, *cuts], [*cuts, None], strict=True)
+        )
+        assert out + stream.flush() == "one\nkey: <***> end\nlast", (secret, whole, cuts)
+
+
+def test_a_stream_without_line_ends_is_not_kept_without_limit():
+    secret = "hunter2+and-more"
+    stream, out, fed = masker(secret).stream(), "", ""
+    for i in range(3000):
+        piece = f"{i}:" + ("hunter2\\u002Band%2Dmore" if i % 7 == 0 else "x" * 90)
+        for part in (piece[:20], piece[20:]):
+            out += stream.feed(part)
+            fed += part
+        assert len(stream._kept) < 100_000
+    assert len(out) > 100_000
+    out += stream.flush()
+    assert out == fed.replace("hunter2\\u002Band%2Dmore", "***")
+
+
+@pytest.mark.parametrize("secret", ["ab\n" * 40 + "end", "{\n x\n}\n{\n x\n}\n{\n y"])
+def test_a_stream_keeps_no_more_of_repeating_text_than_the_secret_is_long(secret):
+    stream, shown = masker(secret).stream(), ""
+    head = secret.rpartition("\n")[0] + "\n"
+    for _ in range(50):
+        for line in head.splitlines(keepends=True):
+            shown += stream.feed(line)
+            assert len(stream._kept) <= 3 * len(secret)
+    shown += stream.feed(secret + "\n") + stream.flush()
+    assert shown.count("***") == 1 and shown.endswith("***\n")
+
+
+def test_a_stream_goes_on_when_each_secret_runs_into_the_next():
+    stream, shown = masker("ab\nhunter2\nab").stream(), ""
+    for _ in range(200):
+        shown += stream.feed("ab\n") + stream.feed("hunter2\n")
+        assert len(stream._kept) < 100
+    shown += stream.feed("ab") + stream.flush()
+    assert "hunter2" not in shown and "ab" not in shown
+
+
+def test_a_stream_masks_a_secret_that_begins_with_a_blank_line():
+    stream = masker("  \n\nhunt\ner2").stream()
+    lines = ["a  \n", "\n", "hunt\n", "er2 b\n"]
+    assert "".join(map(stream.feed, lines)) == "a  \n\n*** b\n"
+
+
+def test_what_a_stream_holds_can_be_seen_masked():
+    stream = masker("ab\nhunter2", "single-secret").stream()
+    assert stream.held() == ""
+    assert stream.feed("x single%2Dsecret ab\n") == ""
+    assert stream.held() == "x *** ***"
+    assert stream.feed("other\nno end") == "x *** ab\nother\n"
+    assert stream.held() == ""  # nobody can say yet what this line becomes
+
+
+def test_a_stream_is_masked_quickly_with_a_long_secret():
+    secret = "\n".join(f"line number {i} of it" for i in range(3000))
+    stream = masker(secret).stream()
+    stream.feed("warm\n")
+    started = time.perf_counter()
+    for i in range(200):
+        stream.feed(f"an ordinary line {i}\n")
+    ordinary = time.perf_counter() - started
+    out = "".join(stream.feed(line) for line in (secret + "\n").splitlines(keepends=True))
+    assert out == "***\n"
+    slow = 1 if sys.gettrace() is None else 10
+    assert ordinary < slow and time.perf_counter() - started < 5 * slow
+
+
+def test_a_blob_cut_inside_an_escaped_secret_shows_none_of_it():
+    import base64
+
+    from mcp.types import BlobResourceContents, CallToolResult, EmbeddedResource
+
+    secret = "hunter2✓&<>" * 3
+    written = "".join(f"\\\\u{ord(c):04x}" for c in secret)
+    for pad in range(0, len(written), 5):
+        data = ("-" * pad + written * 300).encode()
+        blob = BlobResourceContents(
+            uri="file:///t.txt", mime_type="text/plain", blob=base64.b64encode(data).decode()
+        )
+        result = CallToolResult(content=[EmbeddedResource(type="resource", resource=blob)])
+        out = to_outcome(result, max_bytes=2048, redactor=masker(secret))
+        assert set(out.text.split("\n[truncated")[0]) <= {"-", "*"}
+
+
 def test_a_child_s_stderr_is_masked_across_lines(caplog):
-    from loquent.mcp.manager import _stderr_to_log, stderr_thread_name
+    from loquent.mcp.manager import StderrThread, _stderr_to_log
 
     caplog.set_level(logging.DEBUG, logger="loquent.mcp")
     with _stderr_to_log("s", masker("ab\nhunter2\n\nxyz", NASTY)) as err:
         err.write(f"key: ab\nhunter2\n\nxyz end\n\n{NASTY!r}\nbye")
-    import threading
-
     for t in threading.enumerate():
-        if t.name == stderr_thread_name("s"):
+        if isinstance(t, StderrThread) and t.server == "s":
             t.join(5)
     lines = [r.getMessage().partition("stderr: ")[2] for r in caplog.records]
     assert lines == ["key: *** end", "'***'", "bye"]
+
+
+def test_a_child_s_endless_line_is_logged_in_parts(caplog):
+    from loquent.mcp.manager import StderrThread, _stderr_to_log
+
+    caplog.set_level(logging.DEBUG, logger="loquent.mcp")
+    with _stderr_to_log("endless", masker("hunter2-✓-secret")) as err:
+        text = "x" * 65_530 + "hunter2-✓-secret"  # goes over the end of what is read at once
+        err.write(text * 5)
+        err.flush()
+        until = time.monotonic() + 10
+        while not caplog.records and time.monotonic() < until:
+            time.sleep(0.01)
+        assert caplog.records  # before the line, or the child, comes to an end
+    for t in threading.enumerate():
+        if isinstance(t, StderrThread) and t.server == "endless":
+            t.join(5)
+    lines = [r.getMessage().partition("stderr: ")[2] for r in caplog.records]
+    assert "".join(lines) == ("x" * 65_530 + "***") * 5
 
 
 # --- speed ---------------------------------------------------------------------------------
@@ -166,3 +391,21 @@ def test_large_results_are_masked_quickly():
     started = time.perf_counter()
     m.redact(text)
     assert time.perf_counter() - started < (3 if sys.gettrace() is None else 30)
+
+
+M = 1_000_000
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["%41" * (M // 3), "\\" * M, "\\u0041" * (M // 6), "+" * M, "a" * M, "\\" * 3 + "a%2" * (M // 3),
+     "п" * M, "\\u043f" * (M // 6), "hunter2\\" * (M // 8), "\r\n" * (M // 2)],
+    ids=lambda t: repr(t[:10]),
+)  # fmt: skip
+def test_no_text_makes_masking_slow(text):
+    m = masker(NASTY, ACCENT, PEM, SPACED, "\\" * 60 + "x", "a" * 60 + "b", " +" * 30 + "b",
+               "пароль-п", "п" * 40 + "x", "\\%" * 30, "aaaa1", "beef")  # fmt: skip
+    m.redact("%41")
+    started = time.perf_counter()
+    m.redact(text)
+    assert time.perf_counter() - started < (5 if sys.gettrace() is None else 60)

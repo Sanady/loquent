@@ -25,6 +25,7 @@ install.
 from __future__ import annotations
 
 import asyncio
+import codecs
 import contextlib
 import contextvars
 import fnmatch
@@ -309,28 +310,35 @@ def _guard_stdio_env() -> None:
     sdk_stdio.get_default_environment = guarded  # type: ignore[assignment]
 
 
-def stderr_thread_name(server: str) -> str:
-    return f"mcp-stderr-{server}"
+_STDERR_CHUNK = 65_536  # a longer line is read in parts
+
+
+class StderrThread(threading.Thread):
+    """Logs a child's stderr line by line at debug level, masked."""
+
+    def __init__(self, server: str, fd: int, redactor: Redactor) -> None:
+        super().__init__(name=f"mcp-stderr-{server}", daemon=True)
+        self.server = server
+        self.stream = redactor.stream()  # a secret can have several lines
+        self._fd = fd
+
+    def run(self) -> None:
+        decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+        with os.fdopen(self._fd, "rb") as f:
+            while line := f.readline(_STDERR_CHUNK):
+                self._log(self.stream.feed(decode(line)))
+        self._log(self.stream.feed(decode(b"", final=True)) + self.stream.flush())
+
+    def _log(self, masked: str) -> None:
+        for text in filter(None, map(str.rstrip, masked.split("\n"))):
+            log.debug("mcp server %r stderr: %s", self.server, text,
+                      extra={"mcp_stderr_of": self.server})  # fmt: skip
 
 
 def _stderr_to_log(server: str, redactor: Redactor) -> TextIO:
-    """A pipe for a child's stderr; a daemon thread logs its lines at debug level."""
+    """A pipe for a child's stderr; a daemon thread logs what comes through it."""
     read_fd, write_fd = os.pipe()
-
-    def pump() -> None:
-        stream = redactor.stream()  # a secret can have several lines
-
-        def show(masked: str) -> None:
-            for text in filter(None, map(str.rstrip, masked.split("\n"))):
-                log.debug("mcp server %r stderr: %s", server, text,
-                          extra={"mcp_stderr_of": server})  # fmt: skip
-
-        with os.fdopen(read_fd, "rb") as f:
-            for line in f:
-                show(stream.feed(line.decode("utf-8", errors="replace")))
-        show(stream.flush())
-
-    threading.Thread(target=pump, name=stderr_thread_name(server), daemon=True).start()
+    StderrThread(server, read_fd, redactor).start()
     return os.fdopen(write_fd, "w")
 
 

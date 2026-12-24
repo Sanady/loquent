@@ -10,8 +10,8 @@
   server's configuration never alters another's results. A tool's own result gets no shape
   matching either: ordinary text such as "Basic usage" stays as it is.
 
-A secret is found as it is and as text written by programs holds it: escaped for JSON (also twice),
-by ``repr`` or for a URL. Of a secret with several lines, each longer line is one too. Text that
+A secret is found however each of its characters is written, raw or escaped: see
+``loquent.mcp.spelling``. Of a secret with several lines, each longer line is one too. Text that
 arrives in pieces goes through ``Redactor.stream``.
 
 The SDK and its HTTP client log on their own (an OAuth error body, an exception repr), so
@@ -24,17 +24,17 @@ these loggers.
 
 from __future__ import annotations
 
-import json
 import logging
 import re
+import threading
 import weakref
 from collections import OrderedDict
 from collections.abc import Iterable
-from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
-from urllib.parse import quote, quote_plus, unquote, unquote_plus, urlsplit
+from urllib.parse import quote, unquote, unquote_plus, urlsplit
 
 from loquent.mcp.config import CALLBACK_PATH
+from loquent.mcp.spelling import Beginning, Bits, Value, Values
 
 if TYPE_CHECKING:
     from loquent.mcp.config import MCPServer
@@ -46,6 +46,8 @@ MIN_SECRET_LEN = 4
 MIN_LINE_LEN = 8
 # Per-user OAuth values come and go, so only the most recently used ones are remembered.
 MAX_ROTATING = 1024
+# A longer line is shown before it is complete.
+MAX_STREAM_LINE = 65_536
 
 _AUTH_SCHEME = re.compile(r"(?i)\b(bearer|basic)(\s+)[A-Za-z0-9._~+/=-]+")
 _TOKEN_PAIR = re.compile(
@@ -62,64 +64,19 @@ _URL_SAFE = tuple(
     for escaped in ('"#<>?`{}/;=@[\\]^|', '"#<>?`{}', '"#<>', '"<>`')
 )
 
-_HEX = re.compile(r"\\u[0-9a-f]{4}|%[0-9A-F]{2}")
-
 _live: weakref.WeakSet[Redactor] = weakref.WeakSet()
 
 
-def _swap_hex(text: str) -> str:
-    """``\\u00e4`` as ``\\u00E4``, and ``%C3`` as ``%c3``."""
-    return _HEX.sub(
-        lambda m: m[0][:2] + m[0][2:].upper() if m[0][0] == "\\" else m[0].lower(), text
-    )
-
-
-def _escaped(value: str) -> set[str]:
-    """``value`` as it is inside a JSON string, and inside the ``repr`` of a str or bytes."""
-    out = {json.dumps(value)[1:-1], json.dumps(value, ensure_ascii=False)[1:-1]}
-    # A repr escapes a quote only if it has to, which depends on the text around the value.
-    raw = value.encode("utf-8", "surrogatepass")
-    for body in (
-        "".join(c if c in "'\"" else repr(c)[1:-1] for c in value),
-        "".join(c if c in "'\"" else ascii(c)[1:-1] for c in value),
-        "".join(chr(b) if b in b"'\"" else repr(bytes([b]))[2:-1] for b in raw),
-    ):
-        out |= {body, body.replace("'", "\\'"), body.replace('"', '\\"')}
-    return out
-
-
-def _forms(secret: str) -> set[str]:
-    """Every way of writing ``secret`` that is masked. All but its lines are at least as long."""
+def _values(secret: str) -> tuple[Value, ...]:
+    """What to look for: ``secret``, and each of its lines that is long enough."""
+    if "\n" not in secret and "\r" not in secret:
+        return (Value(secret),)
     unix = secret.replace("\r\n", "\n")
-    whole = {secret, unix, unix.replace("\n", "\r\n"), secret.strip("\r\n")}
+    # A stream doesn't wait after a blank line, so without the ones before it too.
+    out = {unix, unix.strip("\r\n"), unix.strip()}
     if "\n" in unix.strip("\n"):
-        lines = (line.strip() for line in unix.split("\n"))
-        whole |= {line for line in lines if len(line) >= MIN_LINE_LEN}
-    if not secret.isascii():
-        # UTF-8 bytes of an HTTP header, which many servers read as Latin-1.
-        whole |= {v.encode("utf-8", "surrogatepass").decode("latin-1") for v in whole}
-    out = set(whole)
-    for value in whole:
-        once = _escaped(value)
-        for form in {f for v in once for f in _escaped(v)} | once:
-            out |= {form, _swap_hex(form), form.replace("/", "\\/")}
-        for safe in ("", "/", *_URL_SAFE):
-            url = quote(value, safe=safe, errors="surrogatepass")
-            out |= {url, _swap_hex(url)}
-        url = quote_plus(value, errors="surrogatepass")
-        out |= {url, _swap_hex(url)}
-    return {form for form in out if len(form) >= MIN_SECRET_LEN}
-
-
-@dataclass(frozen=True)
-class _Known:
-    """What a ``Redactor`` looks for, made anew when its secrets change."""
-
-    version: int
-    # Longest first. The second is a character that has to be in the text for the form to be, or
-    # "": most text has no backslash or percent sign, so most forms need no search.
-    forms: tuple[tuple[str, str], ...]
-    multiline: tuple[str, ...]
+        out |= {line.strip() for line in unix.split("\n") if len(line.strip()) >= MIN_LINE_LEN}
+    return tuple(Value(v) for v in out if len(v) >= MIN_SECRET_LEN or v == unix)
 
 
 class Redactor:
@@ -137,11 +94,11 @@ class Redactor:
         """
         self._keep = keep
         self._shapes = shapes
-        # Secret -> its forms. ``_version`` goes up after each change: other threads mask too.
-        self._secrets: dict[str, set[str]] = {}
-        self._rotating: OrderedDict[str, set[str]] = OrderedDict()
+        # Secret -> what to look for. ``_version`` goes up after each change: other threads mask too.
+        self._secrets: dict[str, tuple[Value, ...]] = {}
+        self._rotating: OrderedDict[str, tuple[Value, ...]] = OrderedDict()
         self._version = 0
-        self._known = _Known(0, (), ())
+        self._known = 0, Values(())
         for s in secrets:
             self.add(s)
         if logs:
@@ -161,7 +118,7 @@ class Redactor:
 
     def add(self, value: str | None) -> None:
         if value and len(value) >= MIN_SECRET_LEN and value not in self._secrets:
-            self._secrets[value] = _forms(value)
+            self._secrets[value] = _values(value)
             self._version += 1
 
     def add_rotating(self, value: str | None) -> None:
@@ -170,7 +127,7 @@ class Redactor:
             if value in self._rotating:
                 self._rotating.move_to_end(value)
                 return
-            self._rotating[value] = _forms(value)
+            self._rotating[value] = _values(value)
             while len(self._rotating) > (self._keep or MAX_ROTATING):
                 self._rotating.popitem(last=False)
             self._version += 1
@@ -182,31 +139,20 @@ class Redactor:
     @property
     def longest(self) -> int:
         """Length of the longest text to mask: how much of one a cut can leave behind."""
-        forms = self._look_for().forms
-        return len(forms[0][0]) if forms else 0
+        return self._look_for().longest
 
-    def _look_for(self) -> _Known:
-        known, version = self._known, self._version  # the version first: see __init__
-        if known.version != version:
-            found: dict[str, str] = {}
-            for secret, forms in [*self._secrets.items(), *self._rotating.items()]:
-                for form in forms:
-                    new = "\\%"
-                    marker = next((c for c in new if c in form and c not in secret), "")
-                    found[form] = marker if found.get(form, marker) == marker else ""
-            known = _Known(
-                version,
-                tuple(sorted(found.items(), key=lambda f: len(f[0]), reverse=True)),
-                tuple(f for f in found if "\n" in f),
-            )
-            self._known = known
+    def _look_for(self) -> Values:
+        (made, known), version = self._known, self._version  # the version first: see __init__
+        if made != version:
+            secrets = [*self._secrets.values(), *self._rotating.values()]
+            known = Values(value for values in secrets for value in values)
+            self._known = version, known
         return known
 
     def redact(self, text: str) -> str:
-        absent = {c for c in "\\%" if c not in text}
-        for form, marker in self._look_for().forms:
-            if marker not in absent and form in text:
-                text = text.replace(form, MASK)
+        return self._mask_shapes(_masked(text, self._look_for().spans(text)))
+
+    def _mask_shapes(self, text: str) -> str:
         if not self._shapes:
             return text
         text = _AUTH_SCHEME.sub(lambda m: f"{m.group(1)}{m.group(2)}{MASK}", text)
@@ -232,50 +178,101 @@ class Redactor:
         return value
 
 
+def _masked(text: str, spans: list[tuple[int, int]], start: int = 0, end: int | None = None) -> str:
+    """``text[start:end]`` with ``spans`` masked, also those that are partly in it."""
+    end = len(text) if end is None else end
+    out = []
+    for a, b in spans:
+        if b > start and a < end:
+            out += [text[start:a], MASK]
+            start = b
+    return "".join([*out, text[start:end]])
+
+
 class RedactedStream:
     """Masks text that arrives in pieces, whole lines at a time.
 
     Lines that may be the beginning of a secret with several lines are kept back until it is
-    clear whether they are.
+    clear whether they are. That is never more than the secret can be long, and a line that
+    doesn't come to an end is shown in parts.
     """
 
     def __init__(self, redactor: Redactor) -> None:
         self._redactor = redactor
+        self._lock = threading.Lock()  # ``held`` is for other threads
         self._kept = ""
+        self._shown = 0  # up to here ``_kept`` is out already, as a mask
+        self._lines = 0  # up to here ``_kept`` is whole lines that ``_open`` knows of
+        self._values: Values | None = None
+        self._open: list[Beginning] = []
 
     def feed(self, text: str) -> str:
-        """Take in ``text``; return what can be shown now, masked. It ends with a line's end."""
-        self._kept += text
-        if "\n" not in text:
-            return ""
-        end = self._safe_end(self._kept[: self._kept.rfind("\n") + 1])
-        out, self._kept = self._kept[:end], self._kept[end:]
-        return self._redactor.redact(out)
+        """Take in ``text``; return what can be shown now, masked."""
+        with self._lock:
+            self._kept += text
+            known = self._redactor._look_for()
+            out = ""
+            if "\n" in text:
+                out = self._show(known, self._whole_lines(known))
+            if len(self._kept) - self._lines > MAX_STREAM_LINE + known.longest:
+                # What is given up here is too long to be the beginning of a secret.
+                out += self._show(known, len(self._kept) - known.longest, force=True)
+            return out
 
     def flush(self) -> str:
         """The rest, once there is no more text."""
-        out, self._kept = self._kept, ""
-        return self._redactor.redact(out)
+        with self._lock:
+            out = self._show(self._redactor._look_for(), len(self._kept), force=True)
+            self._kept, self._shown, self._lines, self._values = "", 0, 0, None
+            return out
 
-    def _safe_end(self, text: str) -> int:
-        """Where ``text``, which ends with a line's end, can be cut without cutting a secret."""
-        secrets = self._redactor._look_for().multiline
-        end = len(text)
-        for secret in secrets:
-            at = secret.find("\n") + 1
-            while 0 < at < len(secret):
-                if secret[:at].strip() and text.endswith(secret[:at]):
-                    end = min(end, len(text) - at)
-                at = secret.find("\n", at) + 1
-        while end < len(text):
-            before, end = end, text.rfind("\n", 0, end) + 1
-            for secret in secrets:  # complete ones that this would cut
-                at = text.find(secret, max(0, end - len(secret) + 1), end + len(secret) - 1)
-                if 0 <= at < end:
-                    end = at
-            if end == before:
-                break
-        return end
+    def held(self) -> str:
+        """The whole lines kept back now, masked, with what may be the beginning of a secret."""
+        with self._lock:
+            text = self._kept[: self._lines]
+            spans = self._redactor._look_for().spans(text)
+            start = self._begins()
+            if start is not None:
+                start = min([start, *(a for a, b in spans if a < start < b)])
+                spans = [s for s in spans if s[1] <= start] + [(start, len(text))]
+            return self._redactor._mask_shapes(_masked(text, spans, self._shown))
+
+    def _begins(self) -> int | None:
+        """Where the earliest part starts that may be the beginning of a secret."""
+        return min((s for b in self._open if (s := b.start()) is not None), default=None)
+
+    def _whole_lines(self, known: Values) -> int:
+        """Go through the new lines; return up to where they can be shown."""
+        if known is not self._values:  # secrets came or went: look at all that is kept anew
+            self._values, self._lines = known, 0
+            self._open = [Beginning(v) for v in known.multiline]
+        end = self._kept.rfind("\n") + 1
+        if self._open:
+            bits = Bits(self._kept[self._lines : end])
+            for beginning in self._open:
+                beginning.feed(bits, self._lines)
+        self._lines = end
+        start = self._begins()
+        return end if start is None else self._kept.rfind("\n", 0, start) + 1
+
+    def _show(self, known: Values, end: int, *, force: bool = False) -> str:
+        """``_kept`` up to ``end``, masked."""
+        if end <= self._shown:
+            return ""
+        spans = known.spans(self._kept)
+        if not force:
+            # Rather keep a whole line that a secret goes through, unless this goes on and on.
+            for a, b in reversed(spans):
+                if a < end < b and len(self._kept) - a <= 3 * known.longest_raw:
+                    end = self._kept.rfind("\n", 0, a) + 1
+            if end <= self._shown:
+                return ""
+        out = self._redactor._mask_shapes(_masked(self._kept, spans, self._shown, end))
+        self._shown = max([end, *(b for a, b in spans if a < end)]) - end
+        self._kept, self._lines = self._kept[end:], max(0, self._lines - end)
+        for beginning in self._open:
+            beginning.move(end)
+        return out
 
 
 def _url_forms(value: str) -> set[str]:

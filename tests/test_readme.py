@@ -290,6 +290,27 @@ async def test_the_python_setup_example_runs(monkeypatch):
     assert allowed == [True] * 50 + [False]
 
 
+def test_what_the_guide_says_about_masking():
+    import base64
+
+    from loquent.mcp.redact import MIN_LINE_LEN, MIN_SECRET_LEN, Redactor
+
+    guide = _mcp_guide()
+    text = " ".join(guide[guide.index("### What is masked") :].split("\n### ")[0].split())
+    assert f"each line of {MIN_LINE_LEN} characters or more is also masked by itself" in text
+    assert f"values shorter than {MIN_SECRET_LEN} characters" in text
+    config = "apiVersion: v1\nkind: X\ntoken: a&b-hunter2"
+    masker = Redactor([config], logs=False)
+    assert "every `apiVersion: v1` becomes `***`" in text
+    assert masker.redact("apiVersion: v1") == "***"
+    for shown in ("kind: X", base64.b64encode(config.encode()).decode(), "a&amp;b-hunter2"):
+        assert masker.redact(shown) == shown
+    assert "only when the next line arrives" in text and "or when the server exits" in text
+    stream = masker.stream()
+    assert stream.feed("apiVersion: v1\n") == "" and stream.feed("other\n") == "***\nother\n"
+    assert stream.feed("apiVersion: v1\n") == "" and stream.flush() == "***\n"
+
+
 def test_the_mcp_guide_names_real_things():
     guide = _mcp_guide()
     keys = set(re.findall(r"^\| `(\w+)` \|", guide, re.MULTILINE))

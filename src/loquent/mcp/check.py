@@ -28,10 +28,10 @@ from loquent.mcp.manager import (
     Identity,
     MCPManager,
     MCPTool,
+    StderrThread,
     can_be_called,
-    stderr_thread_name,
 )
-from loquent.mcp.oauth import OAuthError
+from loquent.mcp.oauth import CONNECT_TIMEOUT_S, OAuthError
 from loquent.mcp.redact import redact_all
 from loquent.mcp.results import ServerFailed
 from loquent.mcp.secrets import MCPSecrets, SecretBox
@@ -85,9 +85,15 @@ class _Report:
     stderr: list[str] = field(default_factory=list)
 
 
-async def _check(manager: MCPManager, server: MCPServer, logs: _Logs) -> _Report:
-    # Connecting and listing each keep to timeout_s. This is only for what might not.
+def time_limit(server: MCPServer) -> float:
+    """Connecting and listing each keep to timeout_s, and looking up a sign-in service to
+    ``CONNECT_TIMEOUT_S``, as in the app. This is only for what might not."""
     limit = 2 * server.timeout_s + 10
+    return max(limit, CONNECT_TIMEOUT_S + 5) if server.per_user else limit
+
+
+async def _check(manager: MCPManager, server: MCPServer, logs: _Logs) -> _Report:
+    limit = time_limit(server)
     try:
         async with asyncio.timeout(limit):
             if server.per_user:
@@ -105,23 +111,30 @@ async def _check(manager: MCPManager, server: MCPServer, logs: _Logs) -> _Report
         traceback.print_exc()
         why = f"unexpected {type(exc).__name__}"
     if lacks_issuer(server):
-        if '"issuer": ' not in why:
+        if "auth.issuer" not in why:
             why = f"auth.client_secret needs auth.issuer, which could not be looked up: {why}"
         return _Report(server, f"FAILED: {why}", code=2)
     report = _Report(server, f"FAILED: {why}", code=1)
     if server.transport == "stdio":
-        await asyncio.to_thread(_drain, server.name)
+        held = await asyncio.to_thread(_drain, server.name)
         # Masked line by line already; once more, for a secret that spans several.
-        text = _safe("\n".join(logs.stderr[server.name]), lines=True)
+        text = _safe("\n".join([*logs.stderr[server.name], *held]), lines=True)
         report.stderr = text.splitlines()[-STDERR_LINES:]
     return report
 
 
-def _drain(server: str) -> None:
-    """Wait for the threads that read a stopped server's stderr to come to its end."""
+def _drain(server: str) -> list[str]:
+    """Wait for the threads that read a stopped server's stderr to come to its end.
+
+    A process that the server started can keep it open. Then return what they hold back.
+    """
+    held = []
     for thread in threading.enumerate():
-        if thread.name == stderr_thread_name(server):
+        if isinstance(thread, StderrThread) and thread.server == server:
             thread.join(_STDERR_WAIT_S)
+            if thread.is_alive():
+                held += filter(None, map(str.rstrip, thread.stream.held().split("\n")))
+    return held
 
 
 def _show(report: _Report, width: int, *, widgets: bool) -> None:
