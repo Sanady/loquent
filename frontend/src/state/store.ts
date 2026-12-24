@@ -119,6 +119,11 @@ export interface AppState {
   epoch: number;
 
   init(): Promise<void>;
+  /**
+   * Find out whether somebody else has signed in since, in another tab: then nothing of the last
+   * user is left. For the same user, or when nobody can say, nothing changes.
+   */
+  checkUser(): Promise<void>;
   login(username: string, password: string): Promise<void>;
   logout(): Promise<void>;
   refreshThreads(): Promise<void>;
@@ -306,6 +311,8 @@ export function createAppStore(
   let session = 0;
   // The last user this page knew, also after the session has ended: they find everything again.
   let owner: string | null = null;
+  // The newest question who is signed in: an older answer is ignored.
+  let whoAsked = 0;
   // The disconnect that is waited for.
   let ending: object | null = null;
   // What the composer holds.
@@ -886,6 +893,20 @@ export function createAppStore(
           // this page can tell (password mode shows the login screen).
           if ((e instanceof ApiError && e.status === 401) || (get().config && get().user === undefined)) set({ user: null });
         }
+      },
+
+      async checkUser() {
+        if (!get().user || get().config?.auth === "none") return;
+        const mine = session;
+        const asked = ++whoAsked;
+        let user: User;
+        try {
+          user = (await api.me()).user;
+        } catch {
+          return; // offline, or the session is gone: the next thing the user does says so
+        }
+        if (mine !== session || asked !== whoAsked || idOf(user) === owner) return;
+        await settleIn(arrive(user));
       },
 
       async login(username, password) {

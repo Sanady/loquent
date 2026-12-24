@@ -15,6 +15,7 @@ import { Slot } from "./plugins/Slot";
 import { appStore, isFor, noticeOf, type AppStore } from "./state/store";
 import { StoreProvider, useApp, useAppStore } from "./storeContext";
 import { applyPrefs, isSafeMode, onPrefsUserMismatch, prefsOwner, prefsThemeId, setPrefsUser, usePrefs, type Prefs, type PrefsApi } from "./state/appearance";
+import { watchReturn } from "./state/watchReturn";
 import { allowedThemes, previewTheme, useSystemDark } from "./theme";
 import { ThemeContext, type ThemeState } from "./themeContext";
 
@@ -303,6 +304,9 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     onPrefsUserMismatch(() => store.getState().init());
     return () => onPrefsUserMismatch(null);
   }, [store]);
+
+  // Safe mode asks for no prefs, so nothing would tell it that: it asks who is signed in.
+  useEffect(() => (safe ? watchReturn(() => void store.getState().checkUser()) : undefined), [safe, store]);
 
   // A layout effect, declared before the one that applies prefs: whoever's prefs were in
   // memory are dropped in the commit that learns the user, never in an effect after paint.

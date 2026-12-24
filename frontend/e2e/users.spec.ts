@@ -56,27 +56,61 @@ for (const next of ["bob", "alice"])
     }
   });
 
-test("another tab signs in as somebody else, while a reply is streaming here", async ({ page, context }) => {
-  await page.goto("/");
-  await signIn(page, "alice");
-  await say(page, "slow otters");
-  await expect(log(page).getByText(/part3/)).toBeVisible();
-  await attach(page);
-  await box(page).fill("unsent otters");
+for (const [mode, path] of [["", "/"], [" in safe mode", "/?safe=1"]])
+  test(`another tab signs in as somebody else, while a reply is streaming here${mode}`, async ({ page, context }) => {
+    await page.goto(path);
+    await signIn(page, "alice");
+    await say(page, "slow otters");
+    await expect(log(page).getByText(/part3/)).toBeVisible();
+    await attach(page);
+    await box(page).fill("unsent otters");
 
-  const other = await context.newPage();
-  await other.goto("/");
-  await other.getByRole("button", { name: "Sign out" }).click();
-  await signIn(other, "bob");
-  await say(other, "hi there");
-  await expect(log(other).getByText("Noted: hi there")).toBeVisible();
+    const hi = `hi there${mode}`;
+    const other = await context.newPage();
+    await other.goto("/");
+    await other.getByRole("button", { name: "Sign out" }).click();
+    await signIn(other, "bob");
+    await say(other, hi);
+    await expect(log(other).getByText(`Noted: ${hi}`)).toBeVisible();
 
-  await expect(log(page).getByText(/part20/)).toBeVisible(); // still running, still Alice's page
-  await page.bringToFront();
-  await page.evaluate(() => window.dispatchEvent(new Event("focus")));
-  await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: "hi there", exact: true })).toBeVisible();
-  await nothingOfAlices(page);
-  await page.waitForTimeout(500); // and nothing more of the reply arrives
-  await nothingOfAlices(page);
-  await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0);
-});
+    await expect(log(page).getByText(/part20/)).toBeVisible(); // still running, still Alice's page
+    await page.bringToFront();
+    await page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    await expect(page.getByRole("navigation", { name: "Chats" }).getByRole("button", { name: hi, exact: true })).toBeVisible();
+    await nothingOfAlices(page);
+    await page.waitForTimeout(500); // and nothing more of the reply arrives
+    await nothingOfAlices(page);
+    await expect(page.getByRole("button", { name: "Stop response" })).toHaveCount(0);
+  });
+
+for (const [mode, path, asks] of [["", "/", "/api/prefs"], [" in safe mode", "/?safe=1", "/api/auth/me"]])
+  test(`the same user, or a session that is gone, leaves the page as it is${mode}`, async ({ page, context }) => {
+    await page.goto(path);
+    await signIn(page, "alice");
+    await say(page, "slow otters");
+    await expect(log(page).getByText(/part3/)).toBeVisible();
+    await attach(page);
+    await box(page).fill("unsent otters");
+    const checked = () => page.waitForResponse((r) => r.url().endsWith(asks));
+    const focus = () => page.evaluate(() => window.dispatchEvent(new Event("focus")));
+    const same = async () => {
+      await expect(page.getByRole("button", { name: "Stop response" })).toBeVisible();
+      await expect(log(page).getByText("slow otters")).toBeVisible();
+      await expect(box(page)).toHaveValue("unsent otters");
+      await expect(page.getByRole("list", { name: "Files to send" })).toContainText("alice.txt");
+      await expect(page).toHaveURL(/#t=/);
+    };
+
+    let check = checked();
+    await focus();
+    expect((await check).status()).toBe(200);
+    await same();
+    await expect(log(page).getByText(/part30/)).toBeVisible(); // the reply goes on
+
+    await context.clearCookies();
+    await page.evaluate(() => window.dispatchEvent(new Event("blur")));
+    check = checked();
+    await focus();
+    expect((await check).status()).toBe(401);
+    await same();
+  });
