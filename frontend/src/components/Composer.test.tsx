@@ -366,7 +366,7 @@ describe("a draft and leaving to sign in", () => {
     cleanup();
     const store = createAppStore(a.api);
     await store.getState().init();
-    store.getState().noteDraft("", 0); // rendered before the draft came, committed after
+    store.getState().noteDraft("", []); // rendered before the draft came, committed after
     expect(renderComposer(store).value).toBe("mine");
     expect((await load("#t=t1")).box.value).toBe("mine");
   });
@@ -439,10 +439,13 @@ describe("a draft and leaving to sign in", () => {
     const a = await load("#t=t1");
     type(a.box, "ann's secret");
     await leave(a.store);
-    const { api, box, store } = await load("#t=t1");
+    const { api, store } = await load("#t=t1");
     api.me.mockImplementation(async () => ({ user: { id: "bob" }, csrf: "" }));
+    const { epoch } = store.getState();
     await act(() => store.getState().init());
-    expect(box.value).toBe("");
+    expect(store.getState().epoch).not.toBe(epoch); // the app makes the composer anew then
+    cleanup();
+    expect(renderComposer(store).value).toBe("");
     expect(JSON.stringify({ ...sessionStorage })).not.toContain("secret");
   });
 

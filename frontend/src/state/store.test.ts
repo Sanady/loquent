@@ -912,3 +912,85 @@ describe("the open thread lives in location.hash (item 3)", () => {
     expect(s.getState().currentThreadId).toBe("t1");
   });
 });
+
+describe("late replies to what the last user started", () => {
+  const who = (id: string) => ({ user: { id }, csrf: "" });
+  const held = () => {
+    let settle!: { resolve: (v?: unknown) => void; reject: (e: unknown) => void };
+    const fn = vi.fn(() => new Promise((resolve, reject) => (settle = { resolve, reject })));
+    return { fn, get settle() { return settle; } };
+  };
+  const detail = (id: string, status: RunStatus | null = null) => ({ thread: { id, title: "x", updated_at: "" }, events: [], last_run: status && { id: "r1", status, last_seq: 0 } });
+  const gone = new ApiError(401, "unauthorized");
+  const lost = new ApiError(404, "not_found");
+  type S = ReturnType<typeof createAppStore>;
+  const cases: [string, keyof Api, (s: S) => unknown, unknown][] = [
+    ["the chat list", "threads", (s) => s.getState().refreshThreads(), [{ id: "t1", title: "otters", updated_at: "" }]],
+    ["the chat list, refused", "threads", (s) => s.getState().refreshThreads(), gone],
+    ["a rename", "renameThread", (s) => s.getState().renameThread("t1", "otters"), lost],
+    ["a delete", "deleteThread", (s) => s.getState().deleteThread("t2"), lost],
+    ["a delete, refused", "deleteThread", (s) => s.getState().deleteThread("t2"), gone],
+    ["opening a chat", "thread", (s) => s.getState().openThread("t2"), lost],
+    ["Stop", "cancel", (s) => s.getState().stop(), lost],
+    ["the connections", "mcpConnections", (s) => s.getState().mcpConnections().catch(() => {}), gone],
+    ["connecting", "mcpConnect", (s) => s.getState().connect("gh"), gone],
+    ["disconnecting", "mcpDisconnect", (s) => s.getState().disconnect({ server: "gh", title: "GitHub", status: "connected" }), gone],
+    ["who is signed in", "me", (s) => s.getState().init(), who("alice")],
+    ["who is signed in, refused", "me", (s) => s.getState().init(), gone],
+  ];
+  it.each(cases)("%s: nothing reaches the next user", async (_name, method, start, reply) => {
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)), thread: vi.fn(async (id: string) => detail(id)), mcpConnections: vi.fn(async () => []) });
+    const s = createAppStore(api);
+    await s.getState().init();
+    if (method === "cancel") s.setState((x) => ({ view: { ...x.view, run: "running", runId: "r1" } }));
+    const { [method]: before } = api;
+    const h = held();
+    (api as Record<string, unknown>)[method] = h.fn;
+    void start(s);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(h.fn).toHaveBeenCalled();
+    (api as Record<string, unknown>)[method] = before;
+    await s.getState().login("bob", "x");
+    const bobs = { ...s.getState() };
+    if (reply instanceof Error) h.settle.reject(reply);
+    else h.settle.resolve(reply);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(s.getState()).toEqual(bobs);
+  });
+
+  it("an address that was not opened is not the next user's either", async () => {
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)) });
+    const s = createAppStore(api);
+    await s.getState().init();
+    history.replaceState(null, "", "/#t=t1");
+    await s.getState().login("bob", "x");
+    expect(location.hash).toBe("");
+    expect(api.thread).not.toHaveBeenCalled();
+  });
+
+  it("a delete that waits for a run asks for nothing more", async () => {
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)), thread: vi.fn(async (id: string) => detail(id, "running")) });
+    const s = createAppStore(api);
+    await s.getState().init();
+    void s.getState().deleteThread("t2");
+    await vi.advanceTimersByTimeAsync(1500);
+    await s.getState().login("bob", "x");
+    api.thread.mockClear();
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(api.thread).not.toHaveBeenCalled();
+    expect(api.deleteThread).not.toHaveBeenCalled();
+  });
+
+  it("back from a sign-in: the next user's cards are not answered, and they are told nothing", async () => {
+    history.replaceState(null, "", "/#mcp=connected:gh");
+    const h = held();
+    const api = fakeApi({ me: vi.fn(async () => who("alice")), login: vi.fn(async (id: string) => who(id)), mcpConnections: h.fn });
+    const s = createAppStore(api);
+    await s.getState().init();
+    await s.getState().login("bob", "x");
+    const bobs = { ...s.getState() };
+    h.settle.resolve([{ server: "gh", title: "GitHub", status: "connected" }]);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(s.getState()).toEqual(bobs);
+  });
+});

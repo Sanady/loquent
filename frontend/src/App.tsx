@@ -347,6 +347,15 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
     setDraft(null);
     setCssPaused(false);
   }, []);
+  // The user has gone, maybe with no login screen in between: the panels go in the same commit,
+  // with everything they hold.
+  const epoch = useApp((s) => s.epoch);
+  const [seenEpoch, setSeenEpoch] = useState(epoch);
+  if (seenEpoch !== epoch) {
+    setSeenEpoch(epoch);
+    closePanel();
+    setConnections(false);
+  }
   const resumeCss = useCallback(() => setCssPaused(false), []);
   const openConnections = useCallback(() => {
     rememberFocus(connectionsRef);
@@ -472,6 +481,7 @@ function Shell({ api, registry, importer }: { api: PrefsApi; registry: PluginReg
   } else {
     body = (
       <Chat
+        key={epoch}
         inert={anyPanel}
         appearance={{ ref: appearanceRef, open: !!panel, onOpen: canAppearance ? openPanelTop : null }}
         connections={{ ref: connectionsRef, open: connections, onOpen: canConnections ? openConnections : null }}

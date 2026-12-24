@@ -1,9 +1,11 @@
 import { act, fireEvent, render, screen } from "@testing-library/react";
+import { Profiler, useState, type ComponentType } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "./App";
 import { loadThemeFonts } from "./fonts";
 import { ApiError } from "./api/client";
 import { bootPrefs, forgetPrefs, getPrefs, PREFS_KEY, setPrefs, USER_CSS_ID, watchPrefs } from "./state/appearance";
+import { createLq, createPluginRegistry } from "./plugins/api";
 import { createAppStore } from "./state/store";
 import { botMsg, defaultConfig, fakeApi, owned, readyStore, userMsg, view } from "./test/helpers";
 
@@ -483,5 +485,205 @@ describe("App", () => {
       expect(container.querySelector(".lq-layout")!.classList.contains("nav-open")).toBe(true);
       expect(document.activeElement).toBe(screen.getByRole("button", { name: "Rename First chat" }));
     });
+  });
+});
+
+describe("somebody else signs in on this page", () => {
+  const who = (id: string) => ({ user: { id }, csrf: "" });
+  const detail = (id: string) => ({
+    thread: { id, title: "Otter plans", updated_at: "" },
+    events: [
+      { type: "TEXT_MESSAGE_START", messageId: "m1" },
+      { type: "TEXT_MESSAGE_CONTENT", messageId: "m1", delta: "all about otters" },
+      { type: "TEXT_MESSAGE_END", messageId: "m1" },
+    ],
+    last_run: null,
+  });
+  /** Alice, in her thread t1, with a text and a file that she has not sent. */
+  async function alice(over: Record<string, unknown> = {}, config = {}, registry = createPluginRegistry()) {
+    window.history.replaceState(null, "", "/#t=t1");
+    let current = "alice";
+    const api = fakeApi(defaultConfig({ auth: "password", attachments: true, mcp_connections: true, ...config }), {
+      me: vi.fn(async () => who(current)),
+      login: vi.fn(async (name: string) => who((current = name))),
+      threads: vi.fn(async () => (current === "alice" ? [{ id: "t1", title: "Otter plans", updated_at: "" }] : [{ id: "b1", title: "Bob\u2019s chat", updated_at: "" }])),
+      thread: vi.fn(async (id: string) => detail(id)),
+      upload: vi.fn(async () => ({ id: "f1", name: "alice.txt", size: 1, content_type: "text/plain" })),
+      ...over,
+    });
+    const store = createAppStore(api, { pageQuery: () => ({}) });
+    // What each commit shows, before it is painted.
+    const seen: { user: unknown; html: string; box: string }[] = [];
+    render(
+      <Profiler id="app" onRender={() => seen.push({ user: store.getState().user?.id, html: document.body.innerHTML + location.hash, box: document.querySelector("textarea")?.value ?? "" })}>
+        <App store={store} api={api} plugins={{ registry }} />
+      </Profiler>,
+    );
+    await screen.findByText("all about otters");
+    fireEvent.change(box(), { target: { value: "unsent otters" } });
+    fireEvent.change(document.querySelector("input[type=file]")!, { target: { files: [new File(["x"], "alice.txt", { type: "text/plain" })] } });
+    return {
+      api,
+      store,
+      seen,
+      /** The session is Bob's now, by another tab, and this page finds out. */
+      takeOver: async (name = "bob") => {
+        current = name;
+        await act(() => store.getState().init());
+      },
+      signIn: (name: string) => act(() => store.getState().login(name, "x")),
+    };
+  }
+  const box = () => screen.getByRole("textbox", { name: "Message" }) as HTMLTextAreaElement;
+  const send = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
+    await act(async () => {});
+  };
+  const refused = () => vi.fn(async function* () { throw new ApiError(401, "unauthorized"); });
+  const ALICES = /otter|alice|#t=|first of the reply/i;
+  function onlyBobs({ seen, store }: Awaited<ReturnType<typeof alice>>) {
+    const his = seen.filter((s) => s.user === "bob");
+    expect(his.length).toBeGreaterThan(0);
+    for (const s of his) {
+      expect(s.html).not.toMatch(ALICES);
+      expect(s.box).toBe("");
+    }
+    expect(document.body.innerHTML + location.hash + document.title).not.toMatch(ALICES);
+    expect(screen.getByRole("button", { name: "Bob\u2019s chat" })).toBeTruthy();
+    expect(store.getState()).toMatchObject({ currentThreadId: null, notice: null, answerIssue: null, starting: false, busy: false, view: { items: [], run: "idle" } });
+  }
+  afterEach(() => {
+    sessionStorage.clear();
+    window.history.replaceState(null, "", "/");
+  });
+
+  it("after a send was refused: nothing of the first user's is left", async () => {
+    const m = await alice({ startRun: refused() });
+    await send();
+    expect(screen.getByRole("heading", { name: "Sign in" })).toBeTruthy();
+    await m.signIn("bob");
+    onlyBobs(m);
+  });
+
+  it("after a send was refused: the same user finds thread, text and files again", async () => {
+    const m = await alice({ startRun: refused() });
+    await send();
+    await m.signIn("alice");
+    expect(screen.getByText("all about otters")).toBeTruthy();
+    expect(box().value).toBe("unsent otters");
+    expect(screen.getByRole("list", { name: "Files to send" }).textContent).toContain("alice.txt");
+    expect(location.hash).toBe("#t=t1");
+  });
+
+  it("the session ends without a send: the same user finds what they were writing", async () => {
+    const m = await alice();
+    act(() => m.store.setState({ user: null }));
+    await m.signIn("alice");
+    expect(box().value).toBe("unsent otters");
+    expect(screen.getByRole("list", { name: "Files to send" }).textContent).toContain("alice.txt");
+  });
+
+  it("without a login screen, while a reply is streaming: it stops, and nothing is left", async () => {
+    let go!: () => void;
+    let signal!: AbortSignal;
+    const m = await alice({
+      startRun: vi.fn(async function* (_b: unknown, s: AbortSignal) {
+        signal = s;
+        yield { seq: 1, event: { type: "RUN_STARTED", threadId: "t1", runId: "r1" } };
+        yield { seq: 2, event: { type: "TEXT_MESSAGE_START", messageId: "m2" } };
+        yield { seq: 3, event: { type: "TEXT_MESSAGE_CONTENT", messageId: "m2", delta: "first of the reply" } };
+        await new Promise<void>((r) => (go = r));
+        yield { seq: 4, event: { type: "TEXT_MESSAGE_CONTENT", messageId: "m2", delta: ", and more otters" } };
+      }),
+    });
+    await send();
+    await screen.findByText("first of the reply");
+    fireEvent.change(box(), { target: { value: "a follow-up on otters" } });
+    act(() => m.store.setState({ notice: "Otters!" }));
+    await m.takeOver();
+    onlyBobs(m);
+    expect(signal.aborted).toBe(true);
+    await act(async () => go());
+    onlyBobs(m);
+  });
+
+  it("a send that fails late gives its text to nobody else", async () => {
+    let fail!: (e: unknown) => void;
+    const m = await alice({ upload: vi.fn(() => new Promise((_r, reject) => (fail = reject))) });
+    await send();
+    await m.takeOver();
+    await act(async () => fail(new ApiError(413, "payload_too_large")));
+    onlyBobs(m);
+    expect(m.store.getState().heldDraft()).toEqual({ text: "", files: [] });
+  });
+
+  it.each(["Appearance", "Connections"])("the %s panel closes, and its state goes", async (name) => {
+    const m = await alice({ mcpConnections: vi.fn(async () => [{ server: "gh", title: "Alice\u2019s otters", status: "connected" }]) });
+    fireEvent.click(screen.getByRole("button", { name }));
+    if (name === "Appearance") fireEvent.click(await screen.findByRole("radio", { name: "Midnight" }));
+    else await screen.findByText("Alice\u2019s otters");
+    await m.takeOver();
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(document.documentElement.getAttribute("data-lq-theme")).not.toBe("midnight");
+    expect(document.querySelector(".lq-layout")!.hasAttribute("inert")).toBe(false);
+    onlyBobs(m);
+  });
+
+  it("a plugin never sees the new user with the old thread, and its parts start afresh", async () => {
+    const registry = createPluginRegistry();
+    const pairs: string[] = [];
+    const lq = createLq(createAppStore(fakeApi()), registry);
+    const m = await alice({}, {}, registry);
+    const mine = createLq(m.store, registry);
+    act(() =>
+      lq.registerPart(
+        "composer",
+        function Wrap({ Default, ...p }: { Default: ComponentType }) {
+          const [first] = useState(() => mine.useConfig);
+          const { user } = first();
+          const { id, items } = mine.useThread();
+          const [memo] = useState(user?.id);
+          pairs.push(`${String(user?.id)}:${id}:${items.length}`);
+          return (
+            <div data-testid="wrap" data-first={String(memo)}>
+              <Default {...p} />
+            </div>
+          );
+        },
+        { mode: "wrap" },
+      ),
+    );
+    expect(box().value).toBe("unsent otters"); // wrapped late, nothing is lost
+    await m.takeOver();
+    expect(pairs.filter((p) => p.startsWith("bob"))).not.toHaveLength(0);
+    expect(pairs.filter((p) => p.startsWith("bob") && p !== "bob:null:0")).toEqual([]);
+    expect(screen.getByTestId("wrap").dataset.first).toBe("bob");
+    onlyBobs(m);
+  });
+
+  it("the same user found again changes nothing", async () => {
+    const m = await alice();
+    const was = box();
+    await m.takeOver("alice");
+    expect(box()).toBe(was);
+    expect(was.value).toBe("unsent otters");
+    expect(screen.getByText("all about otters")).toBeTruthy();
+  });
+
+  it("without sign-in, a refused call keeps the page as it is", async () => {
+    const m = await alice({}, { auth: "none" });
+    const was = box();
+    act(() => m.store.setState({ user: null }));
+    expect(box()).toBe(was);
+    expect(was.value).toBe("unsent otters");
+    expect(screen.getByText("all about otters")).toBeTruthy();
+  });
+
+  it("signing out leaves as little", async () => {
+    const m = await alice();
+    act(() => m.store.setState({ notice: "Otters!" }));
+    await act(() => m.store.getState().logout());
+    await m.signIn("bob");
+    onlyBobs(m);
   });
 });

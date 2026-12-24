@@ -26,8 +26,8 @@ export function Composer() {
   const allowedTypes = useApp((s) => s.config?.allowed_upload_types);
   const threadId = useApp((s) => s.currentThreadId);
 
-  const [text, setText] = useState(() => store.getState().heldDraft());
-  const [files, setFiles] = useState<File[]>([]);
+  const [text, setText] = useState(() => store.getState().heldDraft().text);
+  const [files, setFiles] = useState(() => store.getState().heldDraft().files);
   const [fileError, setFileError] = useState<string | null>(null);
   const boxRef = useRef<HTMLTextAreaElement>(null);
   const mounted = useRef(true);
@@ -39,13 +39,14 @@ export function Composer() {
   }, []);
   const fileRef = useRef<HTMLInputElement>(null);
 
-  // Signing in to a service leaves the page: the store keeps the text over that, and asks first
-  // when files would be lost.
-  useLayoutEffect(() => store.getState().noteDraft(text, files.length), [store, text, files]);
+  // The store knows the draft: another composer goes on with it (a plugin wraps this one, or the
+  // session ended and the same user signs in again), and leaving the page keeps the text.
+  useLayoutEffect(() => store.getState().noteDraft(text, files), [store, text, files]);
   const kept = useApp((s) => s.restoredDraft);
   useEffect(() => {
     if (kept === null) return;
     setText((t) => (t === kept.over ? kept.text : t));
+    setFiles((f) => (f.length === 0 ? kept.files : f));
     store.setState({ restoredDraft: null });
   }, [kept, store]);
 
@@ -100,6 +101,7 @@ export function Composer() {
     // Keep the draft until the store reports the send was accepted (starting flips true).
     const draftText = text;
     const draftFiles = files;
+    const { epoch } = store.getState();
     let cleared = false;
     const unsub = store.subscribe((s, prev) => {
       if (!cleared && s.starting && !prev.starting) {
@@ -118,7 +120,7 @@ export function Composer() {
         // Accepted, then not sent after all (an upload or the start failed, or Stop): give the
         // draft back unless the user has started a new one meanwhile.
         if (sent || !cleared) return;
-        const back = store.getState().giveBackDraft(draftText);
+        const back = store.getState().giveBackDraft({ text: draftText, files: draftFiles, epoch, gone: !mounted.current });
         if (!mounted.current) return;
         if (!back) setText((t) => (t === "" ? draftText : t));
         setFiles((f) => (f.length === 0 ? draftFiles : f));

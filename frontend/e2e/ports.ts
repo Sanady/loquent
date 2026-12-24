@@ -10,3 +10,5 @@ export const MCP_PORT = 8769;
 export const MCP_SERVERS_PORT = 8770;
 /** The app with sign-in, a model and MCP servers (mcp_model_app.py), used by mcp-model.spec.ts. */
 export const MCP_MODEL_PORT = 8776;
+/** The app with sign-in and no MCP (users_app.py), used by users.spec.ts. */
+export const USERS_PORT = 8777;

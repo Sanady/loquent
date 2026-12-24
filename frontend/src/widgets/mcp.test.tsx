@@ -819,7 +819,7 @@ describe("connect", () => {
     try {
       const mcpConnect = vi.fn(async () => ({ authorize_url: "https://a.example/x" }));
       const { assign, store } = setup({ mcpConnect });
-      store.getState().noteDraft("", 2);
+      store.getState().noteDraft("", [new File(["a"], "a.txt"), new File(["b"], "b.txt")]);
       fireEvent.click(button("Connect GitHub"));
       await act(() => vi.advanceTimersByTimeAsync(0));
       expect(card("connect").textContent).toMatch(/2 files you attached can’t be kept/);
