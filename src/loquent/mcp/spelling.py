@@ -559,6 +559,7 @@ class Values:
         self._unclear = tuple(v for v in self._values if not v.plain)
         self._crlf = any("\n" in t for t in found)
         self.multiline = tuple(v for t, v in found.items() if "\n" in t.strip("\n"))
+        self.wide = tuple(t for t in found if not t.isascii())
         self.longest = max((v.longest for v in self._values), default=0)
         self.longest_raw = max(map(len, found), default=0)
 

@@ -663,7 +663,7 @@ and Retry may make the same call again, after asking again if it needs approval.
 
 ### What is masked
 
-Loquent replaces secrets with `***` in tool results, errors and logs:
+Loquent replaces secrets with `***` in tool results, tool descriptions, errors and logs:
 
 - every value that came from `${VAR}`
 - `client_secret`, OAuth tokens and a password in `url`
@@ -671,7 +671,8 @@ Loquent replaces secrets with `***` in tool results, errors and logs:
   contains `token`, `key`, `secret`, `password` or `auth`
 
 That includes secrets that are escaped, as in JSON, a Python traceback or a URL, whichever
-characters the program that wrote them escapes.
+characters the program that wrote them escapes. In the log of a `command` server's stderr it also
+includes secrets written in UTF-16, in the system's own encoding or in a common Windows code page.
 
 Of a secret with several lines, each line of 8 characters or more is also masked by itself, in tool
 results too. If the secret is a whole file, that can be ordinary text: with a Kubernetes config in
@@ -683,6 +684,7 @@ secret, or when the server exits.
 
 Not masked:
 
+- names of tools and what is in their input schemas, because calls need them as they are
 - secrets in another encoding, such as base64 (only Basic credentials are) or HTML (`&amp;`)
 - lines shorter than 8 characters of a secret with several lines, when they appear without the rest
 - values shorter than 4 characters

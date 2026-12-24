@@ -25,7 +25,6 @@ install.
 from __future__ import annotations
 
 import asyncio
-import codecs
 import contextlib
 import contextvars
 import fnmatch
@@ -159,6 +158,22 @@ def _as_tool(server: MCPServer, t: mt.Tool) -> MCPTool:
         approval=approval,
         reason=reason,
     )
+
+
+def _masked_tools(tools: list[mt.Tool], redactor: Redactor) -> Steps[list[mt.Tool]]:
+    """``tools`` with their descriptions and titles masked. Calls need the rest as it is."""
+    out = []
+    for t in tools:
+        update: dict[str, Any] = {}
+        for key in ("description", "title"):
+            if text := getattr(t, key):
+                update[key] = yield from redactor.redacting(text)
+        if t.annotations is not None and t.annotations.title:
+            title = yield from redactor.redacting(t.annotations.title)
+            update["annotations"] = t.annotations.model_copy(update={"title": title})
+        out.append(t.model_copy(update=update))
+        yield
+    return out
 
 
 def _questions(result: mt.InputRequiredResult, redactor: Redactor) -> Steps[list[dict]]:
@@ -349,11 +364,13 @@ class StderrThread(threading.Thread):
         self._fd = fd
 
     def run(self) -> None:
-        decode = codecs.getincrementaldecoder("utf-8")("replace").decode
+        rest = b""
         with os.fdopen(self._fd, "rb") as f:
             while line := f.readline(_STDERR_CHUNK):
-                self._log(self.stream.feed(decode(line)))
-        self._log(self.stream.feed(decode(b"", final=True)) + self.stream.flush())
+                text, rest = self.stream.decode(rest + line, final=line.endswith(b"\n"))
+                self._log(self.stream.feed(text))
+        text, _ = self.stream.decode(rest, final=True)
+        self._log(self.stream.feed(text) + self.stream.flush())
 
     def _log(self, masked: str) -> None:
         for text in filter(None, map(str.rstrip, masked.split("\n"))):
@@ -1043,7 +1060,12 @@ class MCPManager:
             async with asyncio.timeout(conn.server.timeout_s):
                 for _ in range(_MAX_PAGES):
                     page = await conn.client.list_tools(cursor=cursor)
-                    listing.tools.extend(page.tools)
+                    # Only now: the request may have been the first to need a token.
+                    known = [self._server_secrets[conn.server.name]]
+                    if conn.user_tokens is not None:
+                        known.append(conn.user_tokens)
+                    redactor = Redactor.joined(*known, shapes=False)
+                    listing.tools += await in_slices(_masked_tools(page.tools, redactor))
                     cursor = page.next_cursor
                     if not cursor:
                         break

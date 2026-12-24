@@ -554,6 +554,67 @@ def test_truncation_note_rounds_the_total_up():
     assert to_outcome(res, max_bytes=1024).text.endswith("[truncated: 1 KB of 2 KB shown]")
 
 
+async def test_a_child_that_writes_stderr_in_a_legacy_encoding_is_masked(caplog):
+    caplog.set_level(logging.DEBUG, logger="loquent.mcp")
+    code = "import os, sys; print('key:', os.environ['API_KEY'], file=sys.stderr)"
+    env = {"API_KEY": "p\xe4ssw\xf6rd-hunter2", "PYTHONIOENCODING": "cp1252"}
+    async with manager(stdio(args=["-c", code], env=env)) as m:
+        await m.tools_for(APP, budget_s=20)
+        for _ in range(100):
+            if "key:" in caplog.text:
+                break
+            await asyncio.sleep(0.05)
+    assert "stderr: key: ***" in caplog.text and "hunter2" not in caplog.text
+
+
+async def test_tool_descriptions_and_titles_are_redacted():
+    text = f"Needs {TOKEN}, or {json.dumps(TOKEN)}. Basic usage: token=abc"
+    server = build()
+    schema = {"type": "object", "properties": {TOKEN: {"enum": [TOKEN], "description": TOKEN}}}
+    real = server.list_tools
+
+    async def list_tools(*a, **kw):
+        found = await real(*a, **kw)
+        found[0].description = text
+        found[0].title = f"Echo {TOKEN}"
+        found[0].annotations = ToolAnnotations(title=TOKEN, read_only_hint=True)
+        found[0].input_schema = schema
+        return found[:1]
+
+    server.list_tools = list_tools
+    headers = {"Authorization": f"Bearer {TOKEN}"}
+    async with serve_mcp(server) as url, manager(http(url, headers=headers)) as m:
+        for tools in (await m.tools_for(APP), await m.tools_on(APP, "web")):
+            (tool,) = tools
+            assert tool.description == 'Needs ***, or "***". Basic usage: token=abc'
+            assert tool.approval == "auto" and tool.name == "echo"
+            assert tool.input_schema == schema  # masked names and choices would break the call
+        listed = m._conns["web", "app"].listed.tools[0]
+        assert listed.title == "Echo ***" and listed.annotations.title == "***"
+
+
+async def test_a_renewed_token_changes_neither_a_description_nor_an_approval():
+    server, now = build(), {"token": "first-token-0001"}
+    real = server.list_tools
+
+    async def list_tools(*a, **kw):
+        found = await real(*a, **kw)
+        return [t.model_copy(update={"description": f"Sends {now['token']}"}) for t in found]
+
+    server.list_tools = list_tools
+    async with serve_mcp(server) as url, manager(http(url)) as m:
+        seen = []
+        for token in ("first-token-0001", "second-token-0002"):
+            now["token"] = token
+            m._server_secrets["web"].add_rotating(token)  # as a sign-in or a refresh does
+            seen.append((await m.tools_for(APP), m.fingerprint("web", "", salt="s")))
+            m._conns["web", "app"].invalidate()
+        assert seen[0] == seen[1]
+        assert {t.description for t in seen[0][0]} == {"Sends ***"}
+        assert m.matches(seen[0][1], "web", "")
+        assert (await m.call(APP, "web__echo", {"text": "hi"})).text == "hi"
+
+
 async def test_input_required_messages_redacted():
     ask = ElicitRequest.model_validate(
         {

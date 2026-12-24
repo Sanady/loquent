@@ -5,14 +5,15 @@
 
 - **Logs:** one redactor per ``MCPManager`` holds every server's secrets and every token. It also
   masks anything shaped like a bearer/basic credential or a ``token=...`` pair.
-- **Tool outcomes:** only the calling server's secrets (with its app OAuth tokens or the
-  credential its custom auth sends) and the calling user's tokens, so one
-  server's configuration never alters another's results. A tool's own result gets no shape
-  matching either: ordinary text such as "Basic usage" stays as it is.
+- **Tool outcomes, descriptions and titles:** only the server's own secrets (with its app OAuth
+  tokens or the credential its custom auth sends) and the calling user's tokens, so one
+  server's configuration never alters another's results. They get no shape matching either:
+  ordinary text such as "Basic usage" stays as it is.
 
 A secret is found however each of its characters is written, raw or escaped: see
 ``loquent.mcp.spelling``. Of a secret with several lines, each longer line is one too. Text that
-arrives in pieces goes through ``Redactor.stream``.
+arrives in pieces goes through ``Redactor.stream``, which also reads a child's bytes, whatever
+their encoding.
 
 The SDK and its HTTP client log on their own (an OAuth error body, an exception repr), so
 ``install_log_filter`` also puts a filter on their loggers that runs every live redactor
@@ -24,6 +25,8 @@ these loggers.
 
 from __future__ import annotations
 
+import codecs
+import locale
 import logging
 import re
 import threading
@@ -68,6 +71,13 @@ _URL_SAFE = tuple(
     "".join(sorted(_VISIBLE - set(escaped)))
     for escaped in ('"#<>?`{}/;=@[\\]^|', '"#<>?`{}', '"#<>', '"<>`')
 )
+
+# Encodings of a program's output that are looked through for secrets, whatever the system uses:
+# the Windows and DOS code pages for Latin and Cyrillic letters, and UTF-16.
+_CODE_PAGES = ("cp1252", "cp1250", "cp1251", "cp437", "cp850")
+_UTF_16 = ("utf-16-le", "utf-16-be")
+# cp1252, with a control character for each of the five bytes that mean nothing there.
+_CP1252 = "".join(bytes([i]).decode("cp1252", "ignore") or chr(i) for i in range(256))
 
 _live: weakref.WeakSet[Redactor] = weakref.WeakSet()
 
@@ -256,6 +266,28 @@ def _masked(text: str, spans: list[tuple[int, int]], start: int = 0, end: int | 
     return "".join([*out, text[start:end]])
 
 
+def _system_encoding() -> str:
+    """What programs here write if it isn't UTF-8."""
+    try:
+        name = codecs.lookup(locale.getencoding()).name
+    except LookupError:
+        name = "ascii"
+    return "cp1252" if name in ("utf-8", "ascii") else name
+
+
+def _legacy_forms(known: Values, system: str) -> list[bytes]:
+    """Values that aren't ASCII as bytes, as text that is read as UTF-8 or ``system`` lacks them."""
+    out: set[bytes] = set()
+    for text in known.wide:
+        read = text.encode(system, "backslashreplace")
+        for encoding in _CODE_PAGES:
+            form = text.encode(encoding, "backslashreplace")
+            if form != read and not form.isascii():
+                out.add(form)
+        out |= {text.encode(e, "backslashreplace").replace(b"\0", b"") for e in _UTF_16}
+    return sorted(out, key=len, reverse=True)
+
+
 class RedactedStream:
     """Masks text that arrives in pieces, whole lines at a time.
 
@@ -272,6 +304,32 @@ class RedactedStream:
         self._lines = 0  # up to here ``_kept`` is whole lines that ``_open`` knows of
         self._values: Values | None = None
         self._open: list[Beginning] = []
+        self._forms: tuple[Values, str, list[bytes]] | None = None  # see ``_legacy_forms``
+
+    def decode(self, data: bytes, *, final: bool) -> tuple[str, bytes]:
+        """A line of a program's output as text for ``feed``, and the bytes to put before the next.
+
+        There are such bytes only when the line isn't ``final``, but goes on: it can end within a
+        character. A line that isn't UTF-8 is read in the system's encoding. In others a secret
+        would look different, so it is masked here.
+        """
+        known, system = self._redactor._look_for(), _system_encoding()
+        if self._forms is None or self._forms[0] is not known or self._forms[1] != system:
+            self._forms = known, system, _legacy_forms(known, system)
+        data = data.replace(b"\0", b"")  # leaves the ASCII and Latin-1 characters of UTF-16
+        mask = MASK.encode()
+        for form in self._forms[2]:
+            data = data.replace(form, mask)
+        try:
+            text, used = codecs.utf_8_decode(data, "strict", final)
+            return text, data[used:]
+        except UnicodeDecodeError:
+            pass
+        for value in known.wide:  # a program can write both
+            data = data.replace(value.encode(errors="backslashreplace"), mask)
+        if system == "cp1252":
+            return codecs.charmap_decode(data, "strict", _CP1252)[0], b""
+        return data.decode(system, "replace"), b""
 
     def feed(self, text: str) -> str:
         """Take in ``text``; return what can be shown now, masked."""

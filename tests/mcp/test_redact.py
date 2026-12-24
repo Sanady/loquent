@@ -374,6 +374,66 @@ def test_a_child_s_endless_line_is_logged_in_parts(caplog):
     assert "".join(lines) == ("x" * 65_530 + "***") * 5
 
 
+def logged(caplog, redactor, data: bytes) -> list[str]:
+    """What the log shows of a child that writes ``data`` to its stderr."""
+    from loquent.mcp.manager import StderrThread, _stderr_to_log
+
+    caplog.clear()
+    caplog.set_level(logging.DEBUG, logger="loquent.mcp")
+    with _stderr_to_log("bytes", redactor) as err:
+        err.buffer.write(data)
+    for t in threading.enumerate():
+        if isinstance(t, StderrThread) and t.server == "bytes":
+            t.join(10)
+    return [r.getMessage().partition("stderr: ")[2] for r in caplog.records]
+
+
+LEGACY = "p\xe4ssw\xf6rd-hunter2"
+LOCALES = ["UTF-8", "cp1252", "cp1251", "cp1250", "cp932", "ANSI_X3.4-1968", "nonsense"]
+
+
+@pytest.mark.parametrize("system", LOCALES)
+@pytest.mark.parametrize(
+    ("encoding", "secret"),
+    [
+        ("utf-8", LEGACY),
+        ("cp1252", LEGACY),
+        ("cp1252", "\u20ac\u201cp\xe4ss\u201d-hunter2-\u2713"),
+        ("latin-1", LEGACY),
+        ("cp1250", "\u0142\xf3d\u017a-hunter2"),
+        ("cp1251", "\u043f\u0430\u0440\u043e\u043b\u044c-hunter2"),
+        ("cp850", LEGACY),
+        ("cp437", LEGACY),
+        ("utf-16", LEGACY),
+        ("utf-16-be", "hunter2-ascii"),
+        ("utf-16-le", "\u043f\u0430\u0440\u043e\u043b\u044c-hunter2"),
+    ],
+)
+def test_a_child_s_stderr_is_masked_in_a_legacy_encoding(
+    caplog, monkeypatch, system, encoding, secret
+):
+    monkeypatch.setattr("locale.getencoding", lambda: system)
+    # As Python writes it: what the encoding lacks is escaped.
+    data = f"key: {secret} end\nbye\n".encode(encoding, "backslashreplace")
+    lines = logged(caplog, masker(secret), data)
+    assert lines[0].endswith("key: *** end") and lines[1] == "bye"
+
+
+@pytest.mark.parametrize("system", ["UTF-8", "cp1252"])
+def test_a_child_s_stderr_in_cp1252_can_be_read(caplog, monkeypatch, system):
+    monkeypatch.setattr("locale.getencoding", lambda: system)
+    redactor = masker("ab\nx\xe4\ncd", LEGACY)
+    data = b"caf\xe9 \x80 \x81\nkey: ab\r\nx\xe4\r\ncd end\n"  # 0x81 means nothing there
+    assert logged(caplog, redactor, data) == ["caf\xe9 \u20ac \x81", "key: *** end"]
+    both = LEGACY.encode() + b" and " + LEGACY.encode("cp1252") + b"\n"
+    assert logged(caplog, redactor, both) == ["*** and ***"]
+    # It goes over the end of what is read at once, and so does the character before it.
+    for pad in range(65_536 - 20, 65_536 + 1):
+        for encoding in ("utf-8", "cp1252"):
+            data = b"x" * pad + f"{LEGACY} end".encode(encoding)
+            assert "".join(logged(caplog, redactor, data)) == "x" * pad + "*** end"
+
+
 # --- speed ---------------------------------------------------------------------------------
 
 
