@@ -56,12 +56,11 @@ async def silent():
         server.close()
 
 
-async def test_a_hung_server_does_not_hold_up_the_others(run, monkeypatch):
-    monkeypatch.setattr(check, "LIMIT_S", 2.0)
+async def test_a_hung_server_does_not_hold_up_the_others(run):
     async with silent() as hung, serve_mcp() as url:
         code, out, _ = await run(
             {
-                "hung": {"url": hung, "timeout_s": 3600},
+                "hung": {"url": hung, "timeout_s": 2},
                 "short": {"url": hung, "timeout_s": 0.5},
                 "fine": {"url": url},
             }
@@ -70,7 +69,17 @@ async def test_a_hung_server_does_not_hold_up_the_others(run, monkeypatch):
     lines = rows(out)
     assert lines[0].startswith("fine ok")  # shown as they finish
     assert "short FAILED: The MCP server 'short' timed out after 0.5 s." in lines
-    assert "hung FAILED: no answer within 2 s" in lines
+    assert "hung FAILED: The MCP server 'hung' timed out after 2 s." in lines
+
+
+async def test_a_slow_server_gets_its_own_timeout(run, monkeypatch):
+    """However long that is; the limit around everything only comes after it."""
+    limits = []
+    timeout = asyncio.timeout
+    monkeypatch.setattr(check.asyncio, "timeout", lambda s: limits.append(s) or timeout(s))
+    async with serve_mcp() as url:
+        code, _, _ = await run({"slow": {"url": url, "timeout_s": 600}})
+    assert code == 0 and max(limits) > 1200  # connecting and listing get 600 each
 
 
 @pytest.mark.parametrize(
@@ -233,3 +242,91 @@ async def test_a_response_of_the_wrong_kind_fails_only_that_server(run):
     assert code == 1 and "\x1b" not in out + err
     assert any(r.startswith("web FAILED: ") for r in rows(out))
     assert any(r.startswith("fine ok") for r in rows(out))
+
+
+NASTY = "hunter2'very\"secret\\x"
+
+
+@pytest.mark.parametrize("secret", [NASTY, "hunter2-pässwörd", "hunter2-one\n\nhunter2-two\nend"])
+async def test_an_escaped_secret_is_masked_everywhere(run, monkeypatch, secret):
+    monkeypatch.setenv("CHECK_TOKEN", secret)
+    script = (
+        "import json, os, sys; s = os.environ['K']; print(json.dumps(s), file=sys.stderr);"
+        "print(s, file=sys.stderr); raise ValueError(repr(s), {s: 1})"
+    )
+    _, out, err = await run(
+        {"t": {"command": sys.executable, "args": ["-c", script], "env": {"K": "${CHECK_TOKEN}"}}}
+    )
+    assert "ValueError" in out and "***" in out
+    assert "hunter2" not in out + err
+
+
+def per_user(url, **auth):
+    return {"url": url, "auth": {"type": "oauth", "for": "user", **auth}}
+
+
+@pytest.mark.parametrize("iss", [True, False])
+async def test_a_client_secret_without_issuer_gives_the_line(run, iss):
+    fake = FakeAS(iss_param=iss)
+    async with serve_protected_mcp(fake) as (issuer, url), serve_mcp() as other:
+        gh = per_user(url, client_id="crm-client", client_secret="crm-secret-value")
+        code, out, err = await run({"gh": gh, "other": {"url": other}})
+        assert code == 2  # the app would not start with this
+        assert f'"issuer": "{issuer}"' in out and "auth.client_secret needs auth.issuer" in out
+        assert any(r.startswith("other ok") for r in rows(out))
+        gh["auth"]["issuer"] = issuer
+        assert (await run({"gh": gh}))[0] == 0
+    assert "crm-secret-value" not in out + err + repr(fake.requests + fake.seen_headers)
+    assert fake.token_requests == [] and fake.registrations == []
+
+
+async def test_a_client_secret_without_issuer_and_no_answer(run):
+    gh = per_user("http://127.0.0.1:9/mcp", client_id="c", client_secret="crm-secret-value")
+    code, out, _ = await run({"gh": gh})
+    assert code == 2 and "auth.client_secret needs auth.issuer" in out
+    assert "could not be looked up" in out
+
+
+async def test_a_sign_in_service_on_a_private_address_gives_the_line(run):
+    """The address itself is not contacted for that: naming it in the config allows it."""
+    from starlette.applications import Starlette
+    from starlette.responses import JSONResponse
+    from starlette.routing import Route
+
+    def app(base):
+        async def resource(_request):
+            servers = ["https://10.255.255.1/realms/a"]
+            return JSONResponse({"resource": f"{base}/mcp", "authorization_servers": servers})
+
+        path = "/.well-known/oauth-protected-resource/mcp"
+        return Starlette(routes=[Route(path, resource)])
+
+    async with serve_asgi(app) as base:
+        code, out, _ = await run({"gh": per_user(f"{base}/mcp")})
+        assert code == 1
+        assert '"issuer": "https://10.255.255.1/realms/a"' in out and "private address" in out
+        code, out, _ = await run(
+            {"gh": per_user(f"{base}/mcp", client_id="c", client_secret="sssss")}
+        )
+        assert code == 2 and '"issuer": "https://10.255.255.1/realms/a"' in out
+
+
+async def test_an_endpoint_on_a_private_address_gives_the_line(run):
+    fake = FakeAS(iss_param=True, dcr=True, metadata={"token_endpoint": "https://10.0.0.5/token"})
+    async with serve_protected_mcp(fake) as (issuer, url):
+        code, out, _ = await run({"gh": per_user(url)})
+    assert code == 1 and f'"issuer": "{issuer}"' in out and "private address" in out
+
+
+async def test_an_issuer_that_is_off_by_a_slash_gives_the_exact_line(run):
+    fake = FakeAS(iss_param=True, dcr=True)
+    async with serve_protected_mcp(fake) as (issuer, url):
+        code, out, _ = await run({"gh": per_user(url, issuer=f"{issuer}/")})
+    assert code == 1 and f'"issuer": "{issuer}"' in out
+
+
+async def test_deeply_nested_json_is_a_config_error(tmp_path, capsys):
+    path = tmp_path / "mcp.json"
+    path.write_text('{"mcpServers": {"a": {"env": ' + "[" * 200_000 + "]" * 200_000 + "}}}")
+    assert await asyncio.to_thread(cli.main, ["mcp", "check", "--mcp", str(path)]) == 2
+    assert "nested too deeply" in capsys.readouterr().err

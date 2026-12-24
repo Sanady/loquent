@@ -164,7 +164,7 @@ def test_per_user_client_secret_requires_an_issuer():
     def gh(**kw):
         return MCPServer(name="gh", url="https://a/mcp", auth=OAuthUser(client_id="i", **kw))
 
-    with pytest.raises(MCPConfigError, match="mcp server 'gh'.*auth.issuer"):
+    with pytest.raises(MCPConfigError, match="mcp server 'gh'.*auth.issuer.*loquent mcp check"):
         check([gh(client_secret="s")], **GOOD)
     check([gh(client_secret="s", issuer="https://as.example.com")], **GOOD)
     check([gh()], **GOOD)  # a public client has nothing to steal

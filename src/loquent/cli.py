@@ -149,7 +149,11 @@ def _cmd_mcp_check(args: argparse.Namespace) -> int:
         if servers:
             require_mcp_extra()
         validate_mcp(
-            servers, settings, auth_kind=settings.auth, insecure_no_auth=settings.insecure_no_auth
+            servers,
+            settings,
+            auth_kind=settings.auth,
+            insecure_no_auth=settings.insecure_no_auth,
+            find_issuer=True,
         )
     except ValidationError as e:
         raise _invalid_settings(e) from e

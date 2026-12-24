@@ -171,7 +171,8 @@ class MCPServer(BaseModel):
     ``auth``. A server built in Python has no substitutions, so only the key names count: put
     a credential under a name like those. With a custom ``httpx2.Auth``, only what it puts in the
     ``Authorization`` header is masked, nothing it sends elsewhere (see ``CustomAuth``). Values
-    under 4 characters are never masked.
+    under 4 characters are never masked. ``loquent.mcp.redact`` says in which spellings a value is
+    found.
     """
 
     model_config = ConfigDict(
@@ -311,14 +312,16 @@ def load_mcp_config(path: Path, environ: Mapping[str, str]) -> list[MCPServer]:
         raise MCPConfigError(f"cannot read MCP config {str(path)!r}: {e.strerror or e}") from e
     except json.JSONDecodeError as e:
         raise MCPConfigError(f"MCP config {str(path)!r} is not valid JSON: {e}") from e
+    except RecursionError:
+        raise MCPConfigError(f"MCP config {str(path)!r} is nested too deeply") from None
     entries = data.get("mcpServers") if isinstance(data, dict) else None
     if not isinstance(entries, dict):
         raise MCPConfigError(f"MCP config {str(path)!r} needs a top-level 'mcpServers' object")
     servers = []
     for name, raw in entries.items():
         used: set[str] = set()
-        body = _resolve_entry(name, raw, environ, used)
         try:
+            body = _resolve_entry(name, raw, environ, used)
             server = MCPServer.model_validate({**body, "name": name})
         except ValidationError as e:
             details = "; ".join(
@@ -326,6 +329,8 @@ def load_mcp_config(path: Path, environ: Mapping[str, str]) -> list[MCPServer]:
                 for err in e.errors()
             )
             raise MCPConfigError(f"mcp server {name!r}: {details}") from None
+        except RecursionError:
+            raise MCPConfigError(f"MCP config {str(path)!r} is nested too deeply") from None
         server._substituted = frozenset(used)
         servers.append(server)
     return servers
@@ -337,14 +342,25 @@ def require_mcp_extra() -> None:
         raise MCPConfigError(EXTRA_HINT)
 
 
+def lacks_issuer(server: MCPServer) -> bool:
+    """Whether ``server`` has a client secret for each user's sign-in, but not whose it is."""
+    auth = server.auth
+    return isinstance(auth, OAuthUser) and bool(auth.client_secret) and not auth.issuer
+
+
 def validate_mcp(
     servers: list[MCPServer],
     settings: Settings,
     *,
     auth_kind: Literal["none", "password", "custom"],
     insecure_no_auth: bool,
+    find_issuer: bool = False,
 ) -> None:
-    """Check the servers as a set, against the settings and the sign-in setup."""
+    """Check the servers as a set, against the settings and the sign-in setup.
+
+    ``find_issuer``: let servers pass that lack ``auth.issuer``, for ``loquent mcp check``, which
+    looks it up.
+    """
     seen: set[str] = set()
     has_key = bool(settings.secret_key and settings.secret_key.get_secret_value())
     for s in servers:
@@ -370,8 +386,9 @@ def validate_mcp(
             raise fail(
                 "per-user OAuth (auth.for 'user') needs a stable secret_key (LOQUENT_SECRET_KEY)"
             )
-        if isinstance(s.auth, OAuthUser) and s.auth.client_secret and not s.auth.issuer:
+        if lacks_issuer(s) and not find_issuer:
             raise fail(
                 "auth.client_secret needs auth.issuer, the authorization server it belongs to, "
-                "so that the secret is never sent anywhere else"
+                "so that the secret is never sent anywhere else; `loquent mcp check` finds the "
+                "line to add"
             )

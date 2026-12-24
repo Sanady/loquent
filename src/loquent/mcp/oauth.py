@@ -137,6 +137,21 @@ class Finished:
 
 
 _HOST = re.compile(r"[A-Za-z0-9._-]+|[0-9A-Fa-f:.]*:[0-9A-Fa-f:.]*")
+
+
+class _PrivateAddress(OAuthSetupError):
+    """A URL is on a private address, which only a configured issuer allows."""
+
+
+def _add_issuer(why: str, issuer: str) -> OAuthSetupError:
+    """``why``, and the line that settles it."""
+    quoted = json.dumps(issuer)  # as JSON: it can't break the log line, or hide a lookalike
+    return OAuthSetupError(
+        f"{why}. If {quoted} is the provider you expect, add this line to the server's auth: "
+        f'"issuer": {quoted}'
+    )
+
+
 _NUMERIC_LABEL = re.compile(r"[0-9]+|0[xX][0-9A-Fa-f]*")
 _NAT64 = ipaddress.ip_network("64:ff9b::/96")
 
@@ -193,7 +208,7 @@ def check_url(url: str, *, loopback: bool, private: bool = False) -> str:
     if parts.scheme != "https" and not (parts.scheme == "http" and loopback and kind == "loopback"):
         raise OAuthSetupError("the server advertised an OAuth URL that is not https")
     if not (kind == "public" or private or (kind == "loopback" and loopback)):
-        raise OAuthSetupError(
+        raise _PrivateAddress(
             "the server advertised an OAuth URL on a private address; if its authorization "
             "server is meant to be there, set auth.issuer"
         )
@@ -679,22 +694,38 @@ class UserOAuth:
 
         # Without that metadata (servers before 2025-06-18) the server is its own issuer.
         auth_server = str(prm.authorization_servers[0]) if prm is not None else None
+        # As the server wrote it, for the messages: parsing can add a slash to a URL.
+        if prm is not None:
+            issuer = str(listed[0])
+        else:
+            parts = urlsplit(url)
+            issuer = f"{parts.scheme}://{parts.netloc.rpartition('@')[2].lower()}"
         reach = self._reach(server, configured)
-        meta, issuer = await self._as_metadata(server, configured or auth_server, reach)
-        for endpoint in (
-            meta.authorization_endpoint,
-            meta.token_endpoint,
-            meta.registration_endpoint,
-            meta.revocation_endpoint,
-        ):
-            if endpoint is not None:
-                check_url(str(endpoint), loopback=reach.loopback, private=reach.private)
+        try:
+            meta, issuer = await self._as_metadata(server, configured or auth_server, reach)
+            for endpoint in (
+                meta.authorization_endpoint,
+                meta.token_endpoint,
+                meta.registration_endpoint,
+                meta.revocation_endpoint,
+            ):
+                if endpoint is not None:
+                    check_url(str(endpoint), loopback=reach.loopback, private=reach.private)
+        except _PrivateAddress:
+            if configured or len(issuer) > MAX_URL_LEN:
+                raise
+            raise _add_issuer(
+                "the authorization server that this server names is on a private address, so "
+                "auth.issuer is needed",
+                issuer,
+            ) from None
+        if not configured and server.auth.client_secret:  # only ``check`` gets here
+            raise _add_issuer("auth.client_secret needs auth.issuer", issuer)
         if not configured and not meta.authorization_response_iss_parameter_supported:
-            quoted = json.dumps(issuer)  # as JSON: it can't break the log line, or hide a lookalike
-            raise OAuthSetupError(
-                f"cannot verify the authorization server {quoted}, which this server names: it "
-                "does not support the 'iss' parameter (RFC 9207), so auth.issuer is needed. If it "
-                f'is the provider you expect, add this line to the server\'s auth: "issuer": {quoted}'
+            raise _add_issuer(
+                "cannot verify the authorization server that this server names: it does not "
+                "support the 'iss' parameter (RFC 9207), so auth.issuer is needed",
+                issuer,
             )
         # The MCP spec: without advertised PKCE support, clients must not proceed.
         if "S256" not in (meta.code_challenge_methods_supported or []):
@@ -756,6 +787,11 @@ class UserOAuth:
             assert isinstance(server.auth, OAuthUser)
             if server.auth.issuer:
                 if issuer != server.auth.issuer:
+                    if issuer.removesuffix("/") == server.auth.issuer.removesuffix("/"):
+                        raise OAuthSetupError(
+                            "auth.issuer has to be as the authorization server spells it, also in "
+                            f'the last slash: "issuer": {json.dumps(issuer)}'
+                        )
                     raise OAuthSetupError(
                         "the authorization server's metadata does not match auth.issuer exactly"
                     )

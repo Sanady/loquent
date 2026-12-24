@@ -318,12 +318,17 @@ def _stderr_to_log(server: str, redactor: Redactor) -> TextIO:
     read_fd, write_fd = os.pipe()
 
     def pump() -> None:
+        stream = redactor.stream()  # a secret can have several lines
+
+        def show(masked: str) -> None:
+            for text in filter(None, map(str.rstrip, masked.split("\n"))):
+                log.debug("mcp server %r stderr: %s", server, text,
+                          extra={"mcp_stderr_of": server})  # fmt: skip
+
         with os.fdopen(read_fd, "rb") as f:
             for line in f:
-                text = line.decode("utf-8", errors="replace").rstrip()
-                if text:
-                    log.debug("mcp server %r stderr: %s", server, redactor.redact(text),
-                              extra={"mcp_stderr_of": server})  # fmt: skip
+                show(stream.feed(line.decode("utf-8", errors="replace")))
+        show(stream.flush())
 
     threading.Thread(target=pump, name=stderr_thread_name(server), daemon=True).start()
     return os.fdopen(write_fd, "w")
@@ -1154,11 +1159,11 @@ class MCPManager:
         self, server: MCPServer, identity: Identity, *, shapes: bool = False
     ) -> Redactor:
         """Masks this server's secrets and this user's tokens, and nobody else's."""
-        values = self._server_secrets[server.name].values
+        known = [self._server_secrets[server.name]]
         user = self._user_tokens.get(identity.user_id) if identity.user_id else None
         if user is not None:
-            values |= user.values
-        return Redactor(values, logs=False, shapes=shapes)
+            known.append(user)
+        return Redactor.joined(*known, shapes=shapes)
 
     def _remember_user_token(self, user_id: str, value: str) -> None:
         user = self._user_tokens.get(user_id)

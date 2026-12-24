@@ -22,6 +22,7 @@ from collections import defaultdict, deque
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
+from loquent.mcp.config import lacks_issuer
 from loquent.mcp.display import plain_text
 from loquent.mcp.manager import (
     Identity,
@@ -39,7 +40,6 @@ if TYPE_CHECKING:
     from loquent.mcp.config import MCPServer
     from loquent.settings import Settings
 
-LIMIT_S = 60.0  # per server, whatever its timeout_s is
 STDERR_LINES = 10  # shown of what a failed stdio server wrote last
 _STDERR_WAIT_S = 1.0
 _MAX_CHARS = 100_000
@@ -80,14 +80,16 @@ class _Logs(logging.Handler):
 class _Report:
     server: MCPServer
     status: str
-    failed: bool = False
+    code: int = 0  # 1: it failed; 2: the app won't start with this configuration
     tools: list[MCPTool] = field(default_factory=list)
     stderr: list[str] = field(default_factory=list)
 
 
 async def _check(manager: MCPManager, server: MCPServer, logs: _Logs) -> _Report:
+    # Connecting and listing each keep to timeout_s. This is only for what might not.
+    limit = 2 * server.timeout_s + 10
     try:
-        async with asyncio.timeout(LIMIT_S):
+        async with asyncio.timeout(limit):
             if server.per_user:
                 assert manager.oauth is not None
                 await manager.oauth.check(server)
@@ -98,11 +100,15 @@ async def _check(manager: MCPManager, server: MCPServer, logs: _Logs) -> _Report
     except (ServerFailed, OAuthError) as exc:
         why = str(exc)
     except TimeoutError:
-        why = f"no answer within {LIMIT_S:g} s"
+        why = f"no answer within {limit:g} s"
     except Exception as exc:  # noqa: BLE001  (whatever a server sets off, go on with the others)
         traceback.print_exc()
         why = f"unexpected {type(exc).__name__}"
-    report = _Report(server, f"FAILED: {why}", failed=True)
+    if lacks_issuer(server):
+        if '"issuer": ' not in why:
+            why = f"auth.client_secret needs auth.issuer, which could not be looked up: {why}"
+        return _Report(server, f"FAILED: {why}", code=2)
+    report = _Report(server, f"FAILED: {why}", code=1)
     if server.transport == "stdio":
         await asyncio.to_thread(_drain, server.name)
         # Masked line by line already; once more, for a secret that spans several.
@@ -136,12 +142,12 @@ def _show(report: _Report, width: int, *, widgets: bool) -> None:
 async def _check_all(manager: MCPManager, logs: _Logs, *, widgets: bool) -> int:
     servers = list(manager.servers.values())
     width = max(len(s.name) for s in servers)
-    failed = False
+    code = 0
     owners: dict[str, list[str]] = defaultdict(list)
     try:
         for job in asyncio.as_completed([_check(manager, s, logs) for s in servers]):
             report = await job
-            failed |= report.failed
+            code = max(code, report.code)
             _show(report, width, widgets=widgets)
             for tool in report.tools:
                 owners[tool.exposed].append(tool.server)
@@ -151,11 +157,11 @@ async def _check_all(manager: MCPManager, logs: _Logs, *, widgets: bool) -> int:
         if len(of) > 1:
             _print(f"{_safe(name)} is a tool of both {' and '.join(sorted(of))}, "
                    "so models get neither")  # fmt: skip
-    return int(failed)
+    return code
 
 
 def run_check(servers: list[MCPServer], settings: Settings) -> int:
-    """Check every server, print the report, and return the exit code: 1 if any failed."""
+    """Check every server, print the report, and return the exit code (see ``_Report.code``)."""
     secrets = None
     if any(s.per_user for s in servers):
         # The store is left out on purpose: looking up a sign-in service needs none.

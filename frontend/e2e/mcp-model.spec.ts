@@ -180,6 +180,13 @@ const readable = (page: Page) =>
     return out.join("\n");
   });
 
+/** What `s` looks like inside base64, for each place in a group of three bytes it can start at. */
+const inBase64 = (s: string) =>
+  [0, 1, 2].map((before) => {
+    const whole = Math.floor((before + s.length) / 3) * 3; // the last group may hold other text too
+    return btoa("\0".repeat(before) + s).slice(before && before + 1, (whole / 3) * 4);
+  });
+
 test("no token reaches the browser", async ({ page }) => {
   const APP = `http://127.0.0.1:${MCP_MODEL_PORT}`;
   const recorded: string[] = [];
@@ -197,7 +204,7 @@ test("no token reaches the browser", async ({ page }) => {
   let pages = 0;
   await page.route("**", async (route) => {
     const response = await route.fetch({ maxRedirects: 0 });
-    recorded.push(await response.text());
+    recorded.push(await response.text(), ...response.headersArray().map((h) => `${h.name}: ${h.value}`)); // with Set-Cookie
     if (route.request().isNavigationRequest()) pages++;
     await route.fulfill({ response }).catch(() => {}); // the page may be gone by now
   });
@@ -227,10 +234,12 @@ test("no token reaches the browser", async ({ page }) => {
   expect(accounts).toContain("alice-at-tracker");
   expect(tokens.length).toBeGreaterThanOrEqual(2); // an access and a refresh token
   const secrets = [...tokens, "e2e-web-header-token", "e2e-model-api-key", "e2e-only-not-a-secret"];
-  const forms = secrets.flatMap((s) => [s, btoa(s).replace(/=+$/, "")]);
+  const forms = secrets.flatMap((s) => [s, ...inBase64(s)]);
+  expect(inBase64("secret-token").every((s, i) => btoa(`${"xy".slice(0, i)}secret-token!`).includes(s))).toBe(true);
   const network = recorded.join("\n");
   // The recordings do hold what the page got: else finding no secret in them means nothing.
   for (const all of [network, ...reads]) expect(all).toContain("alice-at-tracker");
+  expect(network).toMatch(/^set-cookie: \S/im);
   expect(network).toContain(`${APP}/api/runs`);
   const me = (await (await page.request.get("/api/auth/me")).json()).user.id as string; // only in the page's state
   expect(await page.content()).not.toContain(me);

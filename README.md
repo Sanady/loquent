@@ -112,7 +112,7 @@ not affiliated with Chainlit.
 | Other auth callbacks (header auth, custom logic) | A custom `authenticator=` object (see [Extending Loquent](#extending-loquent)). |
 | Files attached to a message | `ctx.files`, each with `name`, `content_type`, `size` and an async `read()`. |
 | Theme and branding in the config file, `custom_css`, `public/theme.json` | Four built-in [themes](#themes), plus `app_name`, `logo_path`, `theme`, `custom_css_path` and `hide` (see [Moving a Chainlit theme](#moving-a-chainlit-theme)). |
-| `@cl.on_mcp_connect` and `config.toml`'s `[features.mcp]`: users add servers in the chat, and your handler lists and calls the tools through the session | A [config file](#mcp-servers) of servers that you choose. Loquent offers their tools to the model, runs the calls and asks the user before a tool changes something. A Python function calls them with `ctx.mcp`. |
+| `@cl.on_mcp_connect` and `config.toml`'s `[features.mcp]`: users add servers in the chat, and your handler lists and calls the tools through the session | A [config file](#mcp-servers) of servers that you choose. Loquent offers their tools to the model, runs the calls, and asks the user before running a tool unless its server marks it read-only or you set it to run by itself. A Python function calls them with `ctx.mcp`. |
 | Custom elements (JSX in `public/elements`) | [Plugins](#plugins): React components or Web Components in `plugins_dir`, with no build step. |
 
 A step, as a plain function:
@@ -348,8 +348,8 @@ The optional second parameter, `ctx`, also carries:
 ## MCP servers
 
 Give your agent the tools of [MCP](https://modelcontextprotocol.io) servers. Loquent connects to
-the servers, offers their tools to the model, asks the user before a tool changes something, and
-runs the calls on the server. Models behind a URL (OpenAI-compatible or AG-UI) and custom
+the servers, offers their tools to the model and runs the calls on the server. It asks the user
+before running a tool, unless its server marks it read-only or you've set it to run by itself. Models behind a URL (OpenAI-compatible or AG-UI) and custom
 adapters are offered the tools as `<server>__<tool>`. A plain Python function calls them itself,
 with [`ctx.mcp`](#mcp-tools-from-a-python-function).
 
@@ -409,8 +409,12 @@ shop  ok, 2 tools
   ask   order_book    not marked read-only by the server
 ```
 
-It reads the same `LOQUENT_*` variables as the app, so run it with the app's environment. Its
-exit code is 0 when all is well, 1 when a server failed, and 2 when the configuration is wrong.
+If there is no `python` on your `PATH`, write `python3` or the full path of the interpreter as the
+`command`.
+
+The check sees only the config file and the `LOQUENT_*` variables, so run it with the app's
+environment. It knows nothing of `mcp_servers=` or of settings passed to `App(...)`. Its exit code
+is 0 when all is well, 1 when a server failed, and 2 when the configuration is wrong.
 For servers that take each user's own account it only looks up the sign-in service.
 
 ### The config file
@@ -539,9 +543,9 @@ users or your client secret elsewhere. For servers with an account per user it i
 - when the provider doesn't advertise support for the `iss` parameter (RFC 9207), or when the
   sign-in service has a private IP address
 
-You don't have to look it up: `loquent mcp check` prints the line to add, and so does the server
-log when a user tries to connect. Make sure that it names the service you expect before you add
-it.
+You don't have to look it up: `loquent mcp check` prints the line to add in each of these cases. It
+takes it from what the MCP server says, so make sure that it names the service you expect before you
+add it. For these servers, the check never sends the client secret anywhere.
 
 **Anything else:** in Python, `auth=` also takes your own `httpx2.Auth` object (from `httpx2`, the
 HTTP client of the MCP SDK, not from `httpx`).
@@ -665,9 +669,13 @@ Loquent replaces secrets with `***` in tool results, errors and logs:
 - other headers, `env` values and `url` query values, but only if their name is `cookie` or
   contains `token`, `key`, `secret`, `password` or `auth`
 
-Not masked: values shorter than 4 characters, and other values you write into the file or into
-Python code. With your own `httpx2.Auth`, only what it puts in the `Authorization` header is
-masked. A secret it sends in another header or in the address is not.
+That includes secrets that are escaped, as in JSON, a Python traceback or a URL. Of a secret with
+several lines, each line of 8 characters or more is also masked by itself.
+
+Not masked: secrets in another encoding, such as base64 (only Basic credentials are), values
+shorter than 4 characters, and other values you write into the file or into Python code. With your
+own `httpx2.Auth`, only what it puts in the `Authorization` header is masked. A secret it sends in
+another header or in the address is not.
 
 ### MCP and `secret_key`
 
@@ -1520,7 +1528,8 @@ React, or register a custom element, and need no build step.
 ### Can my agent use MCP servers?
 
 Yes. List them in a JSON file and pass it with `--mcp`. Loquent offers their tools to the model,
-asks the user before a tool changes something, and lets users connect their own accounts. See
+asks the user before running a tool, unless its server marks it read-only or you've set it to run
+by itself, and lets users connect their own accounts. See
 [MCP servers](#mcp-servers).
 
 ### Do I need Node.js or React?
