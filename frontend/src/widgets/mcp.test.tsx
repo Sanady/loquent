@@ -1,4 +1,5 @@
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, waitFor, within } from "@testing-library/react";
+import { useLayoutEffect } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ApiError, type RunBody } from "../api/client";
 import { MessageList } from "../components/MessageList";
@@ -6,6 +7,7 @@ import { createLq, createPluginRegistry, PluginContext } from "../plugins/api";
 import { applyEvents, emptyView, type AgUiEvent } from "../state/reducer";
 import { createAppStore, type AppStore } from "../state/store";
 import { StoreProvider } from "../storeContext";
+import { deepActive, screen } from "../test/deepScreen";
 import { defaultConfig, fakeApi, readyStore, type FakeApi } from "../test/helpers";
 
 // Every card here is built from stored events in the shapes the server sends, so these tests
@@ -73,7 +75,9 @@ function show(events: AgUiEvent[], store: AppStore = readyStore()) {
 }
 
 const button = (name: string | RegExp) => screen.getByRole("button", { name }) as HTMLButtonElement;
-const card = (kind: string) => document.querySelector<HTMLElement>(`[data-lq-part~="widget-${kind}"]`)!;
+/** What a card shows, inside its shadow root. */
+const card = (kind: string) => host(kind)?.shadowRoot!.querySelector<HTMLElement>(".lq-mcp-card")!;
+const host = (kind: string) => document.querySelector<HTMLElement>(`[data-lq-part~="widget-${kind}"]`)!;
 
 /** Pretend every element whose class matches is taller than its box. */
 function overflowing() {
@@ -118,7 +122,7 @@ describe("approve", () => {
 
   it("args with html are inert", () => {
     show(paused([approve("k1", { args_text: '{"a": "<img src=x onerror=alert(1)>"}' })], ["k1"]));
-    expect(document.querySelector("img")).toBeNull();
+    expect(card("approve").querySelector("img")).toBeNull();
     expect(card("approve").textContent).toContain("<img src=x onerror=alert(1)>");
   });
 
@@ -177,17 +181,30 @@ describe("approve", () => {
 
   it("does not focus Approve, on arrival or after a failed answer", async () => {
     const { store } = show(paused([approve()], ["k1"]));
-    expect(card("approve").contains(document.activeElement)).toBe(false);
+    expect(card("approve").contains(deepActive())).toBe(false);
     store.setState({ answer: vi.fn(async () => (store.setState({ answerIssue: { id: "k1", kind: "refused" } }), false)) });
     button("Approve").focus();
     fireEvent.click(button("Approve"));
-    expect(document.activeElement).toBe(card("approve"));
+    expect(deepActive()).toBe(card("approve"));
     await screen.findByRole("alert");
-    expect(document.activeElement).toBe(card("approve"));
+    expect(deepActive()).toBe(card("approve"));
   });
 });
 
 describe("every card", () => {
+  it.each([
+    ["approve", approve()],
+    ["connect", connect()],
+    ["elicit", elicit({ mode: "confirm" })],
+  ])("shows nothing outside its shadow root: %s", (kind, events) => {
+    show(paused([events], ["k1"]));
+    expect(host(kind).childNodes).toHaveLength(0);
+    expect(host(kind).shadowRoot!.adoptedStyleSheets).toHaveLength(1);
+    // Its name comes from inside the same root: ids don't resolve across the boundary.
+    const ids = card(kind).getAttribute("aria-labelledby")!.split(" ");
+    expect(host(kind).shadowRoot!.getElementById(ids[0])!.textContent).toBeTruthy();
+  });
+
   it("answered cards show the choice, have no buttons, and keep the focus", async () => {
     const events = paused([approve()], ["k1"]);
     const { store } = show(events);
@@ -197,8 +214,23 @@ describe("every card", () => {
     expect(within(card("approve")).getByText("Rejected")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /approve|reject/i })).toBeNull();
     expect(card("approve").textContent).not.toMatch(/no longer waiting/);
-    expect(document.activeElement).toBe(card("approve"));
-    expect(screen.getByRole("log").contains(card("approve"))).toBe(true); // the live region
+    expect(deepActive()).toBe(card("approve"));
+    expect(screen.getByRole("log").contains(host("approve"))).toBe(true); // the live region
+  });
+
+  it("is there in full when the app scrolls to the end of a thread it opens", () => {
+    const seen: string[] = [];
+    const store = readyStore({ view: applyEvents(emptyView(), paused([approve()], ["k1"])), currentThreadId: "t1" });
+    function App() {
+      useLayoutEffect(() => void seen.push(card("approve")?.textContent ?? ""), []);
+      return <MessageList />;
+    }
+    render(
+      <StoreProvider store={store}>
+        <App />
+      </StoreProvider>,
+    );
+    expect(seen[0]).toContain("Approve");
   });
 
   it("several cards are open at once, with ordinary widgets too", () => {
@@ -253,8 +285,8 @@ describe("every card", () => {
 
   it("an agent-made approval or question is a plain tool row, never a card", () => {
     show(paused([call("k1", "loquent_approve", approveArgs(), { agentMade: true }), call("k2", "loquent_elicit", { mode: "confirm", message: "Hi" }, { agentMade: true })], ["k1", "k2"]));
-    expect(card("approve")).toBeNull();
-    expect(card("elicit")).toBeNull();
+    expect(host("approve")).toBeNull();
+    expect(host("elicit")).toBeNull();
     expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
     expect(document.querySelectorAll('[data-lq-part~="activity-tool"]')).toHaveLength(3);
   });
@@ -406,7 +438,7 @@ describe("what became of an answer", () => {
     fireEvent.click(button("Check again"));
     expect(await c().findByText("Approved")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Check again" })).toBeNull();
-    expect(document.activeElement).toBe(card("approve"));
+    expect(deepActive()).toBe(card("approve"));
     expect(api.startRun).toHaveBeenCalledOnce();
   });
 
@@ -472,6 +504,126 @@ describe("what became of an answer", () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  describe("a Stop that is still waiting", () => {
+    beforeEach(() => void vi.useFakeTimers());
+    afterEach(() => void vi.useRealTimers());
+    const running = stored([...events, started("r2"), result("k1", { approved: true })], "running", "r2");
+    const hanging = () =>
+      vi.fn(async function* (_b: RunBody, signal?: AbortSignal) {
+        await new Promise((_r, rej) => signal!.addEventListener("abort", () => rej(new DOMException("x", "AbortError"))));
+      });
+    const offline = async (): Promise<unknown> => Promise.reject(new TypeError("network"));
+    /** Approve, press Stop while the thread is read, and have that read fail. */
+    async function unsure() {
+      const { replies, thread } = slowThread();
+      const l = live({ startRun: throwing(new TypeError("network")), thread });
+      fireEvent.click(button("Approve"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      await act(() => l.store.getState().stop());
+      await act(async () => replies[0](offline()));
+      expect(c().getByText(/can.t tell yet/)).toBeTruthy();
+      return { ...l, thread };
+    }
+
+    it("cancels the run that Check again finds, also after another failed try", async () => {
+      const { api, thread } = await unsure();
+      thread.mockImplementation(offline);
+      fireEvent.click(button("Check again"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(c().getByText(/can.t tell yet/)).toBeTruthy();
+      thread.mockImplementation(async () => running);
+      fireEvent.click(button("Check again"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+      expect(c().getByText("Approved")).toBeTruthy();
+    });
+
+    it.each([
+      ["New chat", (s: AppStore) => s.getState().newThread()],
+      ["another message", (s: AppStore) => void s.getState().send("Something else", [])],
+    ])("is seen through after %s, even when nobody checked again", async (_n, go) => {
+      const { api, thread, store } = await unsure();
+      thread.mockImplementationOnce(offline).mockImplementation(async () => running);
+      act(() => go(store));
+      const { currentThreadId } = store.getState();
+      await act(() => vi.advanceTimersByTimeAsync(1100));
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+      expect(store.getState().currentThreadId).toBe(currentThreadId);
+      expect(store.getState().view.runId).not.toBe("r2");
+    });
+
+    it.each([
+      ["New chat", (s: AppStore) => s.getState().newThread()],
+      ["another thread", (s: AppStore) => void s.getState().openThread("t2")],
+    ])("is seen through after %s, before the server replied", async (_n, go) => {
+      const other = { ...stored([started("o1"), ...user("theirs"), finished()], "succeeded", "o1") };
+      const { api, store } = live({ startRun: hanging(), thread: vi.fn(async (id: string) => (id === "t2" ? other : running)) });
+      fireEvent.click(button("Approve"));
+      await act(() => store.getState().stop());
+      act(() => go(store));
+      await act(() => vi.advanceTimersByTimeAsync(4000));
+      expect(api.cancel).not.toHaveBeenCalled(); // the server still has a moment to reply
+      const { view, currentThreadId } = store.getState();
+      await act(() => vi.advanceTimersByTimeAsync(1100));
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+      expect(store.getState()).toMatchObject({ view, currentThreadId, busy: false, answerIssue: null, notice: null });
+    });
+
+    it("cancels as soon as the server replies after the user left", async () => {
+      let reply!: () => void;
+      const { api, store } = live({
+        startRun: vi.fn(async function* () {
+          await new Promise<void>((r) => (reply = r));
+          yield { seq: 1, event: started("r2") };
+        }),
+        thread: vi.fn(async () => running),
+      });
+      fireEvent.click(button("Approve"));
+      await act(() => store.getState().stop());
+      act(() => store.getState().newThread());
+      await act(async () => reply());
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(api.cancel).toHaveBeenCalledExactlyOnceWith("r2");
+      expect(store.getState().view.items).toEqual([]);
+    });
+
+    it("never cancels a run that is not the answer's", async () => {
+      const { api, thread, store } = await unsure();
+      thread.mockImplementation(async () => stored([...approved, started("r3"), ...user("u3")], "running", "r3"));
+      act(() => store.getState().newThread());
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(api.cancel).not.toHaveBeenCalled();
+    });
+
+    it("is over when the user comes back and approves again", async () => {
+      const { api, thread, store } = await unsure();
+      thread.mockImplementation(async () => stored());
+      act(() => store.getState().newThread());
+      await act(() => store.getState().openThread("t1"));
+      api.startRun.mockImplementation(hanging() as never);
+      fireEvent.click(button("Approve"));
+      thread.mockImplementation(async () => running);
+      await act(() => vi.advanceTimersByTimeAsync(4000));
+      expect(api.cancel).not.toHaveBeenCalled();
+    });
+
+    it("gives up after a while, and does nothing without a Stop", async () => {
+      const { api, thread, store } = await unsure();
+      thread.mockClear();
+      thread.mockImplementation(offline);
+      act(() => store.getState().newThread());
+      await act(() => vi.advanceTimersByTimeAsync(60_000));
+      expect(thread.mock.calls.length).toBeLessThan(15);
+      expect(api.cancel).not.toHaveBeenCalled();
+      cleanup();
+      const b = live({ startRun: hanging(), thread: vi.fn(async () => running) });
+      fireEvent.click(button("Approve"));
+      act(() => b.store.getState().newThread());
+      await act(() => vi.advanceTimersByTimeAsync(20_000));
+      expect(b.api.cancel).not.toHaveBeenCalled();
+    });
   });
 
   it("says why no answer is recorded: a lost connection, the server, or the user's own Stop", async () => {
@@ -746,7 +898,7 @@ describe("elicit", () => {
     expect(card("elicit").querySelector(".lq-mcp-legend")!.textContent).toBe("Text beside a coloured line is from web.");
     const hint = screen.getByText(/^In your time zone/);
     expect(hint.closest(".lq-mcp-said")).toBeNull();
-    const described = screen.getByLabelText("When").getAttribute("aria-describedby")!.split(" ").map((id) => document.getElementById(id)!.textContent);
+    const described = screen.getByLabelText("When").getAttribute("aria-describedby")!.split(" ").map((id) => host("elicit").shadowRoot!.getElementById(id)!.textContent);
     expect(described).toEqual(["Your local time", hint.textContent]);
   });
 
@@ -771,7 +923,7 @@ describe("elicit", () => {
     fireEvent.click(button("Send answer to web"));
     expect(answer).not.toHaveBeenCalled();
     expect(screen.getByText(/required/i)).toBeTruthy();
-    expect(document.activeElement).toBe(screen.getByLabelText(/City/));
+    expect(deepActive()).toBe(screen.getByLabelText(/City/));
     fireEvent.change(screen.getByLabelText(/City/), { target: { value: "Oslo" } });
     fireEvent.change(screen.getByLabelText(/Nights/), { target: { value: "9" } });
     fireEvent.click(button("Send answer to web"));
@@ -825,7 +977,7 @@ describe("elicit", () => {
 
   it("never renders a password input", () => {
     show(paused([form({ password: { type: "string", title: "Password", format: "password" } })], ["k1"]));
-    expect(document.querySelector('input[type="password"]')).toBeNull();
+    expect(card("elicit").querySelector('input[type="password"]')).toBeNull();
     expect(screen.getByLabelText("Password").getAttribute("autocomplete")).toBe("off");
   });
 

@@ -1,7 +1,44 @@
 /** What Loquent's own cards around MCP tool calls share. Server and model text is always text. */
-import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import controlsCss from "../styles/components/controls.css?inline";
+import mcpCss from "../styles/components/mcp.css?inline";
+import widgetCss from "../styles/components/widget.css?inline";
 import { AnswerIssueNote, Shell, useAnswer } from "./common";
 import type { CardProps } from "./registry";
+
+// Constructed, because a Content-Security-Policy never blocks that, unlike a <style> element.
+const sheet = new CSSStyleSheet();
+sheet.replaceSync(controlsCss + widgetCss + mcpCss);
+
+/**
+ * A card's place on the page, with everything it shows in a shadow root: no CSS from outside
+ * can hide or cover a part of what the user is asked (see mcp.css). The root is open, for the
+ * app to find the focus in it. What names or describes something must be in there too, because
+ * ids don't resolve across the boundary; live regions and the keyboard do cross it.
+ */
+function Isolated({ widget, children }: { widget: string; children: ReactNode }) {
+  const [inside] = useState(() => document.createElement("div"));
+  // The host comes first, so its ref runs before the layout effects of the content, which
+  // measure it, and of the app, which scrolls to its end: all in the commit that adds the card.
+  const host = useCallback(
+    (el: HTMLElement | null) => {
+      if (!el) return;
+      const root = el.shadowRoot ?? el.attachShadow({ mode: "open" });
+      root.adoptedStyleSheets = [sheet];
+      root.append(inside);
+    },
+    [inside],
+  );
+  return (
+    <>
+      <Shell widget={widget} ref={host}>
+        {null}
+      </Shell>
+      {createPortal(children, inside)}
+    </>
+  );
+}
 
 /**
  * A card's answer. Sending moves the focus to the card itself, which stays when its buttons go,
@@ -46,32 +83,34 @@ export function Card({
 }) {
   const id = useId();
   return (
-    <Shell widget={widget} className="lq-widget lq-mcp-card" ref={card.ref} tabIndex={-1} role="group" aria-labelledby={`${id}-title ${id}-facts`}>
-      {band && <p className="lq-mcp-band">{band}</p>}
-      <p className="lq-widget-message lq-mcp-title" id={`${id}-title`}>
-        {title}
-      </p>
-      {facts.length > 0 && (
-        <dl className="lq-widget-values lq-mcp-facts" id={`${id}-facts`}>
-          {facts.map(([label, value]) => (
-            <div key={label}>
-              <dt>{label}</dt>
-              <dd>
-                <bdi>{value}</bdi>
-              </dd>
-            </div>
-          ))}
-        </dl>
-      )}
-      {children}
-      {closed && <p className="lq-widget-pending">This is no longer waiting for an answer.</p>}
-      {card.error && (
-        <p className="lq-widget-error" role="alert">
-          {card.error}
+    <Isolated widget={widget}>
+      <div className={`lq-mcp-card is-${widget}`} ref={card.ref} tabIndex={-1} role="group" aria-labelledby={`${id}-title ${id}-facts`}>
+        {band && <p className="lq-mcp-band">{band}</p>}
+        <p className="lq-widget-message lq-mcp-title" id={`${id}-title`}>
+          {title}
         </p>
-      )}
-      {!card.answered && <AnswerIssueNote id={card.id} onCheck={() => card.ref.current?.focus({ preventScroll: true })} />}
-    </Shell>
+        {facts.length > 0 && (
+          <dl className="lq-widget-values lq-mcp-facts" id={`${id}-facts`}>
+            {facts.map(([label, value]) => (
+              <div key={label}>
+                <dt>{label}</dt>
+                <dd>
+                  <bdi>{value}</bdi>
+                </dd>
+              </div>
+            ))}
+          </dl>
+        )}
+        {children}
+        {closed && <p className="lq-widget-pending">This is no longer waiting for an answer.</p>}
+        {card.error && (
+          <p className="lq-widget-error" role="alert">
+            {card.error}
+          </p>
+        )}
+        {!card.answered && <AnswerIssueNote id={card.id} onCheck={() => card.ref.current?.focus({ preventScroll: true })} />}
+      </div>
+    </Isolated>
   );
 }
 
@@ -103,7 +142,7 @@ export function ScrollBox({ label, mono, children }: { label: string; mono?: boo
   }, [children]);
   return (
     <div className="lq-mcp-quote">
-      <p className="lq-io-label" id={id}>
+      <p className="lq-mcp-label" id={id}>
         {label}
       </p>
       <pre ref={ref} className={mono ? "is-mono" : undefined} dir={mono ? "ltr" : "auto"} role="group" aria-labelledby={id} tabIndex={over ? 0 : undefined}>

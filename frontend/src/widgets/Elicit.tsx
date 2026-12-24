@@ -26,7 +26,7 @@ function FormBody({ item, fields, server, disabled, send }: Answering & { item: 
       noValidate
       onSubmit={(e) => {
         e.preventDefault();
-        const { values, invalid } = form.read();
+        const { values, invalid } = form.read(e.currentTarget);
         if (values) send({ action: "accept", values });
         else invalid?.focus();
       }}

@@ -18,9 +18,9 @@ export function Form({ item, args, fields, interactive }: { item: WidgetItem; ar
     );
   }
 
-  const onSubmit = () => {
+  const onSubmit = (el: HTMLFormElement) => {
     if (disabled) return;
-    const { values } = form.read();
+    const { values } = form.read(el);
     if (values) submit({ values });
   };
 
@@ -30,7 +30,7 @@ export function Form({ item, args, fields, interactive }: { item: WidgetItem; ar
         noValidate
         onSubmit={(e) => {
           e.preventDefault();
-          onSubmit();
+          onSubmit(e.currentTarget);
         }}
       >
         <fieldset className="lq-widget-group" disabled={!interactive || disabled}>

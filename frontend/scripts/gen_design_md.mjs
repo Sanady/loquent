@@ -88,7 +88,7 @@ function palette({ THEMES, THEME_LABEL, THEME_SCHEME, COLOR_TOKENS, THEME_TOKENS
   return out.join("\n");
 }
 
-function contract({ STYLE_CONTRACT_VERSION, PART_SELECTOR, PARTS, PART_TARGETS, SCALE_TOKENS, STATES, ROOT_ATTRIBUTES, THEME_IDS, FIXED_IN_MCP_CARDS }) {
+function contract({ STYLE_CONTRACT_VERSION, PART_SELECTOR, PARTS, PART_TARGETS, SCALE_TOKENS, STATES, ROOT_ATTRIBUTES, THEME_IDS }) {
   const out = [
     `Contract version: **${STYLE_CONTRACT_VERSION}**. Select a part with \`${PART_SELECTOR}\`.`,
     "",
@@ -116,18 +116,17 @@ function contract({ STYLE_CONTRACT_VERSION, PART_SELECTOR, PARTS, PART_TARGETS, 
     "",
     THEME_IDS.map((t) => `\`${t}\``).join(", "),
     "",
-    "#### Fixed in the MCP cards",
+    "#### The MCP cards",
     "",
-    "Your CSS can't change these on `widget-approve`, `widget-connect` and `widget-elicit`, or on any",
-    "element inside them (except icons, `<option>` and text for screen readers only):",
+    "`widget-approve`, `widget-connect` and `widget-elicit` ask the user to approve something, so no",
+    "outside CSS reaches them: what they show is in a shadow root, and the element that carries the",
+    "part fixes its own properties too. Style the inside of these cards with tokens only. To place a",
+    "card, style what is around it. CSS that hides, moves or covers a whole card still works.",
     "",
-    FIXED_IN_MCP_CARDS.map((p) => `\`${p}\``).join(", "),
-    "",
-    "Their colours still come from the theme tokens, which are the theme author's trusted choice:",
-    "nothing stops tokens that don't contrast, and with those these cards can be unreadable. If you",
-    "set colour tokens, check that `text` and `text-muted` have a contrast of at least 4.5:1 on",
-    "`surface`, `surface-raised` and `code-bg`, `danger` on `surface-raised`, and `accent-text` on",
-    "`accent` and `accent-hover`.",
+    "The tokens are the theme author's trusted choice: nothing stops tokens that don't contrast, and",
+    "with those these cards can be unreadable. If you set colour tokens, check that `text` and",
+    "`text-muted` have a contrast of at least 4.5:1 on `surface`, `surface-raised` and `code-bg`,",
+    "`danger` on `surface-raised`, and `accent-text` on `accent` and `accent-hover`.",
     "",
   ];
   return out.join("\n");

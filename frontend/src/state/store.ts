@@ -55,6 +55,8 @@ export interface AnswerIssue {
   kind: "refused" | "open" | "unsure";
   /** With "open": what came between, if known. */
   why?: "lost" | "server" | "stopped";
+  /** With "unsure": the user pressed Stop, so the run it started, if any, is to be cancelled. */
+  stop?: boolean;
 }
 
 export interface AppState {
@@ -225,13 +227,23 @@ export function createAppStore(
   // An answer whose fate is not known yet (sent, or being looked up), and whether the user
   // pressed Stop since. `stop` may change during any await: read it when it is needed.
   interface Unsettled {
+    /** The call answered. */
+    id: string;
     stop: boolean;
+    /** The server has not replied to the answer yet; after that the thread is read. */
+    sending: boolean;
     giveUp?: ReturnType<typeof setTimeout>;
   }
   let unsettled: Unsettled | null = null;
   const settled = (u: Unsettled | null = unsettled) => {
     clearTimeout(u?.giveUp);
     if (unsettled === u) unsettled = null;
+  };
+  // The newest attempt to answer each call: an older one no longer decides about its run.
+  const attempts = new Map<string, Unsettled>();
+  const unsettle = (u: Unsettled) => {
+    attempts.set(u.id, u);
+    return (unsettled = u);
   };
   // The call whose answer is being sent.
   let answering: string | null = null;
@@ -260,6 +272,42 @@ export function createAppStore(
       let timer: ReturnType<typeof setTimeout>;
       const late = new Promise<never>((_r, reject) => (timer = setTimeout(() => reject(new Error("timeout")), READ_WAIT_MS)));
       return Promise.race([api.thread(id), late]).finally(() => clearTimeout(timer));
+    }
+
+    /**
+     * The user pressed Stop and then left (or went on with something else) before the run of
+     * their answer was known: find it and cancel it, without touching the view. Only the run
+     * that holds this very answer: the thread may have a newer one that the user wants.
+     */
+    async function stopLeft(threadId: string, id: string, mine = attempts.get(id)) {
+      for (const until = Date.now() + READ_WAIT_MS; attempts.get(id) === mine; await sleep(POLL_MS)) {
+        try {
+          const { events, last_run: run } = await readAgain(threadId);
+          if (attempts.get(id) !== mine) return;
+          const started = events.map((e) => e.type).lastIndexOf("RUN_STARTED");
+          const answered = events.map((e) => e.type === "TOOL_CALL_RESULT" && e.toolCallId === id).lastIndexOf(true);
+          if (run?.status === "running" && answered > started) await api.cancel(run.id);
+          if (answered >= 0) return;
+          // Not stored yet: it may still be on its way.
+        } catch (e) {
+          if (e instanceof ApiError && e.status < 500) return;
+        }
+        if (Date.now() + POLL_MS > until) return;
+      }
+    }
+
+    /** Stop following the open thread, which is about to go. A Stop still waiting is seen through. */
+    function leave() {
+      gen++;
+      const { currentThreadId: threadId, answerIssue: issue } = get();
+      const waiting = unsettled;
+      if (waiting?.stop && waiting.sending) unsettled = null; // `consume` goes on, until `giveUp`
+      else {
+        settled();
+        abort?.abort();
+        const id = waiting ? waiting.stop && waiting.id : issue?.stop && issue.id;
+        if (threadId && id) void stopLeft(threadId, id);
+      }
     }
 
     function finalize(status: RunStatus) {
@@ -315,8 +363,14 @@ export function createAppStore(
       let first = true;
       const { thread_id: threadId, input } = body;
       const answer = threadId && input.type === "tool_result" ? { threadId, id: input.tool_call_id, value: input.answer } : null;
-      const mine: Unsettled = { stop: false };
-      if (answer) unsettled = mine;
+      const mine: Unsettled = { id: answer?.id ?? "", stop: false, sending: true };
+      if (answer) unsettle(mine);
+      /** The user left before the server replied. */
+      const left = () => {
+        clearTimeout(mine.giveUp);
+        if (first && answer && mine.stop) void stopLeft(answer.threadId, answer.id, mine);
+        return !first;
+      };
       try {
         for await (const { seq, event } of api.startRun(body, ac.signal)) {
           if (myGen !== gen || ac.signal.aborted) break;
@@ -346,7 +400,7 @@ export function createAppStore(
           if (event.type === "RUN_STARTED" && tid && get().currentThreadId === null) set({ currentThreadId: tid });
         }
       } catch (e) {
-        if (myGen !== gen) return !first;
+        if (myGen !== gen) return left();
         if (first && answer) return await settleAnswer(answer, myGen, e, mine);
         if (ac.signal.aborted) return false;
         if (e instanceof ApiError) {
@@ -355,7 +409,7 @@ export function createAppStore(
         }
         // anything else is a dropped connection: fall through to polling
       }
-      if (myGen !== gen) return !first;
+      if (myGen !== gen) return left();
       if (first && answer) return await settleAnswer(answer, myGen, null, mine);
       if (ac.signal.aborted) return !first;
       if (!terminal) {
@@ -415,6 +469,7 @@ export function createAppStore(
      */
     async function settleAnswer(answer: { threadId: string; id: string; value: unknown }, myGen: number, why: unknown, mine: Unsettled): Promise<boolean> {
       const { threadId, id, value } = answer;
+      mine.sending = false;
       const error = why instanceof ApiError && why.status < 500 ? why : null;
       const invalid = error?.code === "invalid_answer";
       const conflict = error?.status === 409;
@@ -426,14 +481,13 @@ export function createAppStore(
       const refused = error && (read || !invalid);
       if (refused) fail(error, myGen);
       const between = mine.stop ? "stopped" : why instanceof ApiError ? "server" : "lost";
-      set({ answerIssue: refused ? { id, kind: "refused" } : read ? { id, kind: "open", why: between } : { id, kind: "unsure" } });
+      set({ answerIssue: refused ? { id, kind: "refused" } : read ? { id, kind: "open", why: between } : { id, kind: "unsure", ...(mine.stop ? { stop: true } : {}) } });
       return false;
     }
 
     async function openThreadImpl(id: string, quiet: boolean) {
-      const myGen = ++gen;
-      settled();
-      abort?.abort();
+      leave();
+      const myGen = gen;
       const token = ++runToken;
       busyToken = token; // hold the guard while the thread loads
       const unhold = () => {
@@ -527,6 +581,8 @@ export function createAppStore(
       busyToken = token;
       const ac = new AbortController();
       abort = ac;
+      const { currentThreadId: at, answerIssue: issue } = get();
+      if (!keepIssue && at && issue?.stop) void stopLeft(at, issue.id);
       set({ starting: true, busy: true, ...(keepIssue ? {} : { answerIssue: null }) });
       const release = () => {
         if (busyToken === token) {
@@ -625,6 +681,7 @@ export function createAppStore(
         }
         gen++;
         settled();
+        attempts.clear(); // signed out, nothing can be looked up or cancelled any more
         busyToken = null;
         abort?.abort();
         set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null });
@@ -679,10 +736,8 @@ export function createAppStore(
       openThread: (id) => openThreadImpl(id, false),
 
       newThread() {
-        gen++;
-        settled();
+        leave();
         busyToken = null;
-        abort?.abort();
         set({ currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null });
       },
 
@@ -718,13 +773,14 @@ export function createAppStore(
         if (issue?.kind !== "unsure") return;
         await exclusive(async (myGen, threadId) => {
           if (!threadId) return false;
-          const mine: Unsettled = (unsettled = { stop: false });
+          const mine = unsettle({ id: issue.id, stop: issue.stop === true, sending: false });
           const read = await showStored(threadId, myGen, mine);
           settled(mine);
+          if (read === false) set({ answerIssue: { ...issue, ...(mine.stop ? { stop: true } : {}) } });
           if (!read) return false;
           const item = get().view.items.find((i) => i.kind === "widget" && i.id === issue.id);
           const answered = item?.kind === "widget" && item.answer !== undefined;
-          set({ answerIssue: answered ? null : { id: issue.id, kind: "open" } });
+          set({ answerIssue: answered ? null : { id: issue.id, kind: "open", ...(mine.stop ? { why: "stopped" } : {}) } });
           return answered;
         }, true);
       },

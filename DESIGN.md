@@ -191,7 +191,8 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   stay outside it, and names and hosts wrap, never cut. A question also has a `warning`-tinted
   band across the top that names the server and stays in view while a long form scrolls, so it
   can't be taken for an approval; the server's own labels and descriptions carry a line in the
-  same tint, Loquent's hints and errors don't.
+  same tint, Loquent's hints and errors don't. What a card shows is in a shadow root, so tokens
+  restyle it and other CSS doesn't.
 - **Composer.** A single `surface` card holding pending files, the textarea and the attach and
   send buttons. It gains an accent focus halo while the textarea is focused.
 - **Appearance panel.** A modal sheet from the right edge (full width on narrow screens) on
@@ -301,9 +302,9 @@ Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 | `widget-confirm` | Kind token on the widget element for a confirm widget. |
 | `widget-select` | Kind token on the widget element for a select widget. |
 | `widget-form` | Kind token on the widget element for a form widget. |
-| `widget-approve` | Kind token on the widget element for the card that asks to approve an MCP tool call. |
-| `widget-connect` | Kind token on the widget element for the card that asks the user to connect an account to an MCP server. |
-| `widget-elicit` | Kind token on the widget element for a question an MCP server asks in the middle of a tool call. |
+| `widget-approve` | Kind token on the widget element for the card that asks to approve an MCP tool call. Its content is in a shadow root: only tokens reach it. |
+| `widget-connect` | Kind token on the widget element for the card that asks the user to connect an account to an MCP server. Its content is in a shadow root: only tokens reach it. |
+| `widget-elicit` | Kind token on the widget element for a question an MCP server asks in the middle of a tool call. Its content is in a shadow root: only tokens reach it. |
 | `error` | An error item in the conversation. data-lq-state=error. |
 | `composer` | The composer card: the visible box around the pending files, the input and its buttons (inside the message form). |
 | `composer-input` | The message textarea. |
@@ -335,18 +336,17 @@ Contract version: **1.1.0**. Select a part with `[data-lq-part~="<name>"]`.
 
 `graphite`, `graphite-dark`, `editorial`, `midnight`
 
-#### Fixed in the MCP cards
+#### The MCP cards
 
-Your CSS can't change these on `widget-approve`, `widget-connect` and `widget-elicit`, or on any
-element inside them (except icons, `<option>` and text for screen readers only):
+`widget-approve`, `widget-connect` and `widget-elicit` ask the user to approve something, so no
+outside CSS reaches them: what they show is in a shadow root, and the element that carries the
+part fixes its own properties too. Style the inside of these cards with tokens only. To place a
+card, style what is around it. CSS that hides, moves or covers a whole card still works.
 
-`-webkit-line-clamp`, `-webkit-text-fill-color`, `background`, `box-sizing`, `clip-path`, `color`, `content-visibility`, `display`, `filter`, `flex-wrap`, `float`, `font-size`, `grid-template-columns`, `height`, `letter-spacing`, `line-height`, `mask`, `max-height`, `max-width`, `min-width`, `opacity`, `overflow`, `overflow-wrap`, `pointer-events`, `position`, `rotate`, `scale`, `text-indent`, `text-overflow`, `top`, `transform`, `translate`, `visibility`, `white-space`, `width`, `word-break`, `z-index`, `zoom`
-
-Their colours still come from the theme tokens, which are the theme author's trusted choice:
-nothing stops tokens that don't contrast, and with those these cards can be unreadable. If you
-set colour tokens, check that `text` and `text-muted` have a contrast of at least 4.5:1 on
-`surface`, `surface-raised` and `code-bg`, `danger` on `surface-raised`, and `accent-text` on
-`accent` and `accent-hover`.
+The tokens are the theme author's trusted choice: nothing stops tokens that don't contrast, and
+with those these cards can be unreadable. If you set colour tokens, check that `text` and
+`text-muted` have a contrast of at least 4.5:1 on `surface`, `surface-raised` and `code-bg`,
+`danger` on `surface-raised`, and `accent-text` on `accent` and `accent-hover`.
 
 <!-- gen:contract:end -->
 
@@ -367,11 +367,10 @@ enough, and so is `:root { --lq-accent: ... }`. The full precedence, strongest f
    `::placeholder`. `!important` reverses layer order, so the
    first layer's `!important` beats every later layer and all unlayered CSS, `!important` or
    not. A locked token (and the tokens derived from it) keeps its brand or theme value.
-2. Unlayered developer and user CSS, except on the MCP cards: `lq.components` sets the
-   properties that could hide what a card says (listed above under "Fixed in the MCP cards") as
-   `!important` there. A rule like `pre { white-space: pre; overflow: hidden }` would otherwise
-   cut off the arguments a user approves. Restyle these cards with tokens, and with borders,
-   margins, padding, shadows and fonts.
+2. Unlayered developer and user CSS. It doesn't reach the inside of the MCP cards, which are
+   drawn in a shadow root: a rule like `pre { white-space: pre; overflow: hidden }` would
+   otherwise cut off the arguments a user approves, and an overlay on every button could turn a
+   click on them into an approval. Restyle these cards with tokens.
 3. `lq.utilities`.
 4. `lq.prefs`: the user's appearance prefs (the accent family), written at runtime into
    `<style id="lq-prefs">`.

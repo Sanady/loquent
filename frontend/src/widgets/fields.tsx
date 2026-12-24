@@ -199,8 +199,6 @@ export function Values({ fields, values }: { fields: Field[]; values: unknown })
 
 // ---------- state and inputs ----------
 
-const inputOf = (id: string) => document.getElementById(id) as HTMLInputElement | null;
-
 /** The draft of a form and its errors. Maps, because a server picks the names. */
 export function useFields(itemId: string, fields: Field[]) {
   const [draft, setDraft] = useState<ReadonlyMap<string, string | boolean>>(() => new Map(fields.flatMap((f) => (f.initial === undefined ? [] : [[f.key, f.initial] as const]))));
@@ -212,13 +210,15 @@ export function useFields(itemId: string, fields: Field[]) {
     setErrors((e) => (e.has(key) ? new Map([...e].filter(([k]) => k !== key)) : e));
   };
 
-  /** The values, or null after showing what is wrong; `invalid` is the first such input. */
-  const read = (): { values: Record<string, Value> | null; invalid?: HTMLElement | null } => {
+  /** The values in `form`, or null after showing what is wrong; `invalid` is the first such input. */
+  const read = (form: HTMLFormElement): { values: Record<string, Value> | null; invalid?: HTMLElement | null } => {
+    // Not document.getElementById: the form may be in a shadow root.
+    const inputOf = (f: Field) => [...form.elements].find((el): el is HTMLInputElement => el.id === idOf(f));
     const errs = new Map<string, string>();
     const values: [string, Value][] = [];
     for (const f of fields) {
       // Half a date, say: the input's value is "" then, and must not pass for an empty field.
-      const bad = inputOf(idOf(f))?.validity?.badInput === true;
+      const bad = inputOf(f)?.validity?.badInput === true;
       const r: Checked = bad ? { error: "This is not a complete value." } : check(f, draft.get(f.key));
       if (r.error) errs.set(f.key, r.error);
       else if (!r.omit) values.push([f.name, r.value!]);
@@ -226,7 +226,7 @@ export function useFields(itemId: string, fields: Field[]) {
     setErrors(errs);
     const first = fields.find((f) => errs.has(f.key));
     // fromEntries, because assigning to a name like __proto__ would not add it.
-    return first ? { values: null, invalid: inputOf(idOf(first)) } : { values: Object.fromEntries(values) };
+    return first ? { values: null, invalid: inputOf(first) } : { values: Object.fromEntries(values) };
   };
 
   return { fields, draft, errors, idOf, set, read };

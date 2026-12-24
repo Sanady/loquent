@@ -1,5 +1,4 @@
 import { describe, expect, it } from "vitest";
-import { FIXED_IN_MCP_CARDS } from "./parts";
 import mainSrc from "./main.tsx?raw";
 import mathSrc from "./components/richText/math.ts?raw";
 
@@ -13,8 +12,8 @@ const oldNameRe = new RegExp(`(?:${OLD_NAMES.join("|")})(?![\\w-])`);
 
 const COMPONENT_CSS = import.meta.glob<string>("./styles/components/*.css", { query: "?raw", import: "default", eager: true });
 
-const SHELL_FILES = ["shell", "sidebar", "header", "composer", "empty", "login", "drawer", "appearance"];
-const CONVERSATION_FILES = ["message", "markdown", "code", "activity", "widget", "mcp", "error", "attachment"];
+const SHELL_FILES = ["shell", "controls", "sidebar", "header", "composer", "empty", "login", "drawer", "appearance"];
+const CONVERSATION_FILES = ["message", "markdown", "code", "activity", "widget", "error", "attachment"];
 
 const files = () => Object.entries(COMPONENT_CSS).map(([path, css]) => [path.replace(/^.*\//, ""), css] as const);
 const stripComments = (css: string) => css.replace(/\/\*[\s\S]*?\*\//g, "");
@@ -71,6 +70,7 @@ describe("component css", () => {
 
   it("all component css is layered", () => {
     for (const [name, css] of files()) {
+      if (name === "mcp.css") continue; // not on the page: see below
       expect(stripComments(css).trimStart(), name).toMatch(/^@layer lq\.components\s*\{/);
     }
   });
@@ -80,7 +80,7 @@ describe("component css", () => {
       const css = withoutVarFallbacks(stripComments(raw));
       expect(css, `${name}: hex color`).not.toMatch(/#[0-9a-fA-F]{3,8}\b/);
       expect(css, `${name}: color function`).not.toMatch(/\b(?:rgba?|hsla?|hwb|lab|lch|oklab|oklch|color)\(/);
-      if (name !== "mcp.css") expect(css, `${name}: !important`).not.toMatch(/!\s*important/);
+      expect(name === "mcp.css" ? css.replace(/:host[^{]*\{[^}]*\}/g, "") : css, `${name}: !important`).not.toMatch(/!\s*important/);
       for (const [prop, value] of declarations(css)) {
         // Named colors as values (property names like white-space are not values).
         if (!prop.startsWith("--")) {
@@ -105,21 +105,16 @@ describe("component css", () => {
     }
   });
 
-  it("mcp.css fixes exactly the properties the contract names, on the MCP cards only", () => {
+  it("mcp.css is for the cards' shadow roots only, and lets nothing set their host", () => {
+    expect(mainSrc).not.toContain("mcp.css");
     const css = stripComments(COMPONENT_CSS["./styles/components/mcp.css"]);
-    const fixed = new Set<string>();
-    for (const [, selector, body] of css.matchAll(/([^{};]+)\{([^{}]*)\}/g)) {
-      for (const [, prop] of body.matchAll(/([\w-]+)\s*:[^;]*!important/g)) {
-        fixed.add(prop);
-        expect(selector.trim(), prop).toMatch(/^\.lq-mcp-card\b/);
-      }
+    const hosts = [...css.matchAll(/(:host[^{]*)\{([^}]*)\}/g)];
+    expect(hosts.map((m) => m[1].replace(/\s+/g, " ").trim())).toEqual([":host", ":host::before, :host::after", ":host::selection"]);
+    for (const [, selector, body] of hosts) {
+      const all = body.split(";").map((d) => d.trim()).filter(Boolean);
+      expect(all[0], selector).toBe("all: initial !important");
+      for (const d of all) expect(d, selector).toMatch(/ !important$/);
     }
-    expect([...fixed].sort()).toEqual([...FIXED_IN_MCP_CARDS]);
-    // Fixed on every element, not just somewhere: the rules for all of them name each property.
-    // e2e/mcp.spec.ts checks the built CSS.
-    const every = "\\.lq-mcp-card :where\\(:not\\([^)]*\\)\\)";
-    const all = [...css.matchAll(new RegExp(`(?:\\.lq-mcp-card,\\s*${every}|${every},\\s*\\.lq-mcp-card)\\s*\\{([^{}]*)\\}`, "g"))].map((m) => m[1]).join("");
-    expect([...all.matchAll(/([\w-]+)\s*:[^;]*!important/g)].map((m) => m[1]).sort()).toEqual([...FIXED_IN_MCP_CARDS]);
   });
 
   it("text-subtle colors non-text decoration only (chevrons, icons), never text", () => {

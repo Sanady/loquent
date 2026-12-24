@@ -110,54 +110,6 @@ export const STATES = [
 
 export type StateValue = "streaming" | "running" | "done" | "error" | "stopped";
 
-/**
- * CSS properties that are fixed on and inside Loquent's MCP cards (`widget-approve`,
- * `widget-connect`, `widget-elicit`): styles/components/mcp.css sets them !important in its
- * layer, so other CSS, !important or not, can't hide what the user is asked or by whom. Each
- * is fixed on every element, except icons, <option> and text for screen readers only.
- * Restyle the cards with tokens, and with every property that is not listed.
- */
-export const FIXED_IN_MCP_CARDS: readonly string[] = [
-  "-webkit-line-clamp",
-  "-webkit-text-fill-color",
-  "background",
-  "box-sizing",
-  "clip-path",
-  "color",
-  "content-visibility",
-  "display",
-  "filter",
-  "flex-wrap",
-  "float",
-  "font-size",
-  "grid-template-columns",
-  "height",
-  "letter-spacing",
-  "line-height",
-  "mask",
-  "max-height",
-  "max-width",
-  "min-width",
-  "opacity",
-  "overflow",
-  "overflow-wrap",
-  "pointer-events",
-  "position",
-  "rotate",
-  "scale",
-  "text-indent",
-  "text-overflow",
-  "top",
-  "transform",
-  "translate",
-  "visibility",
-  "white-space",
-  "width",
-  "word-break",
-  "z-index",
-  "zoom",
-];
-
 /** The theme ids `data-lq-theme` takes (and `default_theme` / `themes` in the config). */
 export const THEME_IDS = THEMES;
 
@@ -208,9 +160,9 @@ export const PART_TARGETS: Record<PartName, string> = {
   "widget-confirm": "Kind token on the widget element for a confirm widget.",
   "widget-select": "Kind token on the widget element for a select widget.",
   "widget-form": "Kind token on the widget element for a form widget.",
-  "widget-approve": "Kind token on the widget element for the card that asks to approve an MCP tool call.",
-  "widget-connect": "Kind token on the widget element for the card that asks the user to connect an account to an MCP server.",
-  "widget-elicit": "Kind token on the widget element for a question an MCP server asks in the middle of a tool call.",
+  "widget-approve": "Kind token on the widget element for the card that asks to approve an MCP tool call. Its content is in a shadow root: only tokens reach it.",
+  "widget-connect": "Kind token on the widget element for the card that asks the user to connect an account to an MCP server. Its content is in a shadow root: only tokens reach it.",
+  "widget-elicit": "Kind token on the widget element for a question an MCP server asks in the middle of a tool call. Its content is in a shadow root: only tokens reach it.",
   error: "An error item in the conversation. data-lq-state=error.",
   composer: "The composer card: the visible box around the pending files, the input and its buttons (inside the message form).",
   "composer-input": "The message textarea.",

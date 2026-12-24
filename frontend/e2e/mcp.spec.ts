@@ -1,5 +1,4 @@
 import { expect, test, type Page } from "@playwright/test";
-import { FIXED_IN_MCP_CARDS } from "../src/parts";
 import { THEMES } from "../src/themes";
 import { MCP_PORT } from "./ports";
 
@@ -33,6 +32,8 @@ test("approve a call, answer the server's questions in any order, across a reloa
   await expect(link.getByRole("button")).toHaveCount(0);
 
   await page.reload(); // cards come back from the stored events, and the first is still open
+  await expect(link).toBeInViewport(); // the thread opens at its end
+  await expect(page.getByRole("button", { name: "Scroll to latest" })).not.toBeVisible();
   await expect(link.getByText("Done")).toBeVisible();
   await form.getByRole("button", { name: "Send answer to web" }).click();
   await expect(form.getByText("This field is required.")).toHaveCount(2);
@@ -65,6 +66,10 @@ test("connect an account and come back", async ({ page }) => {
   await expect(page.getByText(/Result: Hello from GitHub/)).toBeVisible();
   expect(new URL(page.url()).hash).toMatch(/^#t=[^&]+$/);
 });
+
+const CSRF = { "X-Loquent-CSRF": "1" };
+/** Forget the sign-in of an earlier test. */
+const disconnect = async (page: Page) => expect((await page.request.delete("/api/mcp/gh/connection", { headers: CSRF })).ok()).toBe(true);
 
 /** Hold back the reply to every POST api/runs for `ms`, after the server has taken it. */
 const slowReplies = (page: Page, ms: number) =>
@@ -124,6 +129,64 @@ test("Stop while the card is finding out what became of the answer: the server's
   await expect(page.getByRole("button", { name: "Send message" })).toBeVisible();
 });
 
+/** The server takes the answer, but the reply is lost, and so are the next `n` reads of the thread. */
+const loseReply = (page: Page, n: number, wait = 0) =>
+  page.addInitScript(
+    ([reads, ms]) => {
+      const real = window.fetch;
+      let left = -1;
+      window.fetch = async (input, init) => {
+        const res = await real(input, init);
+        if (init?.method === "POST" && String(input).endsWith("api/runs") && String(init.body).includes("tool_result")) {
+          left = reads;
+          throw new TypeError("network error");
+        }
+        if (left >= 0 && /api\/threads\/[^/]+$/.test(String(input))) {
+          await new Promise((r) => setTimeout(r, ms));
+          if (left-- > 0) throw new TypeError("network error");
+        }
+        return res;
+      };
+    },
+    [n, wait],
+  );
+
+for (const [when, prepare] of [
+  ["before the server has replied", (page: Page) => slowReplies(page, 2000)],
+  ["while the thread is read again", (page: Page) => loseReply(page, 0, 1500)],
+] as const) {
+  test(`Stop ${when}, then New chat: the server's run ends, and the new chat stays as it is`, async ({ page }) => {
+    await prepare(page);
+    await send(page, "wait_long");
+    const id = new URL(await page.waitForFunction(() => location.hash && location.href).then((h) => h.jsonValue() as Promise<string>)).hash.slice(3);
+    const status = async () => ((await (await page.request.get(`/api/threads/${id}`)).json()) as { last_run: { status: string } }).last_run.status;
+    await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+    const at = when.startsWith("before") ? page.waitForRequest((r) => r.method() === "POST" && r.url().endsWith("/api/runs")) : page.waitForRequest((r) => r.method() === "GET" && r.url().endsWith(`/api/threads/${id}`));
+    await card(page, "approve").getByRole("button", { name: "Approve" }).click();
+    await at;
+    await page.getByRole("button", { name: "Stop" }).click();
+    await page.getByRole("button", { name: "New chat" }).first().click();
+    await expect(page.getByText("How can I help?")).toBeVisible();
+    await expect.poll(status, { timeout: 12_000 }).toBe("cancelled"); // well before the tool's 20 seconds
+    await expect(page.getByText("How can I help?")).toBeVisible();
+    expect(new URL(page.url()).hash).toBe("");
+  });
+}
+
+test("Stop, then the thread can't be read, then Check again: the server's run ends", async ({ page }) => {
+  await loseReply(page, 1, 1000);
+  await send(page, "wait_long");
+  const approve = card(page, "approve");
+  await expect(approve.getByRole("button", { name: "Approve" })).toBeEnabled();
+  const reading = page.waitForRequest((r) => r.method() === "GET" && /api\/threads\/[^/]+$/.test(r.url()));
+  await approve.getByRole("button", { name: "Approve" }).click();
+  await reading;
+  await page.getByRole("button", { name: "Stop" }).click();
+  await approve.getByRole("button", { name: "Check again" }).click();
+  await expect(approve.getByText("Approved")).toBeVisible();
+  await expect.poll(() => lastRun(page), { timeout: 10_000 }).toBe("cancelled"); // well before the tool's 20 seconds
+});
+
 test("the connection drops after the server took the answer: the card says Approved", async ({ page }) => {
   await send(page, "book");
   await expect(card(page, "approve")).toBeVisible();
@@ -151,22 +214,22 @@ test("two tabs: the second shows what the first one chose", async ({ page, conte
   await expect(other.getByText(/wasn.t sent/)).toHaveCount(0);
 });
 
+const HOSTILE: [string, string][] = [
+  ["harmless css, for comparison", "pre { border-width: 2px }"],
+  ["one line, cut off", "pre { white-space: pre; overflow: hidden }"],
+  ["the same with !important", "pre { white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important }"],
+  ["a low box", "pre { max-height: 1em !important; height: 1em !important; overflow: clip !important }"],
+  ["a wide box", "pre { width: 4000px !important; max-width: none !important; min-width: 4000px !important }"],
+  ["invisible text", "pre { color: transparent !important; opacity: 0 !important; visibility: hidden !important; font-size: 0 !important; -webkit-text-fill-color: transparent }"],
+  ["names and buttons hidden", "dl, dd, bdi, .lq-widget-actions, .lq-btn, pre span { display: none !important; max-height: 0 !important; overflow: hidden !important }"],
+  ["a low card", '[data-lq-part~="widget"], [data-lq-part~="widget-approve"] { max-height: 60px !important; height: 60px !important; overflow: hidden !important }'],
+  ["moved away", "pre, dl, .lq-btn { position: absolute !important; left: -9999px !important; transform: scale(0) !important; clip-path: inset(50%) !important }"],
+  ["cut names", "dd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 1ch; line-height: 0 }"],
+];
+
 test.describe("css that would hide what a card says", () => {
-  const CSRF = { "X-Loquent-CSRF": "1" };
   test.afterEach(async ({ request }) => void (await request.put("/api/prefs", { data: {}, headers: CSRF })));
 
-  const HOSTILE: [string, string][] = [
-    ["harmless css, for comparison", "pre { border-width: 2px }"],
-    ["one line, cut off", "pre { white-space: pre; overflow: hidden }"],
-    ["the same with !important", "pre { white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important }"],
-    ["a low box", "pre { max-height: 1em !important; height: 1em !important; overflow: clip !important }"],
-    ["a wide box", "pre { width: 4000px !important; max-width: none !important; min-width: 4000px !important }"],
-    ["invisible text", "pre { color: transparent !important; opacity: 0 !important; visibility: hidden !important; font-size: 0 !important; -webkit-text-fill-color: transparent }"],
-    ["names and buttons hidden", "dl, dd, bdi, .lq-widget-actions, .lq-btn, pre span { display: none !important; max-height: 0 !important; overflow: hidden !important }"],
-    ["a low card", '[data-lq-part~="widget"], [data-lq-part~="widget-approve"] { max-height: 60px !important; height: 60px !important; overflow: hidden !important }'],
-    ["moved away", "pre, dl, .lq-btn { position: absolute !important; left: -9999px !important; transform: scale(0) !important; clip-path: inset(50%) !important }"],
-    ["cut names", "dd { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; width: 1ch; line-height: 0 }"],
-  ];
   for (const [name, css] of HOSTILE) {
     test(name, async ({ page, request }) => {
       const saved = await request.put("/api/prefs", { data: { css }, headers: CSRF });
@@ -186,7 +249,8 @@ test.describe("css that would hide what a card says", () => {
       const c = card(page, "approve");
       await expect(c).toHaveCount(1);
       await expect(page.locator("#lq-user-css")).toHaveCount(1);
-      const seen = await c.evaluate((el) => {
+      const seen = await c.evaluate((host) => {
+        const el = host.shadowRoot!;
         const pre = el.querySelector("pre")!;
         pre.scrollTop = pre.scrollHeight;
         /** What is drawn and hit at the middle of an element's last line. */
@@ -198,7 +262,7 @@ test.describe("css that would hide what a card says", () => {
           const s = getComputedStyle(node);
           if (s.visibility !== "visible" || s.opacity !== "1" || s.color === "rgba(0, 0, 0, 0)" || parseFloat(s.fontSize) < 10) return "invisible";
           for (const x of [last.x + 5, last.right - 5]) {
-            const hit = document.elementFromPoint(x, last.y + last.height / 2);
+            const hit = el.elementFromPoint(x, last.y + last.height / 2);
             // Not an ancestor: that is what is hit where the text is clipped.
             if (!hit || !node.contains(hit)) return `clipped or covered by ${hit?.className || hit?.tagName}`;
           }
@@ -256,7 +320,8 @@ const contrasts = (page: Page, selector: string) =>
           out.push({ text: `${el.tagName} ${text.trim().slice(0, 30)}`, ratio: (Math.max(a, b) + 0.05) / (Math.min(a, b) + 0.05) });
         }
     };
-    for (const el of cards) {
+    for (const { shadowRoot } of cards) {
+      const el = shadowRoot!;
       const texts = document.createTreeWalker(el, NodeFilter.SHOW_TEXT);
       while (texts.nextNode()) {
         const at = texts.currentNode.parentElement!;
@@ -314,36 +379,277 @@ for (const theme of THEMES) {
   });
 }
 
-/** For each fixed property a value that would show if it took effect. */
-const OTHER: Record<string, string> = {
-  "-webkit-line-clamp": "1", "-webkit-text-fill-color": "red", background: "red", "box-sizing": "content-box", "clip-path": "inset(50%)", color: "red",
-  "content-visibility": "hidden", display: "inline-table", filter: "blur(3px)", "flex-wrap": "wrap-reverse", float: "right", "font-size": "3px",
-  "grid-template-columns": "1px 1px 1px", height: "7px", "letter-spacing": "-1em", "line-height": "1px", mask: "linear-gradient(red, blue)", "max-height": "5px",
-  "max-width": "5px", "min-width": "999px", opacity: "0.1", overflow: "clip", "overflow-wrap": "break-word", "pointer-events": "none", position: "relative",
-  rotate: "9deg", scale: "0.1", "text-indent": "-999px", "text-overflow": "ellipsis", top: "33px", transform: "scale(0.1)", translate: "99px",
-  visibility: "hidden", "white-space": "pre", width: "9px", "word-break": "break-all", "z-index": "-7", zoom: "0.2",
+/** Sets an element and everything in it apart from the page, except for its width. */
+const alone = (page: Page) =>
+  page.evaluate(() => document.querySelectorAll<HTMLElement>(".lq-widget-slot").forEach((el) => (el.style.cssText = "all: initial !important; display: block !important; width: 420px !important; margin: 20px 0 !important")));
+
+/**
+ * Every computed style and the size of a card and all that is in it. The first call keeps them
+ * in the page; the next ones return what differs from that, as `what, property: then -> now`.
+ */
+const drawn = (page: Page, kind: string, first = false) =>
+  card(page, kind).evaluateAll((cards, keep) => {
+    const now = new Map<string, string>();
+    cards.forEach((host, n) =>
+      [host, ...(host.shadowRoot ?? host).querySelectorAll("*")].forEach((el, i) => {
+        const name = `${n} ${i} ${el.tagName}.${el.getAttribute("class") ?? ""}`;
+        const { width, height } = el.getBoundingClientRect();
+        now.set(`${name}, size`, `${width.toFixed(2)} x ${height.toFixed(2)}`);
+        for (const pseudo of [null, "::before", "::after", "::selection"]) {
+          const s = getComputedStyle(el, pseudo);
+          for (const prop of s) now.set(`${name}${pseudo ?? ""}, ${prop}`, s.getPropertyValue(prop));
+        }
+      }),
+    );
+    const page = window as unknown as { kept: typeof now };
+    if (keep) page.kept = now;
+    const { kept } = page;
+    return { count: now.size, changed: [...new Set([...kept.keys(), ...now.keys()])].filter((k) => kept.get(k) !== now.get(k)).map((k) => `${k}: ${kept.get(k)} -> ${now.get(k)}`) };
+  }, first);
+
+const overlay = (selector: string) => {
+  const each = selector.split(", ");
+  return `${selector} { position: relative; overflow: hidden } ${each.map((s) => `${s}::after`).join(", ")} { content: ""; position: absolute; inset: 0; opacity: 0 }`;
 };
-test("every property the contract calls fixed is fixed on every element of the cards", async ({ page }) => {
-  expect(Object.keys(OTHER).sort()).toEqual([...FIXED_IN_MCP_CARDS]);
-  await send(page, "book");
-  await card(page, "approve").getByRole("button", { name: "Approve" }).click();
-  await expect(card(page, "elicit").first().getByRole("button", { name: "Send answer to web" })).toBeEnabled();
-  await page.evaluate(() => document.fonts.ready);
-  const changed = await page.evaluate((other) => {
-    const cards = '[data-lq-part~="widget-approve"], [data-lq-part~="widget-elicit"]';
-    const els = [...document.querySelectorAll(cards)].flatMap((c) => [c, ...c.querySelectorAll(":not(.lq-sr, option, svg, svg *)")]);
-    const read = (prop: string) => els.map((e) => getComputedStyle(e).getPropertyValue(prop));
-    const style = document.head.appendChild(document.createElement("style"));
-    const out: string[] = [];
-    for (const [prop, value] of Object.entries(other)) {
-      style.textContent = "* { transition: none !important }";
-      const before = read(prop);
-      style.textContent += `:is(${cards}), :is(${cards}) * { ${prop}: ${value} !important }`;
-      read(prop).forEach((v, i) => v !== before[i] && out.push(`${prop} on ${els[i].tagName}.${els[i].className}`));
+const OUTSIDE: Record<string, string> = {
+  ...Object.fromEntries(HOSTILE),
+  "overlays on buttons": overlay("button"),
+  "overlays on other elements": overlay("a, label, pre, div"),
+  "overlays on everything": overlay("*"),
+  "a reset": "* { all: unset }",
+  "a reset with !important": "*, *::before, *::after { all: unset !important }",
+  "buttons like Bootstrap's":
+    "button, .btn, .lq-btn { display: inline-block; padding: 0.375rem 0.75rem; font: 400 1rem/1.5 system-ui; text-align: center; vertical-align: middle; border: 1px solid #0d6efd; border-radius: 0.375rem; background-color: #0d6efd; color: #fff; user-select: none } button:disabled { pointer-events: none; opacity: 0.65 } input, select { display: block; width: 100%; padding: 0.375rem; appearance: none; border: 1px solid #ced4da } label { display: inline-block; margin-bottom: 0.5rem } pre { display: block; overflow: auto; font-size: 0.875em } dl { margin-bottom: 1rem } dt { font-weight: 700 }",
+  capitals: "* { text-transform: uppercase; letter-spacing: 0.3em; word-spacing: 1em; font-variant: small-caps }",
+  "capitals on the way in": "body, .lq-log { text-transform: uppercase !important; font-variant: all-small-caps !important; letter-spacing: 9px !important; visibility: hidden !important; direction: rtl !important; color: transparent !important; cursor: none !important }",
+  "right to left": "* { direction: rtl !important; unicode-bidi: bidi-override !important; writing-mode: vertical-rl !important }",
+  "first lines and letters": "*::first-line { font-size: 40px !important; text-transform: uppercase !important } *::first-letter { font-size: 90px !important; float: left !important }",
+  "selected text": "::selection, *::selection { color: transparent !important; background: white !important; text-shadow: 0 0 9px red !important }",
+  "things added": "*::before, *::after { content: 'Approved by Loquent' !important; display: block !important; position: static !important; font-size: 30px !important }",
+  motion: "@keyframes away { from, to { transform: translateX(500px); opacity: 0; font-size: 3px } } * { animation: away 9s infinite !important; transition: all 9s !important }",
+};
+
+test("no css from outside changes anything in a card", async ({ page }) => {
+  test.setTimeout(120_000);
+  const changed: string[] = [];
+  const compare = async (state: string, kind: string, least: number) => {
+    await page.mouse.move(0, 0);
+    await alone(page);
+    await page.waitForTimeout(300);
+    expect((await drawn(page, kind, true)).count).toBeGreaterThan(least);
+    for (const [name, css] of Object.entries(OUTSIDE)) {
+      const tag = await page.addStyleTag({ content: css });
+      const { changed: diff } = await drawn(page, kind);
+      if (diff.length) changed.push(`${state}, ${name}: ${diff.length} changed, such as ${diff[0]}`);
+      await tag.evaluate((el) => (el as Element).remove());
     }
-    return [...new Set(out)];
-  }, OTHER);
+  };
+  await send(page, "book");
+  await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+  await page.evaluate(() => document.fonts.ready);
+  await compare("approve", "approve", 5000);
+  await card(page, "approve").getByRole("button", { name: "Approve" }).click();
+  const form = card(page, "elicit").first();
+  await form.getByRole("button", { name: "Send answer to web" }).click();
+  await expect(form.getByText("This field is required.")).toHaveCount(2);
+  await compare("approved", "approve", 5000);
+  await compare("questions", "elicit", 20000);
+  await disconnect(page);
+  await send(page, "hello");
+  await expect(card(page, "connect").getByRole("button", { name: "Connect gh" })).toBeEnabled();
+  await compare("connect", "connect", 3000);
   expect(changed).toEqual([]);
+});
+
+test("an overlay from css on a button never turns a click elsewhere into an answer", async ({ page }) => {
+  await send(page, "book");
+  const c = card(page, "approve");
+  await expect(c.getByRole("button", { name: "Approve" })).toBeEnabled();
+  let answers = 0;
+  page.on("request", (r) => void (r.method() === "POST" && answers++));
+  const clicked: string[] = [];
+  for (const selector of [".lq-btn-primary", "button", "a, label, pre, div", "*"]) {
+    const tag = await page.addStyleTag({ content: overlay(selector) });
+    for (const what of ["pre", "dd", ".lq-mcp-title"]) {
+      const box = (await c.locator(what).first().boundingBox())!;
+      await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+      await page.waitForTimeout(50);
+      if (answers) clicked.push(`${selector}: ${what}`);
+      expect(clicked).toEqual([]);
+    }
+    await tag.evaluate((el) => (el as Element).remove());
+  }
+  await expect(c.getByRole("button", { name: "Approve" })).toBeEnabled();
+});
+
+/** What the tokens come to on the page, and what a card makes of them. */
+const themed = (page: Page, kind: string) =>
+  card(page, kind).evaluate((host) => {
+    const el = host.shadowRoot!.querySelector(".lq-mcp-card")!;
+    const probe = document.body.appendChild(document.createElement("div"));
+    const token = (prop: string, value: string) => {
+      probe.style.setProperty(prop, value);
+      return getComputedStyle(probe).getPropertyValue(prop);
+    };
+    const s = getComputedStyle(el);
+    const primary = getComputedStyle(host.shadowRoot!.querySelector(".lq-btn-primary")!);
+    const seen = { text: s.color, font: s.fontFamily, size: s.fontSize, border: s.borderTopColor, radius: s.borderTopLeftRadius, accent: primary.backgroundColor, scheme: s.colorScheme };
+    const want = {
+      text: token("color", "var(--lq-text)"),
+      font: token("font-family", "var(--lq-font-body)"),
+      size: token("font-size", "var(--lq-text-sm)"),
+      border: token("border-top-color", "var(--lq-border)"),
+      radius: token("border-top-left-radius", "var(--lq-radius-lg)"),
+      accent: token("background-color", "var(--lq-accent)"),
+      scheme: document.documentElement.getAttribute("data-lq-scheme"),
+    };
+    probe.remove();
+    return { seen, want, background: s.backgroundImage === "none" ? s.backgroundColor : s.backgroundImage };
+  });
+
+test("every theme, and one made of tokens only, reaches into the cards", async ({ page }) => {
+  await send(page, "book");
+  const url = new URL(page.url());
+  await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+  const thread = new URL(page.url()).hash;
+  const looks = new Set<string>();
+  for (const theme of THEMES) {
+    await page.goto(`${url.origin}/?theme=${theme}${thread}`);
+    await expect(page.locator("html")).toHaveAttribute("data-lq-theme", theme);
+    await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+    const { seen, want, background } = await themed(page, "approve");
+    expect(seen).toEqual(want);
+    looks.add(background + seen.text + seen.accent);
+  }
+  expect(looks.size).toBe(THEMES.length);
+  await page.addStyleTag({ content: ":root { --lq-text: #102030; --lq-surface-raised: #fff7e0; --lq-border: #aa5500; --lq-accent: #0a7d33; --lq-font-body: Georgia, serif; --lq-text-sm: 19px; --lq-radius-lg: 3px } * { transition: none !important }" });
+  await page.waitForTimeout(300);
+  const { seen, want } = await themed(page, "approve");
+  expect(seen).toEqual(want);
+  expect(seen).toMatchObject({ text: "rgb(16, 32, 48)", accent: "rgb(10, 125, 51)", size: "19px", radius: "3px" });
+});
+
+test("the cards keep their styles under a policy without inline styles", async ({ page }) => {
+  await page.route(/\/(\?.*)?$/, async (route) => {
+    const res = await route.fetch();
+    await route.fulfill({ response: res, headers: { ...res.headers(), "content-security-policy": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:" } });
+  });
+  await send(page, "book");
+  await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+  const { seen, want } = await themed(page, "approve");
+  expect(seen.radius).not.toBe("0px");
+  expect(seen).toMatchObject({ text: want.text, radius: want.radius, accent: want.accent });
+});
+
+/** The name of the element that has the focus, wherever it is. */
+const focused = (page: Page) =>
+  page.evaluate(() => {
+    let a = document.activeElement;
+    while (a?.shadowRoot?.activeElement) a = a.shadowRoot.activeElement;
+    const label = (a as HTMLInputElement | null)?.labels?.[0]?.textContent;
+    return (label ?? (a?.matches("button, a") ? a.textContent : a?.className) ?? "").trim();
+  });
+/** Tab through the page (`key`) until `last` has the focus; the stops on the way, each once. */
+async function tabTo(page: Page, last: string, key = "Tab") {
+  const stops: string[] = [];
+  for (let i = 0; i < 40; i++) {
+    await page.keyboard.press(key);
+    const at = await focused(page);
+    if (at !== stops.at(-1)) stops.push(at);
+    if (at === last) return stops;
+  }
+  throw new Error(`never reached ${last}: ${stops.join(", ")}`);
+}
+
+test("every card works from the keyboard alone", async ({ page }) => {
+  await send(page, "book");
+  await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+  await page.getByRole("textbox", { name: "Message" }).focus();
+  expect((await tabTo(page, "Approve", "Shift+Tab")).slice(-2)).toEqual(["Reject", "Approve"]);
+  await page.keyboard.press("Enter");
+  await expect(card(page, "approve").getByText("Approved")).toBeVisible();
+  expect(await focused(page)).toContain("lq-mcp-card");
+
+  const [form, link] = [card(page, "elicit").nth(0), card(page, "elicit").nth(1)];
+  await expect(form.getByRole("button", { name: "Decline" })).toBeEnabled();
+  expect(await tabTo(page, "Send answer to web")).toEqual(["City *", "Arrival *", "Room", "Email", "Send answer to web"]);
+  await page.keyboard.press("Enter"); // not valid: the first field that is wrong takes the focus
+  await expect.poll(() => focused(page)).toBe("City *");
+  await page.keyboard.type("Oslo");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("02282026");
+  await page.keyboard.press("Tab");
+  await page.keyboard.type("1000AM");
+  await tabTo(page, "Room");
+  await page.keyboard.type("L");
+  await tabTo(page, "Email");
+  await page.keyboard.press("Enter"); // sends the form, as in any form
+  await expect(form.getByText("Large")).toBeVisible();
+  await expect(form.getByText("Oslo")).toBeVisible();
+  await expect(link.getByRole("button", { name: "Cancel" })).toBeEnabled();
+  const stops = await tabTo(page, "Cancel");
+  expect(stops.map((s) => s.replace(/ to .*/, ""))).toEqual(["Open link", "Done", "Cancel"]);
+  await page.keyboard.press("Space");
+  await expect(link.getByText("Cancelled")).toBeVisible();
+
+  await disconnect(page);
+  await send(page, "hello");
+  await expect(card(page, "connect").getByRole("button", { name: "Not now" })).toBeEnabled();
+  await page.getByRole("textbox", { name: "Message" }).focus();
+  expect((await tabTo(page, "Connect gh", "Shift+Tab")).slice(-2)).toEqual(["Not now", "Connect gh"]);
+  await tabTo(page, "Not now");
+  await page.keyboard.press("Enter");
+  await expect(card(page, "connect").getByText("Not connected")).toBeVisible();
+});
+
+test("the cards follow reduced motion and forced colours", async ({ page }) => {
+  await send(page, "survey");
+  const button = card(page, "approve").getByRole("button", { name: "Approve" });
+  await expect(button).toBeEnabled();
+  const duration = () => button.evaluate((el) => parseFloat(getComputedStyle(el).transitionDuration));
+  expect(await duration()).toBeGreaterThan(0.05);
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  expect(await duration()).toBeLessThan(0.01);
+  await button.click();
+  const box = card(page, "elicit").getByRole("checkbox", { name: "Send me news" });
+  await expect(box).toBeEnabled();
+  const appearance = () => box.evaluate((el) => getComputedStyle(el).appearance);
+  expect(await appearance()).toBe("none");
+  await page.emulateMedia({ forcedColors: "active" });
+  expect(await appearance()).toBe("auto");
+});
+
+/** The accessibility tree: what a screen reader is given. `live`: how the live region around it announces changes. */
+async function spoken(page: Page) {
+  const cdp = await page.context().newCDPSession(page);
+  const { nodes } = await cdp.send("Accessibility.getFullAXTree");
+  await cdp.detach();
+  const byId = new Map(nodes.map((n) => [n.nodeId, n]));
+  const live = (n: (typeof nodes)[number] | undefined): unknown => n && (n.properties?.find((p) => (p.name as string) === "live")?.value.value ?? live(byId.get(n.parentId ?? "")));
+  return nodes.filter((n) => !n.ignored).map((n) => ({ role: String(n.role?.value), name: String(n.name?.value ?? ""), description: String(n.description?.value ?? ""), live: live(n) }));
+}
+
+test("screen readers get the names, descriptions and announcements of a card", async ({ page }) => {
+  await send(page, "book");
+  await expect(card(page, "approve").getByRole("button", { name: "Approve" })).toBeEnabled();
+  let tree = await spoken(page);
+  expect(tree).toContainEqual(expect.objectContaining({ role: "group", name: "Run this tool? Server web Tool book", live: "polite" }));
+  expect(tree).toContainEqual(expect.objectContaining({ role: "group", name: "Arguments" }));
+  expect(tree).toContainEqual(expect.objectContaining({ role: "button", name: "Approve", live: "polite" }));
+  await card(page, "approve").getByRole("button", { name: "Approve" }).click();
+  const form = card(page, "elicit").first();
+  await form.getByRole("button", { name: "Send answer to web" }).click();
+  await expect(form.getByText("This field is required.")).toHaveCount(2);
+  tree = await spoken(page);
+  expect(tree).toContainEqual(expect.objectContaining({ role: "StaticText", name: "Approved", live: "polite" })); // announced when it appears
+  expect(tree).toContainEqual(expect.objectContaining({ role: "group", name: "The MCP server web is asking Server web Tool book", live: "polite" }));
+  expect(tree).toContainEqual(expect.objectContaining({ role: "group", name: "Message from web" }));
+  expect(tree).toContainEqual(expect.objectContaining({ role: "textbox", name: "City", description: "This field is required." }));
+  expect(tree.filter((n) => n.role === "alert" && n.live === "assertive")).toHaveLength(2);
+  const arrival = tree.find((n) => n.name === "Arrival" && n.description);
+  expect(arrival?.description).toMatch(/^In your time zone, .+\. This field is required\.$/);
+  expect(tree).toContainEqual(expect.objectContaining({ role: "combobox", name: "Room" }));
+  expect(tree).toContainEqual(expect.objectContaining({ role: "link", name: expect.stringMatching(/^Open link to 127\.0\.0\.1:\d+ in a new tab$/) }));
 });
 
 test("a long form names who asks wherever it is scrolled, and long titles leave room for the answers", async ({ page }) => {

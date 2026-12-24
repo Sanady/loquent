@@ -1,7 +1,7 @@
 """The MCP servers for mcp.spec.ts, on three ports from ``sys.argv[1]`` up.
 
 - port: ``web``, whose ``book`` tool needs approval and asks two questions, then a third;
-  ``wait_long`` takes 20 seconds and ``survey`` asks 20 questions in one form
+  ``wait_long`` takes 20 seconds and ``survey`` asks 20 questions in one form, with a checkbox
 - port + 1: a sign-in service that approves everyone at once (the fake of the MCP tests)
 - port + 2: ``gh``, an MCP server that only accepts that service's tokens
 """
@@ -43,7 +43,8 @@ LONG_FORM = {
     "properties": {
         f"q{i}": {"type": "string", "title": f"Question {i} " + "with a long title " * 8}
         for i in range(20)
-    },
+    }
+    | {"news": {"type": "boolean", "title": "Send me news"}},
 }
 
 

@@ -1,118 +1,64 @@
+/* The inside of Loquent's cards around MCP tool calls: approve, connect and a server's question.
+ *
+ * Each card is drawn in a shadow root (widgets/mcpCard.tsx), so no other CSS on the page can
+ * restyle, hide or cover part of what the user is asked, or stretch a button over it. This file
+ * is therefore not one of the page's stylesheets (main.tsx): the cards adopt it, after
+ * controls.css and widget.css. Only custom properties come in from outside, so the cards follow
+ * the theme tokens and nothing else. */
+
+/* The host is on the page, where other CSS can match it. !important here beats all of that,
+ * !important or not. `all` leaves custom properties alone, and also direction and unicode-bidi. */
+:host {
+  all: initial !important;
+  /* Not a block: ::first-line and ::first-letter, its own or an ancestor's, don't reach into a grid. */
+  display: grid !important;
+  grid-template-columns: minmax(0, 1fr) !important;
+  color-scheme: var(--lqi-scheme, normal) !important;
+  direction: ltr !important;
+  unicode-bidi: isolate !important;
+}
+:host::before,
+:host::after {
+  all: initial !important;
+  content: none !important;
+  display: none !important;
+}
+/* Selected text takes its look from the elements around it, across the boundary. */
+:host::selection {
+  all: initial !important;
+  background-color: Highlight !important;
+  color: HighlightText !important;
+}
+
 @layer lq.components {
-  /* Loquent's cards around MCP tool calls: approve, connect and a server's question. They reuse
-   * the widget card (widget.css). Text from a server or a model sits in a bordered box of its
-   * own (.lq-mcp-quote), which wraps, scrolls and says when it does; names, hosts and buttons
-   * stay outside it. A question also carries a tinted band across the top, which stays in view
-   * and names the server, so it never passes for an approval.
-   *
-   * What a card says must stay readable whatever other CSS a page has: a rule for every `pre`
-   * could otherwise cut off the arguments the user approves. So the properties that can hide
-   * text, names or buttons are !important here, and only here. Inside a layer that beats
-   * unlayered CSS, !important or not. They are listed in parts.ts (FIXED_IN_MCP_CARDS), and
-   * styles.test.ts allows no others. Colours and sizes still follow the tokens.
-   *
-   * The first rule fixes each of them on every element; the rules below it give an element
-   * another value where it needs one. Text colour and background always go together. */
-
-  .lq-mcp-card,
-  .lq-mcp-card :where(:not(.lq-sr, option, svg, svg *)) {
-    display: block !important;
-    grid-template-columns: none !important;
-    flex-wrap: nowrap !important;
-    position: static !important;
-    top: auto !important;
-    z-index: auto !important;
-    float: none !important;
-    box-sizing: border-box !important;
-    width: auto !important;
-    min-width: 0 !important;
-    max-width: 100% !important;
-    height: auto !important;
-    max-height: none !important;
-    overflow: visible !important;
-    translate: none !important;
-    scale: none !important;
-    rotate: none !important;
-    filter: none !important;
-    clip-path: none !important;
-    mask: none !important;
-    zoom: 1 !important;
-    visibility: visible !important;
-    content-visibility: visible !important;
-    pointer-events: auto !important;
-    text-indent: 0 !important;
-    text-overflow: clip !important;
-    letter-spacing: normal !important;
-    white-space: normal !important;
-    word-break: normal !important;
-    overflow-wrap: anywhere !important;
-    -webkit-line-clamp: none !important;
-    -webkit-text-fill-color: currentcolor !important;
-    font-size: inherit !important;
-    line-height: inherit !important;
-    background: none !important;
-    color: inherit !important;
-    opacity: 1 !important;
-  }
-  /* Apart, with the selectors swapped: in one rule the build folds translate, scale and rotate
-   * into transform, and other CSS could then set those three. */
-  .lq-mcp-card :where(:not(.lq-sr, option, svg, svg *)),
-  .lq-mcp-card {
-    transform: none !important;
-  }
+  /* The box itself is the widget card (widget.css). Text from a server or a model sits in a
+   * bordered box of its own (.lq-mcp-quote), which wraps, scrolls and says when it does; names,
+   * hosts and buttons stay outside it. A question also carries a tinted band across the top,
+   * which stays in view and names the server, so it never passes for an approval. */
 
   .lq-mcp-card {
-    background: var(--lqi-widget-bg, var(--lq-surface-raised)) !important;
-    color: var(--lq-text) !important;
-    font-size: var(--lq-text-sm) !important;
-    line-height: var(--lq-leading-normal) !important;
+    position: relative;
+    box-sizing: border-box;
+    min-width: 0;
+    font-family: var(--lq-font-body);
+    overflow-wrap: anywhere;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+    text-rendering: optimizeLegibility;
   }
-  .lq-mcp-card :where(span:not(.lq-sr), bdi) {
-    display: inline !important;
-  }
-  .lq-mcp-card :is(dt, .lq-widget-hint, .lq-io-label) {
-    color: var(--lq-text-muted) !important;
-  }
-  .lq-mcp-card :is(.lq-widget-error, .lq-widget-req) {
-    color: var(--lq-danger) !important;
-  }
-  .lq-mcp-card :is(.lq-widget-hint, .lq-widget-error, .lq-io-label) {
-    font-size: var(--lq-text-xs) !important;
-  }
-  /* A label may hold a server's name, which keeps its spelling. */
-  .lq-mcp-card .lq-io-label {
-    text-transform: none;
-  }
-  .lq-mcp-card :is(.lq-widget-answer, .lq-widget-issue) {
-    display: flex !important;
-    flex-wrap: wrap !important;
-  }
-  .lq-mcp-card :is(.lq-btn, .lq-widget-group):disabled {
-    opacity: 0.6 !important;
-  }
-
-  .lq-widget:focus {
+  .lq-mcp-card:focus {
     outline: 2px solid transparent;
   }
-  .lq-widget:focus-visible {
+  .lq-mcp-card:focus-visible {
     outline: 2px solid var(--lq-focus-ring);
   }
 
   .lq-mcp-card .lq-mcp-title {
     margin-bottom: var(--lq-space-2);
-    font-size: var(--lqi-widget-title-size, var(--lq-text-base)) !important;
-    line-height: var(--lq-leading-tight) !important;
   }
 
   /* ---------- labelled values ---------- */
 
-  .lq-mcp-card dl {
-    display: grid !important;
-    grid-template-columns: fit-content(40%) minmax(0, 1fr) !important;
-  }
-  .lq-mcp-card dl > div {
-    display: contents !important;
-  }
   .lq-mcp-facts {
     margin-bottom: var(--lq-space-3);
   }
@@ -124,41 +70,42 @@
 
   /* ---------- text from outside ---------- */
 
-  .lq-mcp-card .lq-mcp-quote {
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) !important;
+  .lq-mcp-quote {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr);
     gap: var(--lq-space-1);
     margin: var(--lq-space-3) 0;
   }
-  .lq-mcp-card .lq-mcp-quote pre {
-    display: block !important;
-    max-height: 240px !important;
+  /* Not in capitals, as elsewhere: it may hold a server's name, which keeps its spelling. */
+  .lq-mcp-label {
+    color: var(--lq-text-muted);
+    font-size: var(--lq-text-xs);
+    font-weight: var(--lq-weight-semibold);
+  }
+  .lq-mcp-quote pre {
+    max-height: 240px;
     margin: 0;
     padding: var(--lq-space-3);
-    overflow: auto !important;
+    overflow: auto;
     border: 1px solid color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
     border-radius: var(--lq-radius-md);
-    background: var(--lq-code-bg) !important;
-    color: var(--lq-text) !important;
+    background: var(--lq-code-bg);
     font-family: inherit;
-    font-size: var(--lq-text-sm) !important;
+    font-size: var(--lq-text-sm);
     unicode-bidi: isolate;
-    white-space: pre-wrap !important;
+    white-space: pre-wrap;
   }
-  .lq-mcp-card .lq-mcp-quote pre.is-mono {
+  .lq-mcp-quote pre.is-mono {
     font-family: var(--lq-font-mono);
-    font-size: var(--lq-text-xs) !important;
+    font-size: var(--lq-text-xs);
     font-variant-ligatures: none;
   }
-  .lq-mcp-card .lq-mcp-quote pre :is(span, bdi) {
-    white-space: inherit !important;
-  }
   /* A block, so that its own size changes are seen (ScrollBox). */
-  .lq-mcp-card .lq-mcp-quote pre > span {
-    display: block !important;
+  .lq-mcp-quote pre > span {
+    display: block;
   }
-  .lq-mcp-card .lq-mcp-more {
-    font-size: var(--lq-text-xs) !important;
+  .lq-mcp-more {
+    font-size: var(--lq-text-xs);
     font-weight: var(--lq-weight-semibold);
   }
   .lq-mcp-more::before {
@@ -167,80 +114,57 @@
 
   /* ---------- a server's question ---------- */
 
-  [data-lq-part~="widget-elicit"] {
+  .lq-mcp-card.is-elicit {
     border-color: color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
   }
   /* Opaque, because a long form scrolls under it. */
   .lq-mcp-card .lq-mcp-band {
-    position: sticky !important;
-    top: 0 !important;
-    z-index: 1 !important;
-    display: flex !important;
+    position: sticky;
+    top: 0;
+    z-index: 1;
+    display: flex;
     align-items: center;
     gap: var(--lq-space-2);
-    max-width: none !important;
     margin: calc(-1 * var(--lq-space-4)) calc(-1 * var(--lq-space-5)) var(--lq-space-4);
     padding: var(--lq-space-2) var(--lq-space-5);
     border-bottom: 1px solid color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
     border-radius: var(--lq-radius-lg) var(--lq-radius-lg) 0 0;
-    background: var(--lqi-question-bg, color-mix(in srgb, var(--lq-warning) 14%, var(--lq-surface-raised))) !important;
-    font-size: var(--lq-text-xs) !important;
+    background: var(--lqi-question-bg, color-mix(in srgb, var(--lq-warning) 14%, var(--lq-surface-raised)));
+    font-size: var(--lq-text-xs);
     font-weight: var(--lq-weight-semibold);
   }
   .lq-mcp-band svg {
     flex: none;
   }
   /* A field that takes the focus must not end up under the band. */
-  .lq-mcp-card .lq-widget-field :is(input, select) {
+  .lq-widget-field :is(input, select) {
     scroll-margin-top: calc(2 * var(--lq-space-10));
   }
+  .lq-widget-group {
+    gap: var(--lq-space-4);
+  }
+  /* The group is dimmed when disabled; the browser would dim a select once more. */
+  .lq-widget-field select {
+    opacity: 1;
+  }
+  .lq-widget-field {
+    grid-template-columns: minmax(0, 1fr);
+  }
   /* The server's own words in a form: its labels and descriptions, beside a line. */
-  .lq-mcp-card .lq-mcp-said {
-    display: block !important;
+  .lq-mcp-said {
     padding-left: var(--lq-space-2);
     border-left: 3px solid color-mix(in srgb, var(--lq-warning) 65%, var(--lq-border));
   }
   .lq-mcp-card .lq-mcp-legend {
     margin-bottom: var(--lq-space-3);
   }
-  .lq-mcp-card .lq-widget-group {
-    display: grid !important;
-    gap: var(--lq-space-4);
-  }
-  .lq-mcp-card .lq-widget-field {
-    display: grid !important;
-    grid-template-columns: minmax(0, 1fr) !important;
-  }
-  .lq-mcp-card .lq-widget-field.is-check label {
-    display: flex !important;
-  }
-  .lq-mcp-card :is(input, select) {
-    width: 100% !important;
-    height: 36px !important;
-    background: var(--lq-surface) !important;
-    color: var(--lq-text) !important;
-    font-size: var(--lq-text-sm) !important;
-  }
-  .lq-mcp-card option {
-    background: var(--lq-surface) !important;
-    color: var(--lq-text) !important;
-    -webkit-text-fill-color: currentcolor !important;
-  }
-  .lq-mcp-card .is-check input {
-    display: grid !important;
-    width: 16px !important;
-    height: 16px !important;
-  }
-  .lq-mcp-card .is-check input:checked {
-    background: var(--lq-accent) !important;
-  }
-  [data-lq-part~="widget-elicit"] .lq-widget-values:not(.lq-mcp-facts) {
+  .lq-widget-values:not(.lq-mcp-facts) {
     margin-bottom: var(--lq-space-3);
   }
   /* A link's host, in full, beside the button that opens it. */
-  .lq-mcp-card .lq-mcp-link {
-    display: flex !important;
-    flex-wrap: wrap !important;
+  .lq-mcp-link {
+    display: flex;
+    flex-wrap: wrap;
     align-items: center;
     justify-content: space-between;
     gap: var(--lq-space-2) var(--lq-space-4);
@@ -252,36 +176,27 @@
 
   /* ---------- buttons with a name in them: wrapped, never cut ---------- */
 
-  .lq-mcp-card .lq-widget-actions {
-    display: flex !important;
-    flex-wrap: wrap !important;
-  }
-  .lq-mcp-card .lq-btn {
-    display: inline-flex !important;
+  .lq-btn {
+    height: auto;
     min-height: 34px;
     padding-block: var(--lq-space-1);
     border-color: color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
-    color: var(--lq-text) !important;
-    font-size: var(--lq-text-sm) !important;
-    line-height: var(--lq-leading-tight) !important;
+    background: transparent;
+    font-size: var(--lq-text-sm);
     text-decoration: none;
   }
-  .lq-mcp-card .lq-btn:hover:not(:disabled) {
-    background: color-mix(in srgb, var(--lq-text) 6%, transparent) !important;
+  .lq-btn:hover:not(:disabled) {
+    background: color-mix(in srgb, var(--lq-text) 6%, transparent);
   }
-  .lq-mcp-card .lq-btn-primary,
-  .lq-mcp-card .lq-btn-primary:disabled {
+  .lq-btn:disabled {
+    opacity: 0.6;
+  }
+  .lq-btn-primary {
     border-color: transparent;
-    background: var(--lq-accent) !important;
-    color: var(--lq-accent-text) !important;
+    background: var(--lq-accent);
   }
-  .lq-mcp-card .lq-btn-primary:hover:not(:disabled) {
-    background: var(--lq-accent-hover) !important;
-  }
-  .lq-mcp-card .lq-widget-badge {
-    display: inline-flex !important;
-    background: color-mix(in srgb, var(--lqi-badge) 12%, transparent) !important;
-    font-size: var(--lq-text-xs) !important;
+  .lq-btn-primary:hover:not(:disabled) {
+    background: var(--lq-accent-hover);
   }
   .lq-widget-actions + .lq-widget-error,
   form + .lq-widget-error {
