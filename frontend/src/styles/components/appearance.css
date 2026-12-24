@@ -499,6 +499,7 @@
   }
   .lq-ap-confirm p {
     margin: 0;
+    overflow-wrap: anywhere;
     font-weight: var(--lq-weight-medium);
   }
   .lq-ap-actions {

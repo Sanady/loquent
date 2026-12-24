@@ -792,6 +792,33 @@ describe("connect", () => {
     expect(button("Connect GitHub").disabled).toBe(false);
   });
 
+  it("asks before leaving drops attached files, and can be used again when the page never left", async () => {
+    vi.useFakeTimers();
+    try {
+      const mcpConnect = vi.fn(async () => ({ authorize_url: "https://a.example/x" }));
+      const { assign, store } = setup({ mcpConnect });
+      store.getState().noteDraft("", 2);
+      fireEvent.click(button("Connect GitHub"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(card("connect").textContent).toMatch(/2 files you attached can’t be kept/);
+      expect(mcpConnect).not.toHaveBeenCalled();
+      expect(deepActive()).toBe(card("connect"));
+      fireEvent.click(button("Stay here"));
+      expect(card("connect").textContent).not.toMatch(/attached/);
+      fireEvent.click(button("Connect GitHub"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      fireEvent.click(button("Leave and connect"));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      expect(assign).toHaveBeenCalledOnce();
+      expect(button("Connect GitHub").disabled).toBe(true);
+      await act(() => vi.advanceTimersByTimeAsync(15_000));
+      expect(screen.getByRole("alert").textContent).toMatch(/didn’t open/);
+      expect(button("Connect GitHub").disabled).toBe(false);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("offers Not now", () => {
     const { answer } = setup({});
     fireEvent.click(button("Not now"));

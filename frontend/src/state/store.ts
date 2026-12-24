@@ -12,6 +12,7 @@ import {
   type User,
 } from "../api/client";
 import { safeUrl } from "../safeUrl";
+import { canSaveDraft, dropDraft, readDraft, saveDraft, type DraftLoss } from "./draft";
 import { applyEvent, applyEvents, emptyView, setPluginWidgetTools, type AgUiEvent, type Attachment, type RunState, type ThreadView } from "./reducer";
 
 const POLL_MS = 1000;
@@ -22,6 +23,8 @@ const DELETE_WAIT_MS = 30000;
 const STOP_WAIT_MS = 5000;
 /** How long to wait for a thread that is read again. */
 const READ_WAIT_MS = 10000;
+/** How long the browser may take to leave for a sign-in: it never does for an empty answer. */
+const LEAVE_WAIT_MS = 15000;
 
 const MESSAGES: Record<string, string> = {
   run_in_progress: "A reply is already in progress.",
@@ -60,11 +63,13 @@ export interface AnswerIssue {
   stop?: boolean;
 }
 
-/** How a sign-in that started in the Connections panel went. */
+/** How something that started in the Connections panel went. */
 export interface ConnectionsResult {
   server: string | null;
   ok: boolean;
   text: string;
+  /** After a disconnect: the list read since then, null when there is none. */
+  rows?: McpConnection[] | null;
 }
 
 export interface AppState {
@@ -94,6 +99,12 @@ export interface AppState {
   answerIssue: AnswerIssue | null;
   /** For the Connections panel, which opens to show it and takes it away. */
   connectionsResult: ConnectionsResult | null;
+  /** Whether the Connections panel is there to show a result. It says so itself. */
+  connectionsShown: boolean;
+  /** The MCP server being disconnected, also after the panel has been closed. */
+  disconnecting: string | null;
+  /** The message kept over a sign-in, for the composer to take back. */
+  restoredDraft: string | null;
 
   init(): Promise<void>;
   login(username: string, password: string): Promise<void>;
@@ -120,15 +131,21 @@ export interface AppState {
   checkAnswer(): Promise<void>;
   regenerate(): Promise<boolean>;
   /**
-   * Leave the page to connect the user's account on an MCP server. Resolves null once the
-   * browser is on its way, else why it is not. From the Connections panel, `inPanel` says
-   * whether that is still open: if not, the page stays, and the sign-in comes back to it.
+   * Leave the page to connect the user's account on an MCP server. Resolves with why the
+   * browser did not leave; with what leaving would lose, for the user to agree to first (then
+   * `loseDraft`); or null when there is nothing to say. From the Connections panel, `inPanel`
+   * says whether that is still open: if not, the page stays. The sign-in comes back to it.
    */
-  connect(server: string, inPanel?: () => boolean): Promise<string | null>;
+  connect(server: string, opts?: { inPanel?: () => boolean; loseDraft?: boolean }): Promise<string | DraftLoss | null>;
+  /** The composer says what it holds: its text, and how many files. */
+  noteDraft(text: string, files: number): void;
   /** The MCP servers that take the user's own account, and whether it is connected. */
   mcpConnections(): Promise<McpConnection[]>;
-  /** Forget the user's account on an MCP server. Resolves null, or why that may have failed. */
-  disconnect(server: string): Promise<string | null>;
+  /**
+   * Forget the user's account on an MCP server, one at a time. How it went is told in the
+   * Connections panel (connectionsResult), or with a notice when that is closed.
+   */
+  disconnect(row: McpConnection): Promise<void>;
   /**
    * Stop the run. A message still being sent is dropped at once. An answer may already have
    * started the run, so that one is cancelled as soon as it is known.
@@ -256,6 +273,28 @@ export function createAppStore(
   let busyToken: number | null = null;
   // The result of a sign-in this page came back from, until it has been dealt with.
   let mcpReturn: ReturnType<typeof takeMcpReturn> = null;
+  // Bumped on sign-out: what was asked for before is nobody's business any more.
+  let session = 0;
+  // What the composer holds, and the thread that the page is being left from, if it is: until
+  // the page has gone, the saved draft follows the composer.
+  let draft = { text: "", files: 0 };
+  let leaving: { thread: string | null } | null = null;
+  // Whether the thread in the address has been opened: only then is it known where the user is.
+  let restored = false;
+
+  const userId = () => store.getState().user?.id ?? null;
+
+  /** Hand a saved draft back to its own user in its own thread, once. */
+  function offerDraft() {
+    if (!restored || leaving || !store.getState().user) return;
+    const saved = readDraft();
+    if (!saved) return;
+    if (saved.user !== userId()) return dropDraft();
+    if (saved.thread !== store.getState().currentThreadId || draft.text !== "") return;
+    dropDraft();
+    store.setState({ restoredDraft: saved.text });
+  }
+
   // An answer whose fate is not known yet (sent, or being looked up), and whether the user
   // pressed Stop since. `stop` may change during any await: read it when it is needed.
   interface Unsettled {
@@ -679,6 +718,9 @@ export function createAppStore(
       busy: false,
       answerIssue: null,
       connectionsResult: null,
+      connectionsShown: false,
+      disconnecting: null,
+      restoredDraft: null,
 
       async init() {
         mcpReturn = takeMcpReturn() ?? mcpReturn;
@@ -691,6 +733,8 @@ export function createAppStore(
           set({ user: me.user });
           await get().refreshThreads();
           await restoreThread();
+          restored = true;
+          offerDraft();
           void settleMcpReturn();
         } catch (e) {
           // A 401, or any failure before the user was known: nobody is signed in as far as
@@ -705,6 +749,8 @@ export function createAppStore(
           set({ user: r.user, authError: null });
           await get().refreshThreads();
           await restoreThread();
+          restored = true;
+          offerDraft();
           void settleMcpReturn();
         } catch (e) {
           set({ authError: e instanceof ApiError && e.status === 401 ? "Invalid username or password." : errorMessage(e instanceof ApiError ? e.code : "") });
@@ -712,6 +758,10 @@ export function createAppStore(
       },
 
       async logout() {
+        session++;
+        draft = { text: "", files: 0 };
+        leaving = null;
+        dropDraft();
         try {
           await api.logout();
         } catch {
@@ -722,7 +772,7 @@ export function createAppStore(
         attempts.clear(); // signed out, nothing can be looked up or cancelled any more
         busyToken = null;
         abort?.abort();
-        set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null, connectionsResult: null });
+        set({ user: null, threads: [], currentThreadId: null, view: emptyView(), starting: false, busy: false, answerIssue: null, connectionsResult: null, disconnecting: null, restoredDraft: null });
       },
 
       async refreshThreads() {
@@ -824,9 +874,18 @@ export function createAppStore(
       },
       regenerate: () => exclusive(startRunFlow({ type: "regenerate" })),
 
-      async connect(server, inPanel) {
+      async connect(server, { inPanel, loseDraft = false } = {}) {
+        const mine = session;
         const { pathname, search, hash } = window.location;
+        const thread = get().currentThreadId;
         const back = `${pathname}${search}${inPanel ? `${hash ? `${hash}&` : "#"}${FROM_PANEL}` : hash}`;
+        const copy = () => ({ user: userId(), thread, text: draft.text });
+        const loss = (): DraftLoss | null => {
+          const text = draft.text.trim() !== "" && !canSaveDraft(copy());
+          return !loseDraft && (draft.files > 0 || text) ? { files: draft.files, text } : null;
+        };
+        const before = loss();
+        if (before) return before;
         let url: URL | null;
         try {
           url = safeUrl((await api.mcpConnect(server, back)).authorize_url);
@@ -834,10 +893,44 @@ export function createAppStore(
           if (e instanceof ApiError && e.status === 401) set({ user: null });
           return (e instanceof ApiError && CONNECT_MESSAGES[e.code]) || errorMessage("");
         }
-        if (inPanel?.() === false) return null;
+        if (mine !== session || inPanel?.() === false) return null;
         if (!url) return CONNECT_MESSAGES.mcp_setup;
+        const now = loss(); // the user may have gone on writing
+        if (now) return now;
+        if (draft.text.trim() !== "") saveDraft(copy());
+        leaving = { thread };
         window.location.assign(url.href);
+        // Nothing says that the browser stays here after all: wait, then say so. The draft is
+        // still saved then, because a slow page may yet open.
+        const stayed = await new Promise<boolean>((resolve) => {
+          const end = (late: boolean) => {
+            clearTimeout(timer);
+            window.removeEventListener("pageshow", onShow);
+            resolve(late);
+          };
+          // The Back button can bring this page back as it was left, draft and all.
+          const onShow = (e: PageTransitionEvent) => {
+            if (!e.persisted) return;
+            leaving = null;
+            dropDraft();
+            end(false);
+          };
+          const timer = setTimeout(end, LEAVE_WAIT_MS, true);
+          window.addEventListener("pageshow", onShow);
+        });
+        if (!stayed || mine !== session) return null;
+        const text = "The sign-in page didn’t open. Please try again.";
+        if (inPanel?.() !== false) return text;
+        set({ notice: text });
         return null;
+      },
+
+      noteDraft(text, files) {
+        draft = { text, files };
+        if (!leaving) return;
+        if (text.trim() === "") dropDraft();
+        // In another thread the copy stays what it was: that thread's.
+        else if (get().currentThreadId === leaving.thread) saveDraft({ user: userId(), thread: leaving.thread, text });
       },
 
       async mcpConnections() {
@@ -849,14 +942,27 @@ export function createAppStore(
         }
       },
 
-      async disconnect(server) {
+      async disconnect({ server, title }) {
+        if (get().disconnecting !== null) return;
+        const mine = session;
+        const user = userId();
+        set({ disconnecting: server });
+        let why: string | null = null;
+        let rows: McpConnection[] | null = null;
         try {
           await api.mcpDisconnect(server);
-          return null;
         } catch (e) {
+          why = (e instanceof ApiError && CONNECT_MESSAGES[e.code]) || errorMessage("");
           if (e instanceof ApiError && e.status === 401) set({ user: null });
-          return `Couldn’t disconnect. ${(e instanceof ApiError && CONNECT_MESSAGES[e.code]) || errorMessage("")}`;
+          // It may have worked all the same: the list says.
+          else rows = await get().mcpConnections().catch(() => null);
         }
+        if (mine !== session) return;
+        const ok = why === null || rows?.find((r) => r.server === server)?.status === "not_connected";
+        const unsure = !ok && !rows && !!get().user;
+        const text = ok ? `${title} disconnected` : unsure ? `We can’t tell whether ${title} was disconnected. Please check in Connections.` : `Couldn’t disconnect ${title}. ${why}`;
+        if (get().user && userId() !== user) return set({ disconnecting: null });
+        set({ disconnecting: null, ...(get().connectionsShown ? { connectionsResult: { server, ok, text, rows } } : { notice: text }) });
       },
 
       async stop() {
@@ -887,7 +993,9 @@ export function createAppStore(
   });
   // The open thread lives in the URL hash, so a reload reopens it.
   store.subscribe((s, prev) => {
-    if (s.currentThreadId !== prev.currentThreadId) writeThreadHash(s.currentThreadId);
+    if (s.currentThreadId === prev.currentThreadId) return;
+    writeThreadHash(s.currentThreadId);
+    offerDraft();
   });
   return store;
 }

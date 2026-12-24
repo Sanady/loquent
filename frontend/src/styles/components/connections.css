@@ -8,7 +8,22 @@
   }
   /* As on the MCP cards: an edge that also shows on the dark surfaces. */
   .lq-cn-body .lq-btn:not(.lq-btn-primary, .lq-btn-danger) {
-    border-color: color-mix(in srgb, var(--lq-border-strong) 45%, var(--lq-border));
+    border-color: var(--lq-border-strong);
+  }
+  /* How it went, after a sign-in elsewhere too: not to be missed. */
+  .lq-cn-body .lq-cn-done,
+  .lq-cn-body .is-error {
+    --lqi-said: var(--lq-danger);
+    padding: var(--lq-space-2) var(--lq-space-3);
+    border: 1px solid color-mix(in srgb, var(--lqi-said) 45%, var(--lq-border));
+    border-radius: var(--lq-radius-md);
+    background: color-mix(in srgb, var(--lqi-said) 10%, transparent);
+    overflow-wrap: anywhere;
+  }
+  .lq-cn-body .lq-cn-done {
+    --lqi-said: var(--lq-success);
+    color: var(--lq-text);
+    font-weight: var(--lq-weight-medium);
   }
   .lq-cn-failed {
     display: flex;
@@ -19,15 +34,16 @@
   }
 
   .lq-cn-list {
+    --lqi-line: color-mix(in srgb, var(--lq-border-strong) 60%, var(--lq-border));
     display: grid;
     margin: 0;
     padding: 0;
-    border: 1px solid var(--lq-border);
+    border: 1px solid var(--lqi-line);
     border-radius: var(--lq-radius-lg);
     list-style: none;
   }
   .lq-cn-list > li + li {
-    border-top: 1px solid var(--lq-border);
+    border-top: 1px solid var(--lqi-line);
   }
   .lq-cn-row {
     display: grid;
@@ -52,9 +68,11 @@
     line-height: var(--lq-leading-tight);
     overflow-wrap: anywhere;
   }
-  .lq-cn-act {
+  .lq-cn-acts {
+    display: grid;
     grid-column: 2;
     grid-row: 1 / span 2;
+    gap: var(--lq-space-2);
   }
   .lq-cn-wide {
     grid-column: 1 / -1;
@@ -69,6 +87,11 @@
   }
   .lq-ap-confirm .lq-cn-what {
     font-weight: var(--lq-weight-normal);
+  }
+
+  .lq-ap-confirm.is-leave {
+    border-color: color-mix(in srgb, var(--lq-warning) 45%, var(--lq-border));
+    background: color-mix(in srgb, var(--lq-warning) 8%, var(--lq-surface));
   }
 
   /* The status: always in words, with an icon of its own beside the tint. */

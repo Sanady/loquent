@@ -12,17 +12,17 @@ export function useTabTrap(dialog: RefObject<HTMLElement | null>) {
     (e: KeyboardEvent) => {
       if (e.key !== "Tab" || !dialog.current) return;
       const items = focusables(dialog.current);
-      if (!items.length) return;
-      const first = items[0];
-      const last = items[items.length - 1];
       const active = document.activeElement;
-      if (e.shiftKey && (active === first || !dialog.current.contains(active))) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && (active === last || !dialog.current.contains(active))) {
-        e.preventDefault();
-        first.focus();
-      }
+      const at = items.indexOf(active as HTMLElement);
+      const inside = !!active && dialog.current.contains(active);
+      // Between two of them the browser knows best.
+      if (inside && at >= 0 && items[at + (e.shiftKey ? -1 : 1)]) return;
+      e.preventDefault();
+      // From something Tab doesn't stop at (a row): the nearest one that way, else round.
+      const way = e.shiftKey ? Node.DOCUMENT_POSITION_PRECEDING : Node.DOCUMENT_POSITION_FOLLOWING;
+      const near = inside && at < 0 ? items.filter((el) => active.compareDocumentPosition(el) & way) : [];
+      const from = near.length ? near : items;
+      (e.shiftKey ? from[from.length - 1] : from[0])?.focus();
     },
     [dialog],
   );

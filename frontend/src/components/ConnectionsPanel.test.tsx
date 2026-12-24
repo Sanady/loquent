@@ -12,6 +12,8 @@ vi.mock("../fonts", () => ({ loadThemeFonts: vi.fn(async () => {}) }));
 
 afterEach(() => {
   forgetPrefs();
+  sessionStorage.clear();
+  vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
   window.history.replaceState(null, "", "/");
@@ -40,7 +42,7 @@ const opener = () => screen.getByRole("button", { name: "Connections" });
 const panel = () => screen.getByRole("dialog", { name: "Connections" });
 const inPanel = () => within(panel());
 const button = (name: string) => inPanel().getByRole("button", { name }) as HTMLButtonElement;
-const item = (title: string) => inPanel().getByRole("group", { name: new RegExp(`^${title} (Connected|Needs reconnect|Not connected)$`) });
+const item = (title: string) => inPanel().getByRole("group", { name: new RegExp(`^${title} (Connected|Needs reconnect|Not connected|Disconnecting…)$`) });
 const status = () => inPanel().getByRole("status").textContent;
 async function open() {
   opener().focus();
@@ -71,10 +73,10 @@ describe("ConnectionsPanel", () => {
     await open();
     const seen = inPanel()
       .getAllByRole("listitem")
-      .map((li) => [within(li).getByText(/^(GitHub|CRM|Wiki)$/).textContent, li.querySelector(".lq-cn-chip")!.textContent, within(li).getByRole("button").getAttribute("aria-label")]);
+      .map((li) => [within(li).getByText(/^(GitHub|CRM|Wiki)$/).textContent, li.querySelector(".lq-cn-chip")!.textContent, ...within(li).getAllByRole("button").map((b) => b.getAttribute("aria-label"))]);
     expect(seen).toEqual([
       ["GitHub", "Connected", "Disconnect GitHub"],
-      ["CRM", "Needs reconnect", "Reconnect CRM"],
+      ["CRM", "Needs reconnect", "Reconnect CRM", "Disconnect CRM"],
       ["Wiki", "Not connected", "Connect Wiki"],
     ]);
     // Not by colour alone: each status has words and an icon of its own.
@@ -182,7 +184,8 @@ describe("ConnectionsPanel", () => {
       button("Disconnect GitHub").focus();
       fireEvent.click(button("Disconnect GitHub"));
       const confirm = inPanel().getByRole("group", { name: "Disconnect GitHub?" });
-      expect(confirm.textContent).toMatch(/deletes its saved access/);
+      expect(confirm.textContent).toMatch(/deletes its saved access to your account and asks the service to cancel it, where the service supports that/);
+      expect(document.getElementById(confirm.getAttribute("aria-describedby")!)!.textContent).toMatch(/^This app deletes/);
       expect(confirm.textContent).toMatch(/remove access .*in your account at GitHub/);
       expect(document.activeElement).toBe(button("Keep connected"));
       fireEvent.click(button("Keep connected"));
@@ -245,14 +248,212 @@ describe("ConnectionsPanel", () => {
     });
   });
 
+  describe("a disconnect that outlives the panel", () => {
+    /** Confirm the disconnect, and close the panel before the server has answered. */
+    async function leave(outcome: "works" | "fails", over: Record<string, unknown> = {}) {
+      const del = held<void>();
+      const m = await mount({ mcpDisconnect: del.fn, ...over });
+      await open();
+      fireEvent.click(button("Disconnect GitHub"));
+      fireEvent.click(button("Yes, disconnect"));
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByRole("dialog")).toBeNull();
+      const answer = () =>
+        act(async () => {
+          if (outcome === "works") {
+            m.rows([row("gh", "not_connected", "GitHub"), ...ROWS.slice(1)]);
+            del.calls[0].resolve();
+          } else del.calls[0].reject(new ApiError(500, "http_error"));
+        });
+      return { ...m, del, answer };
+    }
+
+    it("that fails says so on the page", async () => {
+      const { answer } = await leave("fails");
+      await answer();
+      expect(await screen.findByText(/Couldn’t disconnect GitHub/)).toBeTruthy();
+      expect(screen.queryByRole("dialog")).toBeNull();
+    });
+
+    it("that works says so on the page", async () => {
+      const { answer } = await leave("works");
+      await answer();
+      expect(await screen.findByText("GitHub disconnected")).toBeTruthy();
+    });
+
+    it("never claims to know what nobody could tell", async () => {
+      const { api, answer } = await leave("fails");
+      api.mcpConnections.mockImplementation(async () => Promise.reject(new TypeError("network")));
+      await answer();
+      expect(await screen.findByText(/can’t tell whether GitHub was disconnected/)).toBeTruthy();
+    });
+
+    it.each(["works", "fails"] as const)("shows in a panel opened again, and then how it ended: it %s", async (outcome) => {
+      const { api, answer, store } = await leave(outcome);
+      await open();
+      expect(item("GitHub").textContent).toMatch(/Disconnecting…/);
+      expect(status()).toBe("Disconnecting GitHub…");
+      expect(button("Connect Wiki").disabled).toBe(true);
+      expect(button("Disconnecting GitHub…").disabled).toBe(true);
+      await answer();
+      if (outcome === "works") {
+        await waitFor(() => expect(status()).toBe("GitHub disconnected"));
+        expect(button("Connect GitHub").disabled).toBe(false);
+      } else {
+        expect((await within(item("GitHub")).findByRole("alert")).textContent).toMatch(/Couldn’t disconnect/);
+        expect(button("Disconnect GitHub").disabled).toBe(false);
+      }
+      expect(store.getState().notice).toBeNull();
+      expect(api.mcpDisconnect).toHaveBeenCalledOnce();
+    });
+
+    it("ends well in a panel whose list was still loading", async () => {
+      const { api, answer } = await leave("works");
+      const list = held<McpConnection[]>();
+      api.mcpConnections.mockImplementation(list.fn);
+      fireEvent.click(opener());
+      await answer();
+      await act(async () => list.calls.forEach((c, i) => c.resolve(i === list.calls.length - 1 ? [row("gh", "not_connected", "GitHub")] : ROWS)));
+      expect(button("Connect GitHub")).toBeTruthy();
+      expect(status()).toBe("GitHub disconnected");
+    });
+
+    it("that fails is not undone by an older list", async () => {
+      const { api, answer } = await leave("fails");
+      const list = held<McpConnection[]>();
+      api.mcpConnections.mockImplementation(list.fn);
+      fireEvent.click(opener());
+      const older = list.calls.length;
+      await answer(); // and the store reads the list again
+      await act(async () => list.calls.slice(older).forEach((c) => c.resolve([row("gh", "needs_reconnect", "GitHub")])));
+      await act(async () => list.calls.slice(0, older).forEach((c) => c.resolve(ROWS)));
+      expect(button("Reconnect GitHub")).toBeTruthy();
+      expect(within(item("GitHub")).getByRole("alert").textContent).toMatch(/Couldn’t disconnect/);
+    });
+
+    it("is forgotten on sign-out", async () => {
+      const { answer, store } = await leave("fails", {});
+      await act(() => store.getState().logout());
+      await answer();
+      expect(store.getState().notice).toBeNull();
+    });
+  });
+
+  it("a connection that needs reconnecting can be disconnected too", async () => {
+    const { api } = await mount();
+    await open();
+    fireEvent.click(button("Disconnect CRM"));
+    const confirm = inPanel().getByRole("group", { name: "Disconnect CRM?" });
+    fireEvent.click(within(confirm).getAllByRole("button")[0]);
+    expect(document.activeElement).toBe(button("Disconnect CRM"));
+    fireEvent.click(button("Disconnect CRM"));
+    fireEvent.click(button("Yes, disconnect"));
+    await waitFor(() => expect(status()).toBe("CRM disconnected"));
+    expect(api.mcpDisconnect).toHaveBeenCalledExactlyOnceWith("crm");
+  });
+
+  it("an error goes when the status it was about changes, and when something else is started", async () => {
+    const { rows, api } = await mount({ mcpConnect: vi.fn(async () => Promise.reject(new ApiError(502, "mcp_unavailable"))) });
+    await open();
+    fireEvent.click(button("Connect Wiki"));
+    await within(item("Wiki")).findByRole("alert");
+    rows([...ROWS.slice(0, 2), row("wiki", "connected", "Wiki")]);
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(button("Disconnect Wiki")).toBeTruthy());
+    expect(inPanel().queryByRole("alert")).toBeNull();
+
+    fireEvent.click(button("Reconnect CRM"));
+    await within(item("CRM")).findByRole("alert");
+    api.mcpConnect.mockImplementation(() => new Promise(() => {}));
+    fireEvent.click(button("Reconnect CRM"));
+    expect(inPanel().queryByRole("alert")).toBeNull();
+    expect(status()).toBe("Connecting CRM…");
+  });
+
+  it("the confirm goes when the status changes under it", async () => {
+    const { rows } = await mount();
+    await open();
+    fireEvent.click(button("Disconnect GitHub"));
+    rows([row("gh", "needs_reconnect", "GitHub"), ...ROWS.slice(1)]);
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(button("Reconnect GitHub")).toBeTruthy());
+    expect(inPanel().queryByRole("button", { name: "Yes, disconnect" })).toBeNull();
+    expect(document.activeElement).toBe(item("GitHub"));
+  });
+
+  it("a refresh that works takes the failure of the one before away", async () => {
+    const { api } = await mount();
+    await open();
+    api.mcpConnections.mockImplementationOnce(async () => Promise.reject(new TypeError("network")));
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await inPanel().findByRole("alert");
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(inPanel().queryByRole("alert")).toBeNull());
+    expect(inPanel().queryByRole("button", { name: "Try again" })).toBeNull();
+  });
+
+  it("Tab stays inside while an action goes on", async () => {
+    await mount({ mcpDisconnect: vi.fn(() => new Promise(() => {})) });
+    await open();
+    fireEvent.click(button("Disconnect GitHub"));
+    fireEvent.click(button("Yes, disconnect"));
+    for (const shiftKey of [false, true]) {
+      item("GitHub").focus();
+      expect(fireEvent.keyDown(item("GitHub"), { key: "Tab", shiftKey })).toBe(false);
+      expect(document.activeElement).toBe(button("Close"));
+    }
+  });
+
+  it("Tab from a row goes to the button next to it", async () => {
+    await mount();
+    await open();
+    for (const [shiftKey, name] of [[false, "Reconnect CRM"], [true, "Disconnect GitHub"]] as const) {
+      item("CRM").focus();
+      fireEvent.keyDown(item("CRM"), { key: "Tab", shiftKey });
+      expect(document.activeElement).toBe(button(name));
+    }
+  });
+
+  it("can be used again when the browser never left, as after an empty answer", async () => {
+    await mount({ mcpConnect: vi.fn(async () => ({ authorize_url: "https://auth.example.com/a" })) });
+    await open();
+    const assign = watchLocation();
+    vi.useFakeTimers();
+    fireEvent.click(button("Connect Wiki"));
+    await act(() => vi.advanceTimersByTimeAsync(1000));
+    expect(assign).toHaveBeenCalledOnce();
+    expect(button("Connecting Wiki…").disabled).toBe(true);
+    await act(() => vi.advanceTimersByTimeAsync(15_000));
+    expect(within(item("Wiki")).getByRole("alert").textContent).toMatch(/didn’t open/);
+    expect(button("Connect Wiki").disabled).toBe(false);
+  });
+
+  it("asks before leaving drops attached files", async () => {
+    const mcpConnect = vi.fn(async () => ({ authorize_url: "https://auth.example.com/a" }));
+    await mount({ mcpConnect }, { config: { attachments: true } });
+    fireEvent.change(document.querySelector("input[type=file]")!, { target: { files: [new File(["x"], "a.txt", { type: "text/plain" })] } });
+    await open();
+    const assign = watchLocation();
+    fireEvent.click(button("Connect Wiki"));
+    const ask = await inPanel().findByRole("group", { name: "Leave to connect Wiki?" });
+    expect(ask.textContent).toMatch(/file you attached can’t be kept/);
+    expect(document.activeElement).toBe(button("Stay here"));
+    expect(mcpConnect).not.toHaveBeenCalled();
+    fireEvent.click(button("Stay here"));
+    expect(document.activeElement).toBe(button("Connect Wiki"));
+    fireEvent.click(button("Connect Wiki"));
+    fireEvent.click(await inPanel().findByRole("button", { name: "Leave and connect" }));
+    await waitFor(() => expect(assign).toHaveBeenCalledOnce());
+  });
+
   it("reloads when the window gets the focus back, says what changed, and keeps the focus in the row", async () => {
     const { api, rows } = await mount();
     await open();
     button("Disconnect GitHub").focus();
-    rows([row("gh", "needs_reconnect", "GitHub"), ...ROWS.slice(1)]);
+    rows([row("gh", "not_connected", "GitHub"), ...ROWS.slice(1)]);
     act(() => void window.dispatchEvent(new Event("focus")));
-    await waitFor(() => expect(button("Reconnect GitHub")).toBeTruthy());
-    expect(status()).toBe("GitHub: Needs reconnect");
+    await waitFor(() => expect(button("Connect GitHub")).toBeTruthy());
+    expect(status()).toBe("GitHub: Not connected");
     expect(document.activeElement).toBe(item("GitHub"));
     // A refresh that fails keeps what is known.
     api.mcpConnections.mockImplementation(async () => Promise.reject(new TypeError("network")));
@@ -298,6 +499,14 @@ describe("ConnectionsPanel", () => {
     await open();
     fireEvent.keyDown(window, { code: "Period", key: ">", ctrlKey: true, shiftKey: true });
     expect(screen.getAllByRole("dialog").map((d) => d.getAttribute("data-lq-part"))).toEqual(["appearance-panel"]);
+  });
+
+  it("a result that comes while Appearance is open takes its place", async () => {
+    const { store } = await mount();
+    fireEvent.click(screen.getByRole("button", { name: "Appearance" }));
+    act(() => store.setState({ connectionsResult: { server: "gh", ok: true, text: "GitHub connected" } }));
+    await waitFor(() => expect(screen.getAllByRole("dialog").map((d) => d.getAttribute("data-lq-part"))).toEqual(["connections-panel"]));
+    await waitFor(() => expect(status()).toBe("GitHub connected"));
   });
 
   it("header action present in plugin header actions", async () => {

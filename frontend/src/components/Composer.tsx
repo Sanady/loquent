@@ -39,6 +39,16 @@ export function Composer() {
   }, []);
   const fileRef = useRef<HTMLInputElement>(null);
 
+  // Signing in to a service leaves the page: the store keeps the text over that, and asks first
+  // when files would be lost.
+  useLayoutEffect(() => store.getState().noteDraft(text, files.length), [store, text, files]);
+  const kept = useApp((s) => s.restoredDraft);
+  useEffect(() => {
+    if (kept === null) return;
+    setText((t) => (t === "" ? kept : t));
+    store.setState({ restoredDraft: null });
+  }, [kept, store]);
+
   // The accent focus ring shows only when the box was reached from the keyboard. Text fields
   // match :focus-visible on every focus (click and the automatic focus included), so CSS alone
   // can't tell; track the last input modality instead.

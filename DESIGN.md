@@ -204,9 +204,11 @@ hints, list markers and notes, uses `text-muted` or stronger. `accent-soft` and 
   controls whose chosen segment carries an `accent` border; custom CSS is a `code-bg`
   monospace editor with a byte counter.
 - **Connections panel.** The same sheet, with one bordered list of services. A row holds the
-  service's name over a status chip, and one button on the right. The chip always says the
-  status in words with an icon of its own (check, warning triangle, empty circle); its tint is
-  `success`, `warning` or `border-strong`. The confirm and errors open inside the row.
+  service's name over a status chip, and its button on the right (Needs reconnect has two:
+  Reconnect over Disconnect). The chip always says the status in words with an icon of its own
+  (check, warning triangle, empty circle); its tint is `success`, `warning` or `border-strong`.
+  Questions and errors open inside the row; what worked is said in a `success` box above the
+  list. Dividers and outlined buttons use `border-strong`, to show on dark surfaces.
 - **Motion.** `--lq-duration-fast` 120ms and `--lq-duration-normal` 200ms on
   `cubic-bezier(0.2, 0, 0, 1)`; both drop to 0 under `prefers-reduced-motion: reduce`.
 
@@ -479,8 +481,10 @@ button and the panel are not rendered.
 
 With MCP servers that take the user's own account, a **Connections** button (a plug) in
 `header-actions` opens the `connections-panel` part. It lists those servers as Connected, Needs
-reconnect or Not connected, each with Connect, Reconnect or Disconnect. Connecting leaves the page
-to sign in; the page then comes back with the panel open and says how it went. It is an ordinary
+reconnect or Not connected, with Connect, Reconnect and Disconnect as they apply. Connecting leaves
+the page to sign in; the page then comes back with the panel open and says how it went. An unsent
+message is kept over that, in this tab's `sessionStorage`; attached files can't be, so the user is
+asked first. A disconnect goes on when the panel is closed, and a notice then says how it ended. It is an ordinary
 part of the page: style it with your CSS like the Appearance panel. Like that panel, it can't be
 replaced by a plugin.
 

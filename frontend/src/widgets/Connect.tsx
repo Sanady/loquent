@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { lossText, type DraftLoss } from "../state/draft";
 import { useAppStore } from "../storeContext";
 import type { CardProps } from "./registry";
 import { Badge, Card, text, useCard } from "./mcpCard";
@@ -9,6 +10,7 @@ export function Connect(props: CardProps) {
   const store = useAppStore();
   const card = useCard(props);
   const [leaving, setLeaving] = useState(false);
+  const [loss, setLoss] = useState<DraftLoss | null>(null);
   // The Back button can bring this page back as it was left.
   useEffect(() => {
     const back = (e: PageTransitionEvent) => e.persisted && setLeaving(false);
@@ -20,26 +22,49 @@ export function Connect(props: CardProps) {
   // When the agent opened the card, its title is the model's, not Loquent's.
   const name = (!item.agentMade && text(args.title)) || server || "This service";
   const disabled = card.disabled || leaving;
-  const connect = () =>
+  const connect = (loseDraft = false) =>
     void card.run(async () => {
       setLeaving(true);
-      const error = await store.getState().connect(server!);
-      if (error) setLeaving(false);
-      return error;
+      setLoss(null);
+      const why = await store.getState().connect(server!, { loseDraft });
+      setLeaving(false);
+      if (typeof why !== "object") return why;
+      setLoss(why);
+      return null;
     });
+  const stay = () => {
+    card.ref.current?.focus({ preventScroll: true });
+    setLoss(null);
+  };
 
   let body;
   if (item.answer !== undefined) {
     const { connected } = Object(item.answer) as { connected?: unknown };
     // An agent can ask for a server that isn't there: the answer is then Loquent's refusal.
     body = typeof item.answer === "string" ? <p className="lq-widget-pending">{item.answer}</p> : <Badge ok={connected === true}>{connected === true ? "Connected" : "Not connected"}</Badge>;
+  } else if (interactive && loss) {
+    body = (
+      <>
+        <p className="lq-widget-hint" role="alert">
+          {lossText(loss)}
+        </p>
+        <div className="lq-widget-actions">
+          <button type="button" className="lq-btn" disabled={disabled} onClick={stay}>
+            Stay here
+          </button>
+          <button type="button" className="lq-btn lq-btn-primary" disabled={disabled} onClick={() => connect(true)}>
+            Leave and connect
+          </button>
+        </div>
+      </>
+    );
   } else {
     body = interactive && (
       <>
         <p className="lq-widget-hint">You will leave this page to sign in, and come back here afterwards.</p>
         <div className="lq-widget-actions">
           {server && (
-            <button type="button" className="lq-btn lq-btn-primary" disabled={disabled} onClick={connect}>
+            <button type="button" className="lq-btn lq-btn-primary" disabled={disabled} onClick={() => connect()}>
               <span>
                 Connect <bdi>{name}</bdi>
               </span>

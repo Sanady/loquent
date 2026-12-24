@@ -80,6 +80,8 @@ test("the Connections panel: connect, come back to it, disconnect", async ({ pag
   const { hash } = new URL(page.url());
   expect(hash).toMatch(/^#t=[^&]+$/);
 
+  const box = page.getByRole("textbox", { name: "Message" });
+  await box.fill("not sent yet");
   await page.getByRole("button", { name: "Connections" }).click();
   const panel = page.getByRole("dialog", { name: "Connections" });
   const row = (status: string) => panel.getByRole("group", { name: `gh ${status}`, exact: true });
@@ -105,6 +107,12 @@ test("the Connections panel: connect, come back to it, disconnect", async ({ pag
   await page.keyboard.press("Escape");
   await expect(panel).toHaveCount(0);
   await expect(page.getByRole("button", { name: "Connections" })).toBeFocused();
+
+  // The unsent message came back with the user, once.
+  await expect(box).toHaveValue("not sent yet");
+  await page.reload();
+  await expect(card(page, "connect").getByText("Not connected")).toBeVisible();
+  await expect(box).toHaveValue("");
 });
 
 /** Hold back the reply to every POST api/runs for `ms`, after the server has taken it. */
